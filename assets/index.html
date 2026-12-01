@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>umfula</title>
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+<style>
+  :root { color-scheme: light dark; --bg:#f4f7f8; --card:#fff; --ink:#12222b; --dim:#5d7480; --line:#dbe4e8; --ok:#0f8a6c; --warn:#b3541e; --idle:#5d7480; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0a1a22; --card:#10262f; --ink:#e6f1f4; --dim:#8fa8b3; --line:#1e3a46; --ok:#5fd6bd; --warn:#f0a36b; --idle:#8fa8b3; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--ink); }
+  header { display:flex; align-items:center; gap:14px; padding:20px 24px; }
+  header img { width:44px; height:44px; }
+  h1 { font-size:22px; margin:0; letter-spacing:.2px; }
+  header small { color:var(--dim); display:block; font-size:13px; }
+  main { padding:0 24px 32px; max-width:1100px; }
+  .wrap { overflow-x:auto; background:var(--card); border:1px solid var(--line); border-radius:12px; }
+  table { border-collapse:collapse; width:100%; min-width:720px; }
+  th, td { text-align:left; padding:10px 14px; border-bottom:1px solid var(--line); vertical-align:top; }
+  tr:last-child td { border-bottom:0; }
+  th { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); font-weight:600; }
+  td.num { font-variant-numeric:tabular-nums; }
+  code { font:13px ui-monospace, Menlo, monospace; }
+  .dim { color:var(--dim); font-size:13px; }
+  .state { font-weight:600; }
+  .live { color:var(--ok); } .retrying, .connecting { color:var(--warn); } .idle { color:var(--idle); }
+  #empty { padding:18px; color:var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <img src="/logo.svg" alt="">
+  <div><h1>umfula</h1><small id="sub">RTSP restreamer</small></div>
+</header>
+<main>
+  <div class="wrap">
+    <table>
+      <thead><tr><th>Stream</th><th>State</th><th>Tracks</th><th>Clients</th><th>Received</th><th>Play URL</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div id="empty" hidden>No streams are configured.</div>
+  </div>
+</main>
+<script>
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const size = b => b > 1e9 ? (b/1e9).toFixed(2)+' GB' : b > 1e6 ? (b/1e6).toFixed(1)+' MB' : Math.round(b/1e3)+' kB';
+const dur = s => s >= 3600 ? Math.floor(s/3600)+' h '+Math.floor(s%3600/60)+' min' : s >= 60 ? Math.floor(s/60)+' min' : s+' s';
+async function refresh() {
+  try {
+    const d = await (await fetch('/api/streams')).json();
+    document.getElementById('sub').textContent = 'RTSP restreamer · v' + d.version;
+    document.getElementById('empty').hidden = d.streams.length > 0;
+    document.getElementById('rows').innerHTML = d.streams.map(s => {
+      const state = s.state + (s.live_secs != null ? ' · ' + dur(s.live_secs) : '');
+      const note = s.last_error ? '<div class="dim">' + esc(s.last_error) + '</div>' : '';
+      return '<tr><td><strong>' + esc(s.name) + '</strong><div class="dim">' + esc(s.source) + (s.on_demand ? ' · on demand' : '') + '</div></td>'
+        + '<td><span class="state ' + esc(s.state) + '">' + esc(state) + '</span>' + note + '</td>'
+        + '<td>' + (s.tracks.length ? s.tracks.map(esc).join('<br>') : '<span class="dim">not known yet</span>') + '</td>'
+        + '<td class="num">' + s.clients + (s.dropped ? '<div class="dim">' + s.dropped + ' dropped</div>' : '') + '</td>'
+        + '<td class="num">' + size(s.bytes) + '<div class="dim">' + s.frames + ' frames</div></td>'
+        + '<td><code>rtsp://' + esc(location.hostname) + ':8554/' + esc(s.name) + '</code></td></tr>';
+    }).join('');
+  } catch (e) { document.getElementById('sub').textContent = 'cannot reach the server'; }
+}
+refresh(); setInterval(refresh, 2000);
+</script>
+</body>
+</html>

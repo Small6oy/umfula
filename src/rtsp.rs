@@ -1,0 +1,514 @@
+//! The RTSP server side: clients connect here and play a stream from the hub.
+//!
+//! One task per connection. Media goes out over the RTSP connection itself
+//! (TCP interleaved); a UDP request is answered with 461 so the client falls
+//! back to TCP.
+//!
+//! The request flow follows xiu's `protocol/rtsp/src/session/server_session.rs`
+//! (https://github.com/harlanc/xiu, MIT) as a reference; the code is new.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use bytes::{Buf, BytesMut};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast::error::RecvError;
+use tracing::{debug, info};
+
+use crate::config::RtspConfig;
+use crate::hub::{Hub, Item, StreamInfo, Subscription};
+use crate::rtp::Packetizer;
+use crate::sdp;
+
+const MAX_REQUEST: usize = 64 * 1024;
+const SERVER: &str = concat!("umfula/", env!("CARGO_PKG_VERSION"));
+
+pub async fn serve(cfg: RtspConfig, hub: Arc<Hub>) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(&cfg.listen)
+        .await
+        .with_context(|| format!("RTSP: cannot listen on {}", cfg.listen))?;
+    info!("RTSP listening on {}", cfg.listen);
+    let write_timeout = Duration::from_secs(cfg.write_timeout_secs.max(1));
+    loop {
+        let (socket, peer) = listener.accept().await?;
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            let _ = socket.set_nodelay(true);
+            let mut conn = Conn::new(hub, peer, write_timeout);
+            let result = conn.run(socket).await;
+            let stream = conn.sub.as_ref().map(|s| s.stream.name.as_str()).unwrap_or("-");
+            match result {
+                Ok(()) => info!(%peer, stream, "client closed"),
+                Err(e) => info!(%peer, stream, "client dropped: {e:#}"),
+            }
+        });
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Request {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Message {
+    Request(Request),
+    /// Interleaved data from the client (RTCP receiver reports); ignored.
+    Interleaved,
+}
+
+/// Takes one complete message off the front of `buf`, if there is one.
+fn parse_message(buf: &mut BytesMut) -> anyhow::Result<Option<Message>> {
+    // Stray line ends between requests are harmless.
+    while matches!(buf.first(), Some(b'\r' | b'\n')) {
+        buf.advance(1);
+    }
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    if buf[0] == b'$' {
+        if buf.len() < 4 {
+            return Ok(None);
+        }
+        let len = 4 + usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+        if buf.len() < len {
+            return Ok(None);
+        }
+        buf.advance(len);
+        return Ok(Some(Message::Interleaved));
+    }
+    let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        if buf.len() > MAX_REQUEST {
+            bail!("request too large");
+        }
+        return Ok(None);
+    };
+    let head = std::str::from_utf8(&buf[..head_end]).context("request is not text")?;
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next().unwrap_or("").split_ascii_whitespace();
+    let (Some(method), Some(url), Some(version)) = (first.next(), first.next(), first.next())
+    else {
+        bail!("malformed request line");
+    };
+    if !version.starts_with("RTSP/") {
+        bail!("not an RTSP request");
+    }
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    let req = Request {
+        method: method.to_ascii_uppercase(),
+        url: url.to_string(),
+        headers,
+    };
+    let body_len: usize = req
+        .header("Content-Length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if body_len > MAX_REQUEST {
+        bail!("request body too large");
+    }
+    let total = head_end + 4 + body_len;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    buf.advance(total);
+    Ok(Some(Message::Request(req)))
+}
+
+/// Splits a request URL into the stream name and, for SETUP, the track.
+/// `rtsp://host:8554/front/trackID=1?x=y` -> (`front`, Some(1)).
+fn parse_target(url: &str) -> (String, Option<usize>) {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let path = rest.split_once('/').map(|(_, p)| p).unwrap_or("");
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let mut name = String::new();
+    let mut track = None;
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        if let Some(n) = seg.strip_prefix("trackID=") {
+            track = n.parse().ok();
+        } else if name.is_empty() {
+            name = seg.to_string();
+        }
+    }
+    (name, track)
+}
+
+/// Channel pair from a `Transport` header, or `None` when the client did not
+/// ask for TCP interleaved.
+fn parse_interleaved(transport: &str, default: (u8, u8)) -> Option<(u8, u8)> {
+    for option in transport.split(',') {
+        let mut parts = option.split(';').map(str::trim);
+        let Some(proto) = parts.next() else { continue };
+        if !proto.eq_ignore_ascii_case("RTP/AVP/TCP") {
+            continue;
+        }
+        let channels = parts
+            .find_map(|p| p.strip_prefix("interleaved="))
+            .and_then(|v| {
+                let (a, b) = v.split_once('-')?;
+                Some((a.parse().ok()?, b.parse().ok()?))
+            });
+        return Some(channels.unwrap_or(default));
+    }
+    None
+}
+
+struct TrackOut {
+    rtp_channel: u8,
+    rtcp_channel: u8,
+    packetizer: Packetizer,
+}
+
+struct Conn {
+    hub: Arc<Hub>,
+    peer: SocketAddr,
+    write_timeout: Duration,
+    session_id: String,
+    sub: Option<Subscription>,
+    info: Option<Arc<StreamInfo>>,
+    tracks: Vec<Option<TrackOut>>,
+    playing: bool,
+    /// Video is held back until a key frame (at start and after lost frames).
+    need_key: bool,
+    out: Vec<u8>,
+}
+
+enum Flow {
+    Continue,
+    Close,
+}
+
+enum Event {
+    Read(usize),
+    Item(Result<Arc<Item>, RecvError>),
+    TracksChanged,
+}
+
+impl Conn {
+    fn new(hub: Arc<Hub>, peer: SocketAddr, write_timeout: Duration) -> Self {
+        Self {
+            hub,
+            peer,
+            write_timeout,
+            session_id: format!("{:016x}", rand::random::<u64>()),
+            sub: None,
+            info: None,
+            tracks: Vec::new(),
+            playing: false,
+            need_key: true,
+            out: Vec::with_capacity(64 * 1024),
+        }
+    }
+
+    async fn run(&mut self, socket: TcpStream) -> anyhow::Result<()> {
+        let (mut rd, mut wr) = socket.into_split();
+        let mut buf = BytesMut::with_capacity(4096);
+        loop {
+            while let Some(msg) = parse_message(&mut buf)? {
+                if let Message::Request(req) = msg
+                    && let Flow::Close = self.handle(&req, &mut wr).await?
+                {
+                    return Ok(());
+                }
+            }
+            if !self.playing {
+                // Before PLAY a client has a minute to say something.
+                let n = tokio::time::timeout(Duration::from_secs(60), rd.read_buf(&mut buf))
+                    .await
+                    .context("idle before PLAY")??;
+                if n == 0 {
+                    return Ok(());
+                }
+                continue;
+            }
+            let event = {
+                let Some(sub) = self.sub.as_mut() else {
+                    bail!("playing without a stream");
+                };
+                tokio::select! {
+                    n = rd.read_buf(&mut buf) => Event::Read(n?),
+                    item = sub.rx.recv() => Event::Item(item),
+                    _ = sub.info.changed() => Event::TracksChanged,
+                }
+            };
+            match event {
+                Event::Read(0) => return Ok(()),
+                Event::Read(_) => {}
+                Event::Item(Ok(item)) => self.send(&item, &mut wr).await?,
+                Event::Item(Err(RecvError::Lagged(n))) => {
+                    // Too slow for the queue: skip ahead, resume at a key frame.
+                    if let Some(sub) = &self.sub {
+                        sub.stream.dropped.fetch_add(n, Ordering::Relaxed);
+                    }
+                    debug!(peer = %self.peer, "client lagging, dropped {n} items");
+                    self.need_key = self.has_video();
+                }
+                Event::Item(Err(RecvError::Closed)) => bail!("stream ended"),
+                Event::TracksChanged => bail!("source changed its tracks"),
+            }
+        }
+    }
+
+    fn has_video(&self) -> bool {
+        let Some(info) = &self.info else { return false };
+        info.tracks
+            .iter()
+            .zip(&self.tracks)
+            .any(|(t, out)| t.is_video() && out.is_some())
+    }
+
+    async fn send(&mut self, item: &Item, wr: &mut OwnedWriteHalf) -> anyhow::Result<()> {
+        self.out.clear();
+        match item {
+            Item::Frame { track, timestamp, key, data } => {
+                let is_video = self
+                    .info
+                    .as_ref()
+                    .and_then(|i| i.tracks.get(*track))
+                    .is_some_and(|t| t.is_video());
+                let Some(Some(t)) = self.tracks.get_mut(*track) else {
+                    return Ok(());
+                };
+                if is_video && self.need_key {
+                    if !*key {
+                        return Ok(());
+                    }
+                    self.need_key = false;
+                }
+                t.packetizer.push(t.rtp_channel, *timestamp, data, &mut self.out);
+            }
+            Item::SenderReport { track, ntp, timestamp } => {
+                let Some(Some(t)) = self.tracks.get(*track) else {
+                    return Ok(());
+                };
+                t.packetizer
+                    .sender_report(t.rtcp_channel, *ntp, *timestamp, &mut self.out);
+            }
+        }
+        if self.out.is_empty() {
+            return Ok(());
+        }
+        tokio::time::timeout(self.write_timeout, wr.write_all(&self.out))
+            .await
+            .context("client is not reading")??;
+        Ok(())
+    }
+
+    /// Attaches this connection to the stream a URL names, once.
+    async fn attach(&mut self, name: &str) -> Result<(), (u16, &'static str)> {
+        if let Some(sub) = &self.sub {
+            return if sub.stream.name == name {
+                Ok(())
+            } else {
+                Err((400, "Bad Request"))
+            };
+        }
+        let mut sub = self.hub.subscribe(name).ok_or((404, "Not Found"))?;
+        let wait = Duration::from_secs(sub.stream.cfg.stall_secs.max(5) + 5);
+        let info = sub
+            .wait_info(wait)
+            .await
+            .ok_or((503, "Service Unavailable"))?;
+        // Any later change of the tracks ends this client.
+        sub.info.mark_unchanged();
+        self.tracks = info.tracks.iter().map(|_| None).collect();
+        self.info = Some(info);
+        self.sub = Some(sub);
+        Ok(())
+    }
+
+    async fn handle(&mut self, req: &Request, wr: &mut OwnedWriteHalf) -> anyhow::Result<Flow> {
+        let cseq = req.header("CSeq").unwrap_or("0").to_string();
+        let (name, track) = parse_target(&req.url);
+        debug!(peer = %self.peer, "{} {}", req.method, name);
+        let mut extra: Vec<(&str, String)> = Vec::new();
+        let mut body = String::new();
+        let mut flow = Flow::Continue;
+        let mut status = (200, "OK");
+        match req.method.as_str() {
+            "OPTIONS" => extra.push((
+                "Public",
+                "OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN, GET_PARAMETER, SET_PARAMETER"
+                    .into(),
+            )),
+            "DESCRIBE" => match self.attach(&name).await {
+                Ok(()) => {
+                    let info = self.info.as_ref().expect("attached");
+                    body = sdp::build(&name, info);
+                    let base = req.url.split(['?', '#']).next().unwrap_or(&req.url);
+                    extra.push(("Content-Base", format!("{}/", base.trim_end_matches('/'))));
+                    extra.push(("Content-Type", "application/sdp".into()));
+                    info!(peer = %self.peer, stream = %name, "client connected");
+                }
+                Err(e) => status = e,
+            },
+            "SETUP" => {
+                status = match self.setup(&name, track, req).await {
+                    Ok(transport) => {
+                        extra.push(("Transport", transport));
+                        extra.push(("Session", format!("{};timeout=60", self.session_id)));
+                        (200, "OK")
+                    }
+                    Err(e) => e,
+                }
+            }
+            "PLAY" => {
+                if self.tracks.iter().any(Option::is_some) {
+                    self.playing = true;
+                    self.need_key = self.has_video();
+                    // Start from live, not from what queued up during setup.
+                    if let Some(sub) = self.sub.as_mut() {
+                        sub.rx = sub.rx.resubscribe();
+                    }
+                    extra.push(("Session", self.session_id.clone()));
+                    extra.push(("Range", "npt=0.000-".into()));
+                } else {
+                    status = (455, "Method Not Valid in This State");
+                }
+            }
+            "PAUSE" => {
+                self.playing = false;
+                extra.push(("Session", self.session_id.clone()));
+            }
+            "GET_PARAMETER" | "SET_PARAMETER" => {
+                extra.push(("Session", self.session_id.clone()));
+            }
+            "TEARDOWN" => flow = Flow::Close,
+            _ => status = (501, "Not Implemented"),
+        }
+
+        let mut resp = format!(
+            "RTSP/1.0 {} {}\r\nCSeq: {}\r\nServer: {}\r\n",
+            status.0, status.1, cseq, SERVER
+        );
+        for (k, v) in &extra {
+            resp.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !body.is_empty() {
+            resp.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        resp.push_str("\r\n");
+        resp.push_str(&body);
+        tokio::time::timeout(self.write_timeout, wr.write_all(resp.as_bytes()))
+            .await
+            .context("client is not reading")??;
+        Ok(flow)
+    }
+
+    async fn setup(
+        &mut self,
+        name: &str,
+        track: Option<usize>,
+        req: &Request,
+    ) -> Result<String, (u16, &'static str)> {
+        self.attach(name).await?;
+        let info = self.info.clone().ok_or((500, "Internal Server Error"))?;
+        // A single-track stream may be set up without a track in the URL.
+        let track = match track {
+            Some(t) => t,
+            None if info.tracks.len() == 1 => 0,
+            None => return Err((400, "Bad Request")),
+        };
+        let desc = info.tracks.get(track).ok_or((404, "Not Found"))?;
+        let default = ((track * 2) as u8, (track * 2 + 1) as u8);
+        let (rtp_channel, rtcp_channel) = req
+            .header("Transport")
+            .and_then(|t| parse_interleaved(t, default))
+            .ok_or((461, "Unsupported Transport"))?;
+        let packetizer = Packetizer::new(desc.codec, desc.payload_type);
+        let transport = format!(
+            "RTP/AVP/TCP;unicast;interleaved={}-{};ssrc={:08X}",
+            rtp_channel,
+            rtcp_channel,
+            packetizer.ssrc()
+        );
+        self.tracks[track] = Some(TrackOut {
+            rtp_channel,
+            rtcp_channel,
+            packetizer,
+        });
+        Ok(transport)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_targets() {
+        assert_eq!(parse_target("rtsp://h:8554/front"), ("front".into(), None));
+        assert_eq!(parse_target("rtsp://h:8554/front/"), ("front".into(), None));
+        assert_eq!(
+            parse_target("rtsp://h:8554/front/trackID=1?a=b"),
+            ("front".into(), Some(1))
+        );
+        assert_eq!(parse_target("rtsp://h:8554"), (String::new(), None));
+        assert_eq!(parse_target("*"), (String::new(), None));
+    }
+
+    #[test]
+    fn parses_transport() {
+        assert_eq!(
+            parse_interleaved("RTP/AVP/TCP;unicast;interleaved=4-5", (0, 1)),
+            Some((4, 5))
+        );
+        assert_eq!(parse_interleaved("RTP/AVP/TCP;unicast", (2, 3)), Some((2, 3)));
+        assert_eq!(parse_interleaved("RTP/AVP;unicast;client_port=5000-5001", (0, 1)), None);
+        assert_eq!(
+            parse_interleaved(
+                "RTP/AVP;unicast;client_port=5000-5001,RTP/AVP/TCP;unicast;interleaved=0-1",
+                (8, 9)
+            ),
+            Some((0, 1))
+        );
+    }
+
+    #[test]
+    fn parses_requests_incrementally() {
+        let full = b"OPTIONS rtsp://h/front RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: t\r\n\r\n$\x01\x00\x02ab\
+SET_PARAMETER rtsp://h/front RTSP/1.0\r\ncseq: 2\r\nContent-Length: 3\r\n\r\nxyz";
+        let mut buf = BytesMut::new();
+        let mut got = Vec::new();
+        // Feed one byte at a time: nothing may be parsed early or lost.
+        for b in full {
+            buf.extend_from_slice(&[*b]);
+            while let Some(m) = parse_message(&mut buf).unwrap() {
+                got.push(m);
+            }
+        }
+        assert_eq!(got.len(), 3);
+        let Message::Request(r) = &got[0] else { panic!() };
+        assert_eq!(r.method, "OPTIONS");
+        assert_eq!(r.header("cseq"), Some("1"));
+        assert_eq!(got[1], Message::Interleaved);
+        let Message::Request(r) = &got[2] else { panic!() };
+        assert_eq!(r.method, "SET_PARAMETER");
+        assert_eq!(r.header("CSeq"), Some("2"));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn rejects_non_rtsp() {
+        let mut buf = BytesMut::from(&b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"[..]);
+        assert!(parse_message(&mut buf).is_err());
+    }
+}
