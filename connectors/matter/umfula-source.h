@@ -10,7 +10,9 @@
  *             type 2 FRAME = Annex-B access unit (flags bit 0 = key frame), 3 END = stream gone.
  *
  * Environment: UMFULA_SOCK (socket path), UMFULA_RINGS ("main=<stream>[,sub=<stream>]").
- * Frames flow only while a stream is started, i.e. while a controller watches.
+ * A started source holds the stream open but asks for frames (PLAY) only while SetPlaying(true): the camera-app
+ * calls that while a viewer (WebRTC session or push transport) is registered for the stream, so an allocated
+ * stream nobody watches costs nothing.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -20,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -43,7 +46,10 @@ public:
     UmfulaVideoSource(const UmfulaVideoSource &)             = delete;
     UmfulaVideoSource & operator=(const UmfulaVideoSource &) = delete;
 
-    bool Start(const char * ring, Sink sink);
+    // Opens the stream; frames flow from the start only when `play` is true.
+    bool Start(const char * ring, Sink sink, bool play = true);
+    // Starts (PLAY) or pauses (STOP) the frames; does nothing when already in that state.
+    void SetPlaying(bool play);
     void Stop();
 
 private:
@@ -52,6 +58,9 @@ private:
     int mFd = -1;
     std::thread mThread;
     std::atomic<bool> mStop{ false };
+    std::mutex mSendMutex;
+    bool mPlaying = false;
+    std::string mStream;
 };
 
 } // namespace Camera

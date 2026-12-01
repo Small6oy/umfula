@@ -142,7 +142,7 @@ bool UmfulaVideoSource::Describe(const char * ring, std::string & codec, uint16_
     return true;
 }
 
-bool UmfulaVideoSource::Start(const char * ring, Sink sink)
+bool UmfulaVideoSource::Start(const char * ring, Sink sink, bool play)
 {
     Stop();
     std::string info, stream = StreamFor(ring);
@@ -159,16 +159,32 @@ bool UmfulaVideoSource::Start(const char * ring, Sink sink)
         mFd = -1;
         return false;
     }
-    if (!SendLine(mFd, "PLAY\n"))
+    mStream  = stream;
+    mPlaying = false;
+    if (play && !SendLine(mFd, "PLAY\n"))
     {
         close(mFd);
         mFd = -1;
         return false;
     }
-    ChipLogProgress(Camera, "umfula: playing %s (%s)", stream.c_str(), info.c_str());
+    mPlaying = play;
+    ChipLogProgress(Camera, "umfula: %s %s (%s)", play ? "playing" : "opened, paused until watched:", stream.c_str(),
+                    info.c_str());
     mStop   = false;
     mThread = std::thread(&UmfulaVideoSource::Run, this, std::move(sink));
     return true;
+}
+
+void UmfulaVideoSource::SetPlaying(bool play)
+{
+    std::lock_guard<std::mutex> lock(mSendMutex);
+    if (mFd < 0 || play == mPlaying)
+        return;
+    if (SendLine(mFd, play ? "PLAY\n" : "STOP\n"))
+    {
+        mPlaying = play;
+        ChipLogProgress(Camera, "umfula: %s %s", play ? "playing" : "paused (nobody watching)", mStream.c_str());
+    }
 }
 
 void UmfulaVideoSource::Stop()
