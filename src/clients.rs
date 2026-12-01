@@ -30,6 +30,9 @@ pub struct Output {
     /// False while the connector is still being built: shown, not selectable.
     pub available: bool,
     pub note: &'static str,
+    /// A link every stream has (a URL or page any number of viewers use),
+    /// not a device that is added and set up.
+    pub link: bool,
 }
 
 /// Every output the page offers. A new connector is one more entry here
@@ -40,7 +43,8 @@ pub const OUTPUTS: &[Output] = &[
         label: "RTSP",
         summary: "A play URL for Frigate, Scrypted, VLC, ffmpeg or any RTSP player.",
         available: true,
-        note: "Served by umfula's own RTSP server: adding it starts nothing extra.",
+        note: "Every stream has one, shared by as many clients as you like. Served by umfula's own RTSP server; a client shows on the map when it connects.",
+        link: true,
     },
     Output {
         id: "homekit",
@@ -48,20 +52,23 @@ pub const OUTPUTS: &[Output] = &[
         summary: "The stream as a camera in Apple Home, paired with a setup code.",
         available: true,
         note: "Live view, passed through as the camera sends it: H.264 only, no sound yet. Runs rhkd (our Thingino HomeKit daemon) for this client only.",
+        link: false,
     },
     Output {
         id: "webrtc",
         label: "WebRTC (browser)",
         summary: "A live view page for any browser, and a WHEP URL for WHEP players.",
         available: true,
-        note: "Runs inside umfula and costs nothing until someone opens the page: then one small task per viewer. Video as the camera sends it; sound only when it is G.711 or Opus. Needs UDP from the viewer to umfula (LAN or VPN).",
+        note: "Every stream has one. Costs nothing until someone opens the page: then one small task per viewer. Video as the camera sends it; sound only when it is G.711 or Opus. Needs UDP from the viewer to umfula (LAN or VPN).",
+        link: true,
     },
     Output {
         id: "hls",
         label: "HLS (browser, iPhone, TV)",
         summary: "Live view over plain HTTP: a player page, and an .m3u8 playlist for Safari, Apple TV, VLC or any HLS player.",
         available: true,
-        note: "Runs inside umfula and costs nothing until someone opens it: then one muxer shared by everyone watching, stopped 30 s after the last request. Works through proxies and without UDP, one to a few seconds behind live. H.264 only; sound when it is AAC.",
+        note: "Every stream has one. Costs nothing until someone opens it: then one muxer shared by everyone watching, stopped 30 s after the last request. Works through proxies and without UDP, one to a few seconds behind live. H.264 only; sound when it is AAC.",
+        link: true,
     },
     Output {
         id: "onvif",
@@ -69,6 +76,7 @@ pub const OUTPUTS: &[Output] = &[
         summary: "The stream as an ONVIF camera, for NVRs that add cameras over ONVIF (UniFi Protect, Home Assistant, Synology, Blue Iris).",
         available: true,
         note: "Found by ONVIF discovery, with its own port and login. Video still flows as RTSP from umfula; snapshots come from umfula's page. No PTZ or events.",
+        link: false,
     },
     Output {
         id: "matter",
@@ -76,6 +84,7 @@ pub const OUTPUTS: &[Output] = &[
         summary: "The stream as a Matter 1.5 camera (Home Assistant 2026.11+, SmartThings), commissioned with a QR code.",
         available: true,
         note: "Live view over WebRTC and snapshots, passed through as the camera sends it: H.264 only, no sound yet. Runs the Matter SDK camera app for this client only.",
+        link: false,
     },
 ];
 
@@ -103,6 +112,22 @@ pub struct ClientConfig {
     pub sub: Option<String>,
     /// Seconds since 1970.
     pub created: u64,
+}
+
+impl ClientConfig {
+    /// The stand-in for a stream's own link (`/play/<stream>`,
+    /// `/hls/<stream>`): named after the stream, never saved.
+    pub fn for_stream(stream: &str, output: &str) -> Self {
+        Self {
+            id: stream.to_string(),
+            name: stream.to_string(),
+            stream: stream.to_string(),
+            output: output.to_string(),
+            address: None,
+            sub: None,
+            created: 0,
+        }
+    }
 }
 
 pub struct Clients {
@@ -153,6 +178,7 @@ impl Clients {
                     json!({
                         "id": o.id, "label": o.label, "summary": o.summary,
                         "available": ready,
+                        "link": o.link,
                         "note": if o.available && !ready { "Not installed in this build of umfula." } else { o.note },
                     })
                 })

@@ -81,8 +81,18 @@ impl Hls {
         }
     }
 
+    /// Every stream has a player of its own, under the stream's name:
+    /// nothing has to be added first. Made the first time it is asked for.
+    fn ensure(&self, id: &str) {
+        let mut map = self.clients.lock().unwrap();
+        if !map.contains_key(id) && self.hub.get(id).is_some() {
+            map.insert(id.to_string(), Entry { cfg: ClientConfig::for_stream(id, "hls"), session: None });
+        }
+    }
+
     /// The client's name and stream.
     pub fn name(&self, id: &str) -> Option<(String, String)> {
+        self.ensure(id);
         self.clients.lock().unwrap().get(id).map(|e| (e.cfg.name.clone(), e.cfg.stream.clone()))
     }
 
@@ -104,8 +114,9 @@ impl Hls {
 
     /// The client's muxer, started on the first request.
     fn session(self: &Arc<Self>, id: &str, from: IpAddr) -> Result<Arc<Session>, Refused> {
+        self.ensure(id);
         let mut map = self.clients.lock().unwrap();
-        let e = map.get_mut(id).ok_or_else(|| Refused(404, "no HLS client with this id".into()))?;
+        let e = map.get_mut(id).ok_or_else(|| Refused(404, "no stream or HLS client with this name".into()))?;
         if let Some(s) = &e.session
             && !s.ended()
         {

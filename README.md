@@ -139,9 +139,18 @@ Turn discovery off with `[discovery] enabled = false`, or only the ONVIF part wi
 
 ## Clients
 
-An RTSP client does not have to be added: anything that plays a stream shows on the map by itself, by address and program, for as long as it is connected. Open it to give it a name; the name is saved for that address and program.
+Every stream always has these links, shown under **Ways to watch** in its details panel. Nothing has to be added, any number of clients can use the same link, and a link costs nothing until someone connects:
 
-**Add client** (top right, or from a stream's details panel) records who receives a stream and how: pick the output, the stream and a name. An RTSP client gets its own play URL (`rtsp://host:8554/front?client=<id>`); when a connection arrives with that URL, umfula knows whose it is, so the map shows the client by name with its address and whether it is connected. An ONVIF client hands the same kind of URL to the NVR. The plain URL (`rtsp://host:8554/front`) keeps working; for a client that stays on it, an IP address can be set under **Edit** to match it instead. Added clients are saved in `data_dir/clients.json`. A stream with added clients cannot be removed until they are.
+| Link | Address |
+|---|---|
+| RTSP | `rtsp://host:8554/<stream>` |
+| WebRTC page and WHEP URL | `http://host:8555/play/<stream>`, `/whep/<stream>` |
+| HLS page and playlist | `http://host:8555/hls/<stream>`, `/hls/<stream>/index.m3u8` |
+| Snapshot | `http://host:8555/snapshot/<stream>.jpg` |
+
+Whatever connects shows on the map by itself, by address and program, for as long as it is connected. Open it to give it a name; the name is saved for that address and program.
+
+**Add client** (top right, or from a stream's details panel) asks how the client will connect. For a link (RTSP, WebRTC, HLS) it only shows the link for the chosen stream. For HomeKit, ONVIF and Matter, umfula sets up a camera for the client: pick the stream and a name. Added clients are saved in `data_dir/clients.json`. A stream with added clients cannot be removed until they are.
 
 | Output | State |
 |---|---|
