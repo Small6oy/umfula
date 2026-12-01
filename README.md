@@ -144,9 +144,11 @@ Turn discovery off with `[discovery] enabled = false`, or only the ONVIF part wi
 |---|---|
 | RTSP | Available. Gives the play URL; served by the built-in RTSP server. |
 | Apple HomeKit | Available. The stream becomes a camera in Apple Home: the page shows a setup code to enter in the Home app. Live view only for now: video passes through as the camera sends it (H.264; no sound, no re-encoding). Optionally a smaller stream of the same camera for phones and remote viewing. |
-| Matter | After HomeKit: a Matter 1.5 camera on the Matter SDK camera app. |
+| Matter | Available. The stream becomes a Matter 1.5 camera: the page shows a QR code and a manual pairing code. Live view over WebRTC and snapshots; video passes through as the camera sends it (H.264; no sound yet). Controllers: Home Assistant 2026.11+ (with the matter.js Matter Server), SmartThings; Apple, Google and Alexa have no Matter camera support yet. |
 
 **An output costs nothing until a client uses it.** RTSP starts nothing extra. Each HomeKit client runs its own [rhkd](https://github.com/Small6oy/thingino-homekit) process (about 3 MB of memory, no CPU while idle), started when the client is added and stopped when it is removed; with no HomeKit client there is no process, no open port and no mDNS responder. rhkd reads video over a Unix socket in the data folder, and only while Home is watching.
+
+Each Matter client runs its own Matter SDK camera program (`chip-camera-app`, built from `connectors/matter/`; about 9 MB), with its own Matter port from 5560 up and its state in `data_dir/clients/<id>/`. Removing the client removes the camera from every controller. It uses the SDK's test vendor ID and certificates: the controller has to accept development devices (the Matter Server's `--enable-test-net-dcl`).
 
 HomeKit details:
 
