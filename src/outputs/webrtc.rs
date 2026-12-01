@@ -78,7 +78,17 @@ impl WebRtc {
         }
     }
 
+    /// Every stream has a live view of its own, under the stream's name:
+    /// nothing has to be added first. Made the first time it is asked for.
+    fn ensure(&self, id: &str) {
+        let mut map = self.clients.lock().unwrap();
+        if !map.contains_key(id) && self.hub.get(id).is_some() {
+            map.insert(id.to_string(), Entry { cfg: ClientConfig::for_stream(id, "webrtc"), viewers: HashMap::new() });
+        }
+    }
+
     pub fn name(&self, id: &str) -> Option<String> {
+        self.ensure(id);
         self.clients.lock().unwrap().get(id).map(|e| e.cfg.name.clone())
     }
 
@@ -108,9 +118,10 @@ impl WebRtc {
     /// Answers a viewer's SDP offer and starts its session. Returns the
     /// session id and the SDP answer.
     pub async fn offer(self: &Arc<Self>, id: &str, from: IpAddr, offer: &str) -> Result<(String, String), Refused> {
+        self.ensure(id);
         let (cfg, count) = {
             let map = self.clients.lock().unwrap();
-            let e = map.get(id).ok_or_else(|| Refused(404, "no WebRTC client with this id".into()))?;
+            let e = map.get(id).ok_or_else(|| Refused(404, "no stream or WebRTC client with this name".into()))?;
             (e.cfg.clone(), e.viewers.len())
         };
         if count >= MAX_VIEWERS {

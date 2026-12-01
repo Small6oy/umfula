@@ -108,7 +108,7 @@ fn viewer(headers: &HeaderMap, conn: SocketAddr) -> IpAddr {
 async fn play(State(o): State<Arc<Outputs>>, Path(id): Path<String>) -> Response {
     match o.webrtc.name(&id) {
         Some(name) => Html(webrtc::play_page(&id, &name)).into_response(),
-        None => (StatusCode::NOT_FOUND, "no WebRTC client with this id").into_response(),
+        None => (StatusCode::NOT_FOUND, "no stream or WebRTC client with this name").into_response(),
     }
 }
 
@@ -148,7 +148,7 @@ async fn hls_page(State(o): State<Arc<Outputs>>, Path(id): Path<String>) -> Resp
             let poster = o.snapshots.available().then(|| format!("/snapshot/{}.jpg?width=1280", onvif_device::url_path(&stream)));
             Html(hls::page(&id, &name, poster.as_deref())).into_response()
         }
-        None => (StatusCode::NOT_FOUND, "no HLS client with this id").into_response(),
+        None => (StatusCode::NOT_FOUND, "no stream or HLS client with this name").into_response(),
     }
 }
 
