@@ -126,7 +126,7 @@ async fn main() -> anyhow::Result<()> {
     let clients = std::sync::Arc::new(clients::Clients::load(
         cfg.data_dir.as_deref(),
         cfg.data_dir.as_ref().map(|d| homekit::HomeKit::new(hub.clone(), Some(d.clone()))),
-        cfg.data_dir.as_ref().map(|d| matter::Matter::new(hub.clone(), Some(d.clone()))),
+        cfg.data_dir.as_ref().map(|d| matter::Matter::new(hub.clone(), Some(d.clone()), outputs.as_ref().map(|o| o.snapshots.clone()))),
         outputs.clone(),
     )?);
     if !clients.list().is_empty() {

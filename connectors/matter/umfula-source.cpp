@@ -22,6 +22,8 @@ namespace {
 constexpr uint8_t kInfo    = 1;
 constexpr uint8_t kFrame   = 2;
 constexpr uint8_t kEnd     = 3;
+constexpr uint8_t kPicture   = 4;
+constexpr uint8_t kNoPicture = 5;
 constexpr uint32_t kMaxLen = 8u << 20;
 
 bool ReadFull(int fd, void * buf, size_t len)
@@ -123,6 +125,84 @@ std::string UmfulaVideoSource::StreamFor(const char * ring)
         pos = end + 1;
     }
     return {};
+}
+
+bool UmfulaVideoSource::Snapshot(const char * ring, uint32_t width, int quality, std::vector<uint8_t> & jpeg,
+                                 std::string & why)
+{
+    std::string info;
+    int fd = Open(StreamFor(ring), info);
+    if (fd < 0)
+    {
+        why = "cannot open the stream";
+        return false;
+    }
+    timeval tv{ 20, 0 }; // umfula may wait up to 12 s for a key frame, then decodes
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    bool ok = false;
+    if (!SendLine(fd, "SNAP " + std::to_string(width) + " " + std::to_string(quality) + "\n"))
+    {
+        why = "umfula did not take the request";
+    }
+    else
+    {
+        uint8_t type = 0, flags = 0;
+        int64_t ts = 0;
+        std::vector<uint8_t> body;
+        while (true)
+        {
+            if (!ReadMessage(fd, type, flags, ts, body))
+            {
+                why = "no answer from umfula";
+                break;
+            }
+            if (type == kPicture)
+            {
+                ok = !body.empty();
+                jpeg.swap(body);
+                if (!ok)
+                    why = "empty picture";
+                break;
+            }
+            if (type == kNoPicture || type == kEnd)
+            {
+                why.assign(body.begin(), body.end());
+                break;
+            }
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+bool UmfulaVideoSource::JpegSize(const std::vector<uint8_t> & j, uint16_t & width, uint16_t & height)
+{
+    size_t i = 2;
+    if (j.size() < 4 || j[0] != 0xFF || j[1] != 0xD8)
+        return false;
+    while (i + 4 <= j.size())
+    {
+        if (j[i] != 0xFF)
+            return false;
+        uint8_t m = j[i + 1];
+        if (m == 0xFF)
+        {
+            i++;
+            continue;
+        }
+        size_t len = static_cast<size_t>(j[i + 2]) << 8 | j[i + 3];
+        bool sof   = m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC;
+        if (sof && i + 9 <= j.size())
+        {
+            height = static_cast<uint16_t>(j[i + 5] << 8 | j[i + 6]);
+            width  = static_cast<uint16_t>(j[i + 7] << 8 | j[i + 8]);
+            return width > 0 && height > 0;
+        }
+        if (len < 2)
+            return false;
+        i += 2 + len;
+    }
+    return false;
 }
 
 bool UmfulaVideoSource::Describe(const char * ring, std::string & codec, uint16_t & width, uint16_t & height)

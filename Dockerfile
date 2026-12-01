@@ -26,11 +26,11 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     && /root/.cargo/bin/cargo build --release --locked && cp target/release/umfula-snap /umfula-snap
 
 # Ubuntu 24.04 because the Matter connector (connectors/matter) is built against its libraries. They are only
-# loaded when a Matter client is added: GStreamer (snapshots), FFmpeg, curl, OpenSSL, mbedTLS, GLib.
+# loaded when a Matter client is added: FFmpeg (also umfula-snap), curl, OpenSSL, mbedTLS, GLib. No GStreamer:
+# the connector is built against connectors/matter/gst-off.
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-        gstreamer1.0-libav libavcodec60 libavformat60 libavutil58 libcurl4t64 libssl3t64 libmbedcrypto7t64 \
+        libavcodec60 libavformat60 libavutil58 libcurl4t64 libssl3t64 libmbedcrypto7t64 \
         libglib2.0-0t64 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 65532 --no-create-home --shell /usr/sbin/nologin nonroot

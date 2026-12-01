@@ -60,17 +60,19 @@ struct Running {
 
 pub struct Matter {
     hub: Arc<Hub>,
+    /// Answers the camera program's snapshot requests (SNAP on the media socket).
+    snapshots: Option<Arc<crate::outputs::snapshot::Snapshots>>,
     data_dir: Option<PathBuf>,
     bin_dir: PathBuf,
     running: Mutex<HashMap<String, Running>>,
 }
 
 impl Matter {
-    pub fn new(hub: Arc<Hub>, data_dir: Option<PathBuf>) -> Arc<Self> {
+    pub fn new(hub: Arc<Hub>, data_dir: Option<PathBuf>, snapshots: Option<Arc<crate::outputs::snapshot::Snapshots>>) -> Arc<Self> {
         let bin_dir = std::env::var_os("UMFULA_CONNECTORS")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/usr/local/libexec/umfula/bin"));
-        Arc::new(Self { hub, data_dir, bin_dir, running: Mutex::new(HashMap::new()) })
+        Arc::new(Self { hub, snapshots, data_dir, bin_dir, running: Mutex::new(HashMap::new()) })
     }
 
     /// True when the Matter camera program is installed.
@@ -245,7 +247,7 @@ impl Matter {
             allowed.push(sub.clone());
             rings.push_str(&format!(",sub={sub}"));
         }
-        let media = tokio::spawn(crate::media::serve(listener, self.hub.clone(), allowed, label.to_string()));
+        let media = tokio::spawn(crate::media::serve(listener, self.hub.clone(), allowed, label.to_string(), self.snapshots.clone()));
         let _media = AbortOnDrop(media);
 
         let mut child = Command::new(self.bin_dir.join(BINARY))
