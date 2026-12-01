@@ -1,0 +1,57 @@
+/* Shared by the design previews under /designs/. Same palette as the main page. */
+:root {
+  color-scheme: light;
+  --surface: #fcfcfb; --raised: #ffffff; --sunken: #f3f2ee;
+  --text: #0b0b0b; --text-2: #52514e; --muted: #898781; --line: #e1e0d9;
+  --in: #2a78d6; --out: #eb6834;
+  --good: #0ca30c; --warning: #fab219; --critical: #d03b3b;
+  --shadow: 0 8px 28px rgba(0,0,0,.14);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --surface: #1a1a19; --raised: #232322; --sunken: #141413;
+    --text: #f0efec; --text-2: #c3c2b7; --muted: #898781; --line: #2c2c2a;
+    --in: #3987e5; --out: #d95926;
+    --shadow: 0 8px 28px rgba(0,0,0,.5);
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--surface); color: var(--text); display: flex; flex-direction: column; }
+button { font: inherit; color: inherit; }
+a { color: inherit; }
+.num { font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); }
+.t2 { color: var(--text-2); }
+header.um { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+header.um img { width: 28px; height: 28px; border-radius: 7px; }
+header.um b { font-size: 16px; }
+header.um nav { display: flex; gap: 4px; margin-left: 12px; background: var(--sunken); border: 1px solid var(--line); border-radius: 9px; padding: 3px; }
+header.um nav a { text-decoration: none; padding: 4px 11px; border-radius: 6px; color: var(--text-2); font-size: 13px; white-space: nowrap; }
+header.um nav a.on { background: var(--raised); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+header.um .note { margin-left: auto; font-size: 12px; color: var(--muted); }
+main { flex: 1; min-height: 0; position: relative; overflow: auto; scrollbar-gutter: stable; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+.dot.live { background: var(--good); } .dot.connecting { background: var(--warning); } .dot.retrying { background: var(--critical); }
+.chip { display: inline-block; width: 10px; height: 10px; border-radius: 3px; flex: none; }
+.tag { display: inline-block; font-size: 11px; padding: 1px 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--text-2); white-space: nowrap; }
+.card { background: var(--raised); border: 1px solid var(--line); border-radius: 12px; }
+.sect { font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+/* floating details panel */
+#um-panel { position: fixed; top: 64px; right: 16px; width: 380px; max-width: calc(100vw - 32px); max-height: calc(100vh - 84px); overflow: auto; background: var(--raised); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); padding: 16px; z-index: 20; }
+#um-panel[hidden] { display: none; }
+#um-panel h2 { margin: 0 28px 2px 0; font-size: 16px; display: flex; gap: 8px; align-items: center; }
+#um-panel .x { position: absolute; top: 10px; right: 10px; border: 0; background: none; font-size: 20px; line-height: 1; cursor: pointer; color: var(--muted); padding: 4px 8px; }
+#um-panel dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; margin: 12px 0; font-size: 13px; }
+#um-panel dt { color: var(--muted); } #um-panel dd { margin: 0; overflow-wrap: anywhere; }
+#um-panel table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 6px; }
+#um-panel td, #um-panel th { text-align: left; padding: 5px 0; border-top: 1px solid var(--line); font-weight: 400; }
+#um-panel th { color: var(--muted); font-size: 12px; border-top: 0; }
+#um-panel td:last-child, #um-panel th:last-child { text-align: right; }
+#um-panel .open { display: inline-block; margin-top: 12px; font-size: 13px; color: var(--in); }
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--text-2); align-items: center; flex-wrap: wrap; }
+.legend span { display: inline-flex; gap: 6px; align-items: center; }
+.legend i { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+#um-tip { position: fixed; pointer-events: none; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow); padding: 6px 9px; font-size: 12px; z-index: 30; white-space: nowrap; }
+#um-tip[hidden] { display: none; }

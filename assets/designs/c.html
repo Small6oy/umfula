@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>umfula · design C: Patch bay</title>
+<link rel="icon" href="/logo.svg">
+<link rel="stylesheet" href="/designs/common.css">
+<style>
+  #wrap { padding: 16px 20px 24px; }
+  #sum { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  #sum span { border: 1px solid var(--line); border-radius: 999px; padding: 3px 12px; font-size: 13px; color: var(--text-2); }
+  #sum b { color: var(--text); }
+  #grid { overflow: auto; }
+  table { border-collapse: separate; border-spacing: 2px; }
+  th, td { padding: 0; font-weight: 400; text-align: left; }
+  th.grp { font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); padding: 0 8px 4px; border-bottom: 2px solid var(--line); white-space: nowrap; }
+  th.col { width: 112px; min-width: 112px; padding: 8px; vertical-align: bottom; cursor: pointer; border-radius: 8px; }
+  th.col b { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 96px; }
+  th.col span { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 96px; }
+  th.rowh { min-width: 300px; padding: 6px 10px 6px 8px; cursor: pointer; border-radius: 8px; position: sticky; left: 0; background: var(--surface); z-index: 1; }
+  th.rowh .l1 { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+  th.rowh .l1 .r { margin-left: auto; font-weight: 400; color: var(--text-2); }
+  th.rowh .bar { height: 4px; border-radius: 2px; background: var(--sunken); margin-top: 5px; overflow: hidden; }
+  th.rowh .bar i { display: block; height: 100%; border-radius: 0 2px 2px 0; }
+  th.devh { padding: 14px 8px 4px; font-size: 12px; color: var(--text-2); position: sticky; left: 0; background: var(--surface); }
+  td.cell { height: 46px; text-align: center; border-radius: 8px; background: var(--sunken); font-size: 12px; cursor: pointer; position: relative; }
+  td.cell.on { color: var(--text); font-weight: 600; }
+  td.cell.wait { background: none; border: 1.5px dashed var(--line); color: var(--muted); }
+  td.cell small { display: block; font-size: 10px; font-weight: 400; color: var(--text-2); }
+  td.tot, th.tot { padding: 0 10px; text-align: right; white-space: nowrap; color: var(--text-2); }
+  tr.totr td { padding-top: 8px; text-align: center; font-size: 12px; color: var(--text-2); }
+  .hl { outline: 2px solid var(--text-2); outline-offset: -2px; }
+  th.col:hover, th.rowh:hover { background: var(--sunken); }
+  #key { display: flex; gap: 18px; align-items: center; margin-top: 18px; font-size: 12px; color: var(--text-2); flex-wrap: wrap; }
+  #key .ramp { width: 120px; height: 10px; border-radius: 5px; background: linear-gradient(90deg, color-mix(in srgb, var(--in) 14%, var(--sunken)), color-mix(in srgb, var(--in) 70%, var(--sunken))); }
+  #key .sw { display: inline-block; width: 22px; height: 14px; border-radius: 4px; vertical-align: -2px; margin-right: 6px; }
+</style>
+</head>
+<body>
+<main><div id="wrap">
+  <div id="sum"></div>
+  <div id="grid"></div>
+  <div id="key"></div>
+</div></main>
+<script src="/designs/common.js"></script>
+<script>
+'use strict';
+const { esc, fmtRate, STATE } = UM;
+const short = b => b == null ? '…' : b >= 1e6 ? (b / 1e6).toFixed(2) + ' M' : b >= 1e3 ? Math.round(b / 1e3) + ' k' : Math.round(b) + '';
+function render(m) {
+  document.getElementById('sum').innerHTML =
+    `<span>In <b class="num">${fmtRate(m.tin)}</b></span><span>Out <b class="num">${fmtRate(m.tout)}</b></span>` +
+    `<span><b>${m.live}</b> of ${m.streams.length} streams live</span><span><b>${m.conns}</b> connections</span>`;
+  const cols = [], groups = [];
+  for (const o of m.outputs) {
+    const ks = m.sinks.filter(k => k.output === o.id);
+    if (ks.length) { groups.push([o.label, ks.length]); cols.push(...ks); }
+  }
+  const maxL = Math.max(1, ...m.links.map(l => l.rate || 0)), maxIn = Math.max(1, ...m.streams.map(s => s.in || 0));
+  let h = `<table><thead><tr><th></th>${groups.map(([l, n]) => `<th class="grp" colspan="${n}">${esc(l)}</th>`).join('')}<th></th></tr>` +
+    `<tr><th class="sect" style="vertical-align:bottom;padding:0 8px 8px">Stream → client, bit/s</th>${cols.map((k, i) => `<th class="col" data-k="${esc(k.key)}" data-c="${i}"><b>${esc(k.name)}</b><span>${esc(k.sub)}</span></th>`).join('')}<th class="tot sect" style="vertical-align:bottom;padding-bottom:8px">Out</th></tr></thead><tbody>`;
+  for (const v of m.devices) {
+    if (!v.streams.length) continue;
+    h += `<tr><th class="devh" colspan="${cols.length + 2}"><span class="chip" style="background:${v.color}"></span> ${esc(v.name)} <span class="muted">· ${esc(v.sub)}</span></th></tr>`;
+    for (const s of v.streams) {
+      h += `<tr><th class="rowh" data-s="${esc(s.name)}"><div class="l1"><span class="dot ${s.state}"></span>${esc(s.name)}<span class="r num">${s.state === 'idle' ? 'Idle' : fmtRate(s.in)}</span></div><div class="bar"><i style="width:${(s.in || 0) / maxIn * 100}%;background:${v.color}"></i></div></th>`;
+      cols.forEach((k, i) => {
+        const l = s.links.find(l => l.sink === k);
+        if (!l) h += `<td class="cell" data-c="${i}" data-s="${esc(s.name)}" title="${esc(k.name)} does not play ${esc(s.name)}"></td>`;
+        else if (!l.conns) h += `<td class="cell wait" data-c="${i}" data-s="${esc(s.name)}" data-k="${esc(k.key)}" title="${esc(k.name)} is set up for ${esc(s.name)} but not connected">ready</td>`;
+        else h += `<td class="cell on num" data-c="${i}" data-s="${esc(s.name)}" data-k="${esc(k.key)}" style="background:color-mix(in srgb, var(--in) ${Math.round(14 + (l.rate || 0) / maxL * 56)}%, var(--sunken))" title="${esc(s.name)} to ${esc(k.name)} (${esc(k.sub)}): ${fmtRate(l.rate)}, ${l.conns} connection${l.conns === 1 ? '' : 's'}">${short(l.rate)}${l.conns > 1 ? `<small>${l.conns} connections</small>` : ''}</td>`;
+      });
+      h += `<td class="tot num">${s.clients ? fmtRate(s.out) : '–'}</td></tr>`;
+    }
+  }
+  h += `<tr class="totr"><th class="rowh sect" style="cursor:default;text-align:right">Receives</th>${cols.map(k => `<td class="num">${k.conns ? short(k.rate) : '–'}</td>`).join('')}<td class="tot num"><b>${fmtRate(m.tout)}</b></td></tr></tbody></table>`;
+  const found = m.devices.filter(v => v.kind === 'found');
+  if (found.length) h += `<p class="t2" style="margin:16px 8px 0">Found on the network, not adopted: ${found.map(v => `<a href="/#device=${encodeURIComponent(v.key)}">${esc(v.name)}</a>`).join(', ')}</p>`;
+  document.getElementById('grid').innerHTML = h;
+  document.getElementById('key').innerHTML =
+    `<span>Lower rate</span><span class="ramp"></span><span>Higher rate</span>` +
+    `<span><i class="sw" style="background:var(--sunken)"></i>not playing</span>` +
+    `<span><i class="sw" style="border:1.5px dashed var(--line)"></i>set up, not connected</span>` +
+    `<span>Click a stream, a client or a cell for details.</span>`;
+}
+const grid = document.getElementById('grid');
+grid.addEventListener('mouseover', e => {
+  for (const x of grid.querySelectorAll('.hl')) x.classList.remove('hl');
+  const c = e.target.closest('td.cell');
+  if (!c) return;
+  grid.querySelector(`th.col[data-c="${c.dataset.c}"]`)?.classList.add('hl');
+  c.parentElement.querySelector('th.rowh')?.classList.add('hl');
+});
+grid.addEventListener('mouseleave', () => { for (const x of grid.querySelectorAll('.hl')) x.classList.remove('hl'); });
+grid.addEventListener('click', e => {
+  const el = e.target.closest('[data-k], [data-s]');
+  UM.panel(!el ? null : el.matches('th.col') ? UM.sinkDetail(el.dataset.k) : UM.streamDetail(el.dataset.s));
+});
+UM.start('/designs/c', render);
+</script>
+</body>
+</html>
