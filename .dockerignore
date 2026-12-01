@@ -2,3 +2,4 @@ target
 .git
 deploy
 umfula.toml
+connectors/snap/target

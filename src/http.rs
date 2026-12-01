@@ -230,6 +230,7 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
         "outputs": app.clients.outputs_json(),
         "clients_enabled": app.clients.enabled(),
         "clients": app.clients.list_json(),
+        "snapshots": app.outputs.as_ref().is_some_and(|o| o.snapshots.available()),
     }))
 }
 

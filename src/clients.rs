@@ -57,11 +57,18 @@ pub const OUTPUTS: &[Output] = &[
         note: "Runs inside umfula and costs nothing until someone opens the page: then one small task per viewer. Video as the camera sends it; sound only when it is G.711 or Opus. Needs UDP from the viewer to umfula (LAN or VPN).",
     },
     Output {
+        id: "hls",
+        label: "HLS (browser, iPhone, TV)",
+        summary: "Live view over plain HTTP: a player page, and an .m3u8 playlist for Safari, Apple TV, VLC or any HLS player.",
+        available: true,
+        note: "Runs inside umfula and costs nothing until someone opens it: then one muxer shared by everyone watching, stopped 30 s after the last request. Works through proxies and without UDP, one to a few seconds behind live. H.264 only; sound when it is AAC.",
+    },
+    Output {
         id: "onvif",
         label: "ONVIF camera",
         summary: "The stream as an ONVIF camera, for NVRs that add cameras over ONVIF (UniFi Protect, Home Assistant, Synology, Blue Iris).",
         available: true,
-        note: "Found by ONVIF discovery, with its own port and login. Video still flows as RTSP from umfula. No snapshots, PTZ or events.",
+        note: "Found by ONVIF discovery, with its own port and login. Video still flows as RTSP from umfula; snapshots come from umfula's page. No PTZ or events.",
     },
     Output {
         id: "matter",
@@ -103,7 +110,7 @@ pub struct Clients {
     list: Mutex<Vec<ClientConfig>>,
     homekit: Option<Arc<HomeKit>>,
     matter: Option<Arc<Matter>>,
-    /// WebRTC and ONVIF, which run inside umfula.
+    /// WebRTC, HLS and ONVIF, which run inside umfula.
     outputs: Option<Arc<Outputs>>,
 }
 
@@ -132,7 +139,7 @@ impl Clients {
             && match o.id {
                 "homekit" => self.homekit.as_ref().is_some_and(|h| h.available()),
                 "matter" => self.matter.as_ref().is_some_and(|m| m.available()),
-                "webrtc" | "onvif" => self.outputs.is_some(),
+                "webrtc" | "hls" | "onvif" => self.outputs.is_some(),
                 _ => true,
             }
     }
@@ -386,7 +393,7 @@ impl Clients {
                 Some(m) => m.start(c),
                 None => tracing::warn!(client = %c.name, "Matter is off (no data_dir)"),
             },
-            "webrtc" | "onvif" => match &self.outputs {
+            "webrtc" | "hls" | "onvif" => match &self.outputs {
                 Some(o) => {
                     o.start(c);
                 }

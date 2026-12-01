@@ -28,3 +28,8 @@ derived from xiu's protocol/rtsp/src/rtp/{rtp_h264,rtp_h265,rtp_aac}.rs.
 
 The RTSP client is retina (https://github.com/scottlamb/retina), used as a
 dependency under its MIT OR Apache-2.0 licence.
+
+assets/hls.light.min.js is hls.js 1.7.4 (https://github.com/video-dev/hls.js),
+light build, unmodified, served to browsers for the HLS player page. It is
+licensed under the Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0),
+Copyright (c) 2017 Dailymotion (http://www.dailymotion.com) and hls.js contributors.

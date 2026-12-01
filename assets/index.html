@@ -125,6 +125,7 @@ const fmtDur = s => s == null ? '–' : s >= 86400 ? Math.floor(s/86400) + ' d '
 const STATE_TEXT = { live: 'Live', idle: 'Idle', connecting: 'Connecting', retrying: 'Retrying' };
 
 let data = null, model = null, selected = null, hover = null, listView = false;
+const snaps = {};             // stream -> { url } or { err }: the last snapshot taken from the page
 const prev = new Map();      // key -> {bytes, t}
 const rates = new Map();     // key -> bit/s
 const hist = new Map();      // key -> [{t, a, b}]
@@ -190,7 +191,7 @@ function build(d) {
   // stream, otherwise shown as a waiting (dashed) node.
   const added = [];
   for (const a of d.clients || []) {
-    const g = [...groups.values()].find(g => !g.added && (a.output === 'homekit' || a.output === 'matter' ? g.ua === (a.output === 'homekit' ? 'HomeKit: ' : 'Matter: ') + a.name : a.output === 'webrtc' ? g.ua === 'WebRTC: ' + a.name : a.address && g.ip === a.address && g.conns.some(c => c.stream === a.stream)));
+    const g = [...groups.values()].find(g => !g.added && (a.output === 'homekit' || a.output === 'matter' ? g.ua === (a.output === 'homekit' ? 'HomeKit: ' : 'Matter: ') + a.name : a.output === 'webrtc' ? g.ua === 'WebRTC: ' + a.name : a.output === 'hls' ? g.ua === 'HLS: ' + a.name : a.address && g.ip === a.address && g.conns.some(c => c.stream === a.stream)));
     if (g) { g.added = a; g.id = 'ac:' + a.id; }
     else added.push({ id: 'ac:' + a.id, ip: a.address || '', ua: '', conns: [], added: a });
   }
@@ -374,7 +375,7 @@ function draw(now = performance.now()) {
     ctx.font = '600 13.5px system-ui, sans-serif'; ctx.fillStyle = css.text;
     ctx.fillText(fit(g.added ? g.added.name : g.ip, n.w - 60 - rw), n.x + 46, n.y + 18);
     ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = css['text-2'];
-    const sub = g.added && !g.conns.length ? g.added.stream + ' · ' + (g.added.homekit ? hkState(g.added.homekit) : g.added.matter ? mtState(g.added.matter) : g.added.webrtc ? rtcState(g.added.webrtc) : g.added.address ? 'not connected' : 'no address given') : (g.added ? g.ip + ' · ' : '') + (g.ua || 'unknown client') + (g.conns.length > 1 ? ' · ' + g.conns.length + ' connections' : '');
+    const sub = g.added && !g.conns.length ? g.added.stream + ' · ' + (g.added.homekit ? hkState(g.added.homekit) : g.added.matter ? mtState(g.added.matter) : g.added.webrtc ? rtcState(g.added.webrtc) : g.added.hls ? hlsState(g.added.hls) : g.added.address ? 'not connected' : 'no address given') : (g.added ? g.ip + ' · ' : '') + (g.ua || 'unknown client') + (g.conns.length > 1 ? ' · ' + g.conns.length + ' connections' : '');
     ctx.fillText(fit(sub, n.w - 58), n.x + 46, n.y + 35);
   }
   if (!lay.cls.length) { ctx.font = '13px system-ui, sans-serif'; ctx.fillStyle = css['text-2']; ctx.textAlign = 'right'; ctx.fillText('No clients yet. Use Add client.', W - PAD, TOP + 20); ctx.textAlign = 'left'; }
@@ -524,19 +525,32 @@ function webrtcSection(a) {
     <div class="actions"><a class="btn primary" href="${esc(page)}" target="_blank" rel="noopener">Open live view</a><button class="btn" id="copy" data-url="${esc(whep)}">Copy WHEP URL</button></div>
     <div class="dim" style="font-size:12px;margin-top:6px">Nothing runs until the page is opened; each viewer then gets its own connection, ended when the page closes. Video as the camera sends it (H.265 plays only where the browser supports it); sound only for G.711 or Opus. The browser must reach this host over UDP, so it works on the LAN or a VPN.</div>`;
 }
+function hlsState(h) {
+  if (h.error) return 'stopped: ' + h.error;
+  const n = (h.viewers || []).length;
+  return n ? n + (n === 1 ? ' viewer' : ' viewers') + ' watching' : h.running ? 'running, nobody watching' : 'nobody watching';
+}
+function hlsSection(a) {
+  const h = a.hls || {}, page = location.origin + (h.page || '/hls/' + a.id), m3u8 = location.origin + (h.playlist || '/hls/' + a.id + '/index.m3u8');
+  const viewers = (h.viewers || []).map(v => `${esc(v.from)} · ${esc(fmtDur(v.secs))}`).join('<br>');
+  return `<h3>HLS live view</h3><div class="status"><span class="dot ${(h.viewers || []).length ? 'live' : h.error ? 'error' : 'closed'}"></span>${esc(hlsState(h))}</div>
+    <dl style="margin-top:8px"><dt>Page</dt><dd><a href="${esc(page)}" target="_blank" rel="noopener"><code>${esc(page)}</code></a></dd><dt>Playlist</dt><dd><code>${esc(m3u8)}</code></dd>${viewers ? `<dt>Viewers</dt><dd>${viewers}</dd>` : ''}</dl>
+    <div class="actions"><a class="btn primary" href="${esc(page)}" target="_blank" rel="noopener">Open live view</a><button class="btn" id="copy" data-url="${esc(m3u8)}">Copy playlist URL</button></div>
+    <div class="dim" style="font-size:12px;margin-top:6px">Nothing runs until the page or playlist is opened; then one muxer serves everyone watching and stops 30 s after the last request. Plain HTTP, so it works through proxies and without UDP. Low-latency players (this page, Safari) run a second or two behind live, others a few segments. H.264 only; sound when the camera sends AAC.</div>`;
+}
 function onvifSection(a) {
   const o = a.onvif || {}, host = location.hostname, port = o.port || location.port, svc = `http://${host}:${port}${o.path || ''}`;
   return `<h3>ONVIF camera</h3><div class="dim" style="margin-top:4px">In the NVR, add an ONVIF camera: it should find <b>${esc(a.name)}</b> by itself. Otherwise give it the address and port below (this client's own port).</div>
     <dl style="margin-top:8px"><dt>Address</dt><dd><code>${esc(host)}</code> port <code>${esc(port)}</code></dd><dt>User</dt><dd><code>${esc(o.username || '')}</code></dd><dt>Password</dt><dd><code>${esc(o.password || '')}</code></dd>
     <dt>Device service</dt><dd><code>${esc(svc)}</code></dd><dt>Profiles</dt><dd>Main: ${esc(a.stream)}${a.sub ? ' · Sub: ' + esc(a.sub) : ''}</dd></dl>
-    <div class="dim" style="font-size:12px;margin-top:6px">The NVR gets umfula's RTSP play URL from it, so its video shows here as an RTSP connection. No snapshots, PTZ or events. Removing this client also removes its login.</div>`;
+    <div class="dim" style="font-size:12px;margin-top:6px">The NVR gets umfula's RTSP play URL from it, so its video shows here as an RTSP connection. Snapshots come from umfula's page. No PTZ or events. Removing this client also removes its login.</div>`;
 }
 function addedSection(a, connected) {
   if (editing === 'client') return editClientForm(a);
   const url = playUrl(a.stream);
   return `<h3>Added client</h3><dl><dt>Name</dt><dd>${esc(a.name)}</dd><dt>Output</dt><dd>${esc(outLabel(a.output))}</dd><dt>Stream</dt><dd><button class="rowbtn" data-sel="stream" data-id="${esc(a.stream)}">${esc(a.stream)}</button></dd>
     ${a.output === 'rtsp' ? `<dt>Play URL</dt><dd><code>${esc(url)}</code></dd>` : ''}${a.output === 'rtsp' || a.output === 'onvif' ? `<dt>Address</dt><dd>${a.address ? esc(a.address) + (connected ? ' · connected' : ' · not connected now') : 'not given, so the page cannot tell when it is connected'}</dd>` : ''}<dt>Added</dt><dd>${new Date(a.created * 1000).toLocaleString()}</dd></dl>
-    <div class="actions">${a.output === 'rtsp' ? `<button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>` : ''}<button class="btn" id="editclientbtn">Edit</button><button class="btn danger" id="rmclient" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove client</button></div><div id="msg"></div>${a.output === 'homekit' ? homekitSection(a) : a.output === 'matter' ? matterSection(a) : a.output === 'webrtc' ? webrtcSection(a) : a.output === 'onvif' ? onvifSection(a) : ''}`;
+    <div class="actions">${a.output === 'rtsp' ? `<button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>` : ''}<button class="btn" id="editclientbtn">Edit</button><button class="btn danger" id="rmclient" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove client</button></div><div id="msg"></div>${a.output === 'homekit' ? homekitSection(a) : a.output === 'matter' ? matterSection(a) : a.output === 'webrtc' ? webrtcSection(a) : a.output === 'hls' ? hlsSection(a) : a.output === 'onvif' ? onvifSection(a) : ''}`;
 }
 function addForm(stream) {
   formState = formState || {};
@@ -571,6 +585,7 @@ function renderDetail() {
       <div class="tiles">${tile('Coming in', fmtRate(s.state === 'live' ? s.inRate : 0))}${tile('Going out', fmtRate(s.outRate))}${tile('Clients', s.client_list.length)}${tile('Video', s.fps == null || s.state !== 'live' ? '–' : s.fps.toFixed(1) + ' <small>frames/s</small>')}</div>
       <h3>In and out, last 2 minutes</h3>${chart('s:' + s.name, true, 'In', 'Out')}
       <h3>Clients</h3>${s.client_list.length ? `<table><tr><th>Client</th><th class="n">Rate</th><th class="n">Sent</th><th class="n">Dropped</th></tr>${clientRows(s.client_list, false)}</table>` : '<div class="dim">Nobody is watching this stream.</div>'}
+      ${data.snapshots ? snapSection(s) : ''}
       <h3>Stream</h3><dl><dt>Play URL</dt><dd><code>${esc(url)}</code></dd><dt>Tracks</dt><dd>${s.tracks.length ? s.tracks.map(esc).join(', ') : 'not known yet'}</dd><dt>Received</dt><dd>${fmtSize(s.bytes)} in ${s.frames} frames</dd><dt>Source connects</dt><dd>${s.connects}</dd><dt>Dropped for slow clients</dt><dd>${s.dropped}</dd><dt>Defined in</dt><dd>${s.adopted ? (s.replaced_config ? 'adopted from this page, in place of the config-file stream of this name (removing it brings that one back)' : 'adopted from this page') : 'the config file'}</dd>${s.linked_camera ? `<dt>Same camera as</dt><dd>${esc(s.linked_camera)}, through ${esc(s.source_host)}</dd>` : ''}</dl>${linkBox(s)}
       <h3>Added clients</h3>${(data.clients || []).filter(a => a.stream === s.name).map(a => `<div><button class="rowbtn" data-sel="client" data-id="${esc(model.clients.find(g => g.added && g.added.id === a.id)?.id || 'ac:' + a.id)}">${esc(a.name)}</button> <span class="dim">${esc(outLabel(a.output))}</span></div>`).join('') || '<div class="dim">None.</div>'}
       <div class="actions"><button class="btn primary" id="addfor" data-stream="${esc(s.name)}">Add a client for this stream</button><button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>${s.editable.name ? '<button class="btn" id="editstreambtn">Edit</button>' : ''}${s.adopted ? `<button class="btn danger" id="remove" data-name="${esc(s.name)}">${s.replaced_config ? 'Undo changes (use the config file again)' : 'Remove stream'}</button>` : ''}</div><div id="msg"></div>`;
@@ -579,7 +594,7 @@ function renderDetail() {
     const g = model.clients.find(g => g.id === selected.id);
     if (!g) { select(null); return; }
     const sent = g.conns.reduce((a, c) => a + c.bytes, 0), dropped = g.conns.reduce((a, c) => a + c.dropped, 0);
-    if (g.added && !g.conns.length) html = `<h2>${esc(g.added.name)}</h2><div class="sub">${esc(outLabel(g.added.output))} client of ${esc(g.added.stream)}</div><div class="status"><span class="dot"></span>${g.added.homekit ? esc(hkState(g.added.homekit)) : g.added.matter ? esc(mtState(g.added.matter)) : g.added.webrtc ? esc(rtcState(g.added.webrtc)) : g.added.address ? 'Not connected' : 'Connection state unknown'}</div>${addedSection(g.added, false)}`;
+    if (g.added && !g.conns.length) html = `<h2>${esc(g.added.name)}</h2><div class="sub">${esc(outLabel(g.added.output))} client of ${esc(g.added.stream)}</div><div class="status"><span class="dot"></span>${g.added.homekit ? esc(hkState(g.added.homekit)) : g.added.matter ? esc(mtState(g.added.matter)) : g.added.webrtc ? esc(rtcState(g.added.webrtc)) : g.added.hls ? esc(hlsState(g.added.hls)) : g.added.address ? 'Not connected' : 'Connection state unknown'}</div>${addedSection(g.added, false)}`;
     else html = `<h2>${esc(g.added ? g.added.name : g.ip)}</h2><div class="sub">${g.added ? esc(g.ip) + ' · ' : ''}${esc(g.ua || 'unknown client')}</div>
       <div class="tiles">${tile('Receiving', fmtRate(g.rate))}${tile('Connections', g.conns.length)}${tile('Sent in total', fmtSize(sent))}${tile('Frames dropped', dropped)}</div>
       <h3>Rate, last 2 minutes</h3>${chart(g.id, false, 'Rate')}
@@ -637,7 +652,25 @@ function adoptForm(c) {
     <div id="choices"></div>
     <div class="actions"><button class="btn primary" type="submit">Check and adopt</button></div><div id="msg"></div></form>`;
 }
+function snapSection(s) {
+  const sn = snaps[s.name], full = '/snapshot/' + encodeURIComponent(s.name) + '.jpg';
+  return `<h3>Snapshot</h3>${sn && sn.url ? `<img src="${esc(sn.url)}" alt="Snapshot of ${esc(s.name)}" style="width:100%;max-width:640px;border-radius:8px;display:block;margin:6px 0">` : ''}${sn && sn.err ? `<div class="err">${esc(sn.err)}</div>` : ''}
+    <div class="actions"><button class="btn" id="snapbtn" data-stream="${esc(s.name)}">${sn && sn.url ? 'Take a new one' : 'Take a snapshot'}</button><a class="btn" href="${esc(full)}" target="_blank" rel="noopener">Full size</a></div>
+    <div class="dim" style="font-size:12px;margin-top:4px">A JPEG of the stream now, decoded from its last key frame on. Any client can fetch <code>${esc(location.origin + full)}</code> (add <code>?width=640</code> for a smaller one).</div>`;
+}
 function wire(el) {
+  const sb = el.querySelector('#snapbtn');
+  if (sb) sb.onclick = async () => {
+    const n = sb.dataset.stream;
+    sb.disabled = true; sb.textContent = 'Taking…';
+    try {
+      const r = await fetch('/snapshot/' + encodeURIComponent(n) + '.jpg?width=640');
+      if (!r.ok) throw new Error(await r.text() || r.statusText);
+      if (snaps[n] && snaps[n].url) URL.revokeObjectURL(snaps[n].url);
+      snaps[n] = { url: URL.createObjectURL(await r.blob()) };
+    } catch (e) { snaps[n] = { err: 'No snapshot: ' + (e.message || e) }; }
+    detailKey = ''; renderDetail();
+  };
   el.querySelectorAll('.rowbtn').forEach(b => b.onclick = () => select({ type: b.dataset.sel, id: b.dataset.id }));
   const copy = el.querySelector('#copy');
   if (copy) copy.onclick = async () => { try { await navigator.clipboard.writeText(copy.dataset.url); copy.textContent = 'Copied'; } catch { copy.textContent = 'Copy failed: select the URL above'; } };

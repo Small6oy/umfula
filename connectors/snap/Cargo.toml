@@ -1,0 +1,19 @@
+[package]
+name = "umfula-snap"
+version = "0.2.0"
+edition = "2024"
+description = "umfula's snapshot helper: stream frames in, one JPEG out"
+license = "MIT"
+publish = false
+
+# Built on its own (see the Dockerfile), so umfula itself never needs FFmpeg to build.
+[workspace]
+
+[dependencies]
+# Decoding only: FFmpeg's libavcodec, the one part that stays C ("format" is needed for ffmpeg-next to build).
+ffmpeg-next = { version = "8", default-features = false, features = ["codec", "format"] }
+jpeg-encoder = "0.7"
+
+[profile.release]
+lto = "thin"
+strip = true
