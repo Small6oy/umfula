@@ -15,14 +15,37 @@ pub struct Saved {
     /// Adopted streams by name.
     #[serde(default)]
     pub streams: BTreeMap<String, StreamConfig>,
-    /// Adopted streams that took over a name from the config file. Removing
-    /// one brings the config-file stream back.
+    /// Config-file streams that are set aside because a page-managed stream
+    /// stands in for them (replaced by a camera, or edited on the page):
+    /// config name -> the page stream's name. Removing the page stream brings
+    /// the config-file one back.
+    #[serde(default, deserialize_with = "replaced_compat")]
+    pub replaced: BTreeMap<String, String>,
+    /// Streams adopted from a discovered camera: stream name -> camera
+    /// instance. Their address comes from the camera, so it is not editable.
     #[serde(default)]
-    pub replaced: BTreeSet<String>,
+    pub origins: BTreeMap<String, String>,
+    /// Names given on the page to RTSP sources: host -> label.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
     /// Streams known to show a discovered camera through another route
     /// (a restreamer): stream name -> camera instance name.
     #[serde(default)]
     pub links: BTreeMap<String, String>,
+}
+
+/// 0.3 and 0.4 saved `replaced` as a list of names (same name on both sides).
+fn replaced_compat<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        List(BTreeSet<String>),
+        Map(BTreeMap<String, String>),
+    }
+    Ok(match Either::deserialize(d)? {
+        Either::List(names) => names.into_iter().map(|n| (n.clone(), n)).collect(),
+        Either::Map(map) => map,
+    })
 }
 
 pub fn load(dir: &Path) -> anyhow::Result<Saved> {
@@ -77,14 +100,22 @@ mod tests {
         saved
             .streams
             .insert("cam".into(), StreamConfig::with_source("rtsp://u:p@192.0.2.1:554/ch0".into()));
-        saved.replaced.insert("cam".into());
+        saved.replaced.insert("cam".into(), "cam2".into());
         saved.links.insert("old".into(), "camera-1".into());
         save(&dir, &saved).unwrap();
         let back = load(&dir).unwrap();
         assert_eq!(back.streams["cam"].source, "rtsp://u:p@192.0.2.1:554/ch0");
         assert!(back.streams["cam"].on_demand);
-        assert!(back.replaced.contains("cam"));
+        assert_eq!(back.replaced["cam"], "cam2");
         assert_eq!(back.links["old"], "camera-1");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn loads_older_formats() {
+        let old: Saved = serde_json::from_str(r#"{"streams":{},"replaced":["a","b"],"links":{}}"#).unwrap();
+        assert_eq!(old.replaced["a"], "a");
+        assert_eq!(old.replaced.len(), 2);
+        assert!(old.origins.is_empty());
     }
 }

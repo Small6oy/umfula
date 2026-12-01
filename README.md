@@ -6,7 +6,7 @@ A small RTSP restreamer written in Rust. It connects to each camera once and ser
 
 *umfula* is isiNdebele for "river": one source, many channels.
 
-> **Status: early (0.4).** It relays H.264, H.265 and common audio over RTSP, finds Thingino cameras on the network, and shows a live map of cameras and clients. It does no WebRTC, HLS, recording or transcoding yet. See [Limits](#limits) and [Roadmap](#roadmap).
+> **Status: early (0.5).** It relays H.264, H.265 and common audio over RTSP, finds Thingino cameras on the network, and shows a live map of cameras and clients. It does no WebRTC, HLS, recording or transcoding yet. See [Limits](#limits) and [Roadmap](#roadmap).
 
 ## What it does
 
@@ -138,6 +138,24 @@ Turn discovery off with `[discovery] enabled = false`. Remove `data_dir` to turn
 
 **An output costs nothing until a client uses it.** RTSP starts nothing extra. HomeKit and Matter will run as child processes, one per added client, started when it is added and stopped when it is removed. With no such client there is no process, no open port and no stream subscription.
 
+## Editing sources and clients
+
+Sources and clients can be changed from their details panel. What a form offers depends on what it edits:
+
+| Thing | Can change | Cannot change |
+|---|---|---|
+| RTSP source (added by URL or from the config file) | Stream name, RTSP URL, login, on-demand | |
+| Stream of a discovered camera | Stream name, login, on-demand | Its address and path: they come from the camera |
+| Discovered camera | | Its name and address: the camera announces them |
+| RTSP source device on the map | The name shown for it | |
+| Added client | Name, stream, address | Its output type: remove it and add it again |
+
+- **Add source** (top right) adds an RTSP stream by URL. It is checked before it is added.
+- A changed URL or login is checked against the source first. If it does not answer, nothing changes.
+- **Renaming a stream changes its play URL.** Clients added on the page follow; anything else using the old URL has to be changed there.
+- **Config-file streams are never rewritten.** An edited copy is saved in `data_dir` and used instead, and "Undo changes" on the stream brings the config-file one back.
+- Passwords are never shown. Leave the password field empty to keep the current one.
+
 ## Status API
 
 `GET /api/streams` returns one entry per stream:
@@ -175,6 +193,10 @@ Turn discovery off with `[discovery] enabled = false`. Remove `data_dir` to turn
 | `GET /api/streams` | Everything the status page shows. |
 | `POST /api/adopt/check` | Check a camera's login and find existing streams that show the same camera. Same body as adopt; adds nothing. |
 | `POST /api/adopt` | Adopt a discovered camera. JSON body: `instance`, `username`, `password`, `streams: [{name, path}]`. A stream may carry `replace: "<existing name>"` or `same_as: "<existing name>"`. |
+| `POST /api/sources` | Add an RTSP source: `{name, url, username?, password?, on_demand?}`. |
+| `PATCH /api/streams/<name>` | Change a stream: any of `name`, `url` (RTSP sources only), `username`, `password`, `on_demand`. |
+| `POST /api/labels` | Name an RTSP source on the map: `{host, label}`; `label: null` clears it. |
+| `PATCH /api/clients/<id>` | Change an added client: any of `name`, `stream`, `address`. |
 | `POST /api/link` | Record that a stream shows a discovered camera: `{stream, instance}`; `instance: null` forgets it. |
 | `DELETE /api/streams/<name>` | Remove an adopted stream. |
 | `POST /api/clients` | Add a client. JSON body: `name`, `stream`, `output` (`rtsp`), optional `address`. |

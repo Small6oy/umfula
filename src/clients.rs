@@ -170,6 +170,88 @@ impl Clients {
         Ok(c)
     }
 
+    /// Changes an added client. Only what makes sense for every output can
+    /// change: its name, the stream it gets, and its address. The output
+    /// itself cannot (remove the client and add it again).
+    pub fn update(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        stream: Option<&str>,
+        address: Option<Option<String>>,
+    ) -> Result<ClientConfig, String> {
+        let Some(dir) = &self.dir else {
+            return Err("adding clients is off: set data_dir in the config file".into());
+        };
+        let mut list = self.list.lock().unwrap();
+        let Some(pos) = list.iter().position(|c| c.id == id) else {
+            return Err(format!("no client {id}"));
+        };
+        let old = list[pos].clone();
+        let mut new = old.clone();
+        if let Some(name) = name {
+            let name = name.trim();
+            if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+                return Err("give the client a name (up to 64 characters)".into());
+            }
+            if list.iter().any(|c| c.id != id && c.name.eq_ignore_ascii_case(name)) {
+                return Err(format!("a client named {name} already exists"));
+            }
+            new.name = name.to_string();
+        }
+        if let Some(stream) = stream {
+            new.stream = stream.to_string();
+        }
+        if let Some(address) = address {
+            if let Some(a) = &address
+                && a.parse::<std::net::IpAddr>().is_err()
+            {
+                return Err(format!("{a:?} is not an IP address"));
+            }
+            new.address = address;
+        }
+        if new == old {
+            return Ok(new);
+        }
+        let mut next = list.clone();
+        next[pos] = new.clone();
+        save(dir, &next).map_err(|e| format!("not saved: {e:#}"))?;
+        *list = next;
+        if new.stream != old.stream || new.name != old.name {
+            self.restart(&old, &new);
+        }
+        info!(client = %new.name, stream = %new.stream, "client changed");
+        Ok(new)
+    }
+
+    /// Points every client of a renamed stream at its new name.
+    pub fn rename_stream(&self, old_name: &str, new_name: &str) -> Result<(), String> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        let mut list = self.list.lock().unwrap();
+        if !list.iter().any(|c| c.stream == old_name) {
+            return Ok(());
+        }
+        let mut next = list.clone();
+        let mut changed = Vec::new();
+        for c in next.iter_mut().filter(|c| c.stream == old_name) {
+            let before = c.clone();
+            c.stream = new_name.to_string();
+            changed.push((before, c.clone()));
+        }
+        save(dir, &next).map_err(|e| format!("not saved: {e:#}"))?;
+        *list = next;
+        for (before, after) in &changed {
+            self.restart(before, after);
+        }
+        Ok(())
+    }
+
+    /// Restarts a client's connector after its stream or name changed.
+    fn restart(&self, old: &ClientConfig, new: &ClientConfig) {
+        stop(old);
+        start(new);
+    }
+
     pub fn remove(&self, id: &str) -> Result<ClientConfig, String> {
         let Some(dir) = &self.dir else {
             return Err("adding clients is off: set data_dir in the config file".into());

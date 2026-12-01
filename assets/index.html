@@ -102,6 +102,7 @@
   <img src="/logo.svg" alt="">
   <h1>umfula</h1><span class="ver" id="ver"></span>
   <div class="totals" id="totals"></div>
+  <button class="btn" id="addsrcbtn" type="button">Add source</button>
   <button class="btn primary" id="addbtn" type="button">Add client</button>
   <button class="btn" id="viewbtn" type="button">List view</button>
 </header>
@@ -169,7 +170,8 @@ function build(d) {
   const hosts = new Map();
   for (const s of streams) if (!claimed.has(s.name)) {
     const h = s.source_host || 'unknown';
-    if (!hosts.has(h)) hosts.set(h, { id: 'src:' + h, kind: 'source', title: h, sub: 'RTSP source', streams: [] });
+    const label = (d.labels || {})[h];
+    if (!hosts.has(h)) hosts.set(h, { id: 'src:' + h, kind: 'source', host: h, title: label || h, sub: label ? h : 'RTSP source', streams: [] });
     hosts.get(h).streams.push(s);
   }
   devices.push(...hosts.values());
@@ -401,7 +403,7 @@ function loop(now) { if (!reduced.matches && !document.hidden) draw(now); reques
 // ---- details panel
 let detailKey = '';
 function select(sel) {
-  selected = sel; detailKey = ''; formState = null;
+  selected = sel; detailKey = ''; formState = null; editing = null;
   // The address keeps the selection, so a details panel can be linked to.
   history.replaceState(null, '', sel ? '#' + sel.type + '=' + encodeURIComponent(sel.id) : location.pathname);
   renderDetail(); draw(); if (listView) renderList();
@@ -427,20 +429,59 @@ function clientRows(conns, withStream) {
   return conns.map(c => `<tr><td>${withStream ? `<button class="rowbtn" data-sel="stream" data-id="${esc(c.stream)}">${esc(c.stream)}</button>` : `<button class="rowbtn" data-sel="client" data-id="${esc('cl:' + c.ip + '\n' + c.user_agent)}">${esc(c.ip)}</button><div class="dim">${esc(c.user_agent || 'unknown client')}</div>`}<div class="dim">${c.playing ? 'playing' : 'not playing'} · ${fmtDur(c.connected_secs)}</div></td><td class="n">${fmtRate(c.rate)}</td><td class="n">${fmtSize(c.bytes)}</td><td class="n">${c.dropped}</td></tr>`).join('');
 }
 let formState = null;
+let editing = null;          // 'stream' or 'client' while its edit form is open
+// ---- editing. What a form offers depends on the kind of thing it edits.
+function editStreamForm(s) {
+  formState = formState || {};
+  const cam = s.kind === 'camera';
+  return `<h2>Edit ${esc(s.name)}</h2><div class="sub">${cam ? 'Stream from the camera ' + esc(s.camera || '') : 'RTSP source'}${s.adopted ? '' : ', defined in the config file'}</div>
+    <form id="editstream" data-name="${esc(s.name)}" data-url="${esc(s.source)}" data-user="${esc(s.username || '')}" data-od="${s.on_demand ? 1 : 0}">
+    <label>Name<input type="text" name="name" value="${esc(s.name)}" maxlength="64" required autocomplete="off"></label>
+    <div class="dim" style="font-size:12px;margin-top:4px">A new name changes the play URL. Clients added on this page follow; anything else using the old URL has to be changed there.</div>
+    ${s.editable.url ? `<label>RTSP URL<input type="text" name="url" value="${esc(s.source)}" autocomplete="off"></label>`
+      : `<label>Address</label><div><code>${esc(s.source)}</code></div><div class="dim" style="font-size:12px;margin-top:4px">The address comes from the camera and is not changed here.</div>`}
+    <label>RTSP user name<input type="text" name="username" value="${esc(s.username || '')}" autocomplete="off"></label>
+    <label>RTSP password<input type="password" name="password" placeholder="leave empty to keep the current one" autocomplete="off"></label>
+    <label style="color:var(--text)"><input type="checkbox" name="on_demand"${s.on_demand ? ' checked' : ''}> Connect only while someone is watching</label>
+    ${s.adopted ? '' : '<div class="dim" style="font-size:12px;margin-top:8px">The config file is not rewritten. Your version is saved separately and used instead; "Undo changes" on the stream brings the config-file one back.</div>'}
+    <div class="actions"><button class="btn primary" type="submit">Save</button><button class="btn" type="button" id="cancel">Cancel</button></div><div id="msg"></div></form>`;
+}
+function addSourceForm() {
+  formState = formState || {};
+  if (!data.adopt_enabled) return `<h2>Add source</h2><div class="dim" style="margin-top:8px">Adding sources is off. Set <code>data_dir</code> in the config file to turn it on.</div>`;
+  return `<h2>Add source</h2><div class="sub">An RTSP stream by its URL: a camera, a restreamer or another server. Thingino cameras on the network are found on their own and adopted from the map.</div>
+    <form id="addsource">
+    <label>Name<input type="text" name="name" placeholder="e.g. back-door" maxlength="64" required autocomplete="off"></label>
+    <label>RTSP URL<input type="text" name="url" placeholder="rtsp://192.168.1.20:554/stream1" required autocomplete="off"></label>
+    <label>User name (if it needs one)<input type="text" name="username" autocomplete="off"></label>
+    <label>Password<input type="password" name="password" autocomplete="off"></label>
+    <label style="color:var(--text)"><input type="checkbox" name="on_demand" checked> Connect only while someone is watching</label>
+    <div class="actions"><button class="btn primary" type="submit">Check and add</button></div><div id="msg"></div></form>`;
+}
+function editClientForm(a) {
+  formState = formState || {};
+  return `<h3>Edit client</h3><form id="editclient" data-id="${esc(a.id)}">
+    <label>Name<input type="text" name="name" value="${esc(a.name)}" maxlength="64" required autocomplete="off"></label>
+    <label>Stream<select name="stream">${data.streams.map(s => `<option value="${esc(s.name)}"${s.name === a.stream ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
+    <label>Client IP address (optional)<input type="text" name="address" value="${esc(a.address || '')}" autocomplete="off"></label>
+    <div class="dim" style="font-size:12px;margin-top:6px">Output: ${esc(outLabel(a.output))}. The output cannot be changed; remove this client and add it again for another one.${a.output === 'rtsp' ? ' A different stream means a different play URL for the client.' : ''}</div>
+    <div class="actions"><button class="btn primary" type="submit">Save</button><button class="btn" type="button" id="cancel">Cancel</button></div><div id="msg"></div></form>`;
+}
 // For a stream that does not come straight from a found camera: say which camera it shows.
 function linkBox(s) {
   if (!data.adopt_enabled || data.cameras.some(c => c.streams.includes(s.name))) return '';
   if (s.linked_camera) return `<div class="actions"><button class="btn" id="unlink" data-name="${esc(s.name)}">Forget the link to ${esc(s.linked_camera)}</button></div>`;
   if (!data.cameras.length) return '';
-  return `<details id="linkd"><summary>This is one of the cameras found on the network</summary><div class="dim" style="margin-top:6px">Use this when the stream comes through a restreamer, so the map shows it under its camera.</div><div class="actions"><select id="linksel" class="btn">${data.cameras.map(c => `<option value="${esc(c.instance)}">${esc(c.instance)}</option>`).join('')}</select><button class="btn" id="link" data-name="${esc(s.name)}">Link</button></div></details>`;
+  return `<details id="linkd" class="keep"><summary>This is one of the cameras found on the network</summary><div class="dim" style="margin-top:6px">Use this when the stream comes through a restreamer, so the map shows it under its camera.</div><div class="actions"><select id="linksel" class="btn">${data.cameras.map(c => `<option value="${esc(c.instance)}">${esc(c.instance)}</option>`).join('')}</select><button class="btn" id="link" data-name="${esc(s.name)}">Link</button></div></details>`;
 }
 const outLabel = id => (data.outputs.find(o => o.id === id) || { label: id }).label;
 const playUrl = name => `rtsp://${location.hostname}:${data.rtsp_port}/${name}`;
 function addedSection(a, connected) {
+  if (editing === 'client') return editClientForm(a);
   const url = playUrl(a.stream);
   return `<h3>Added client</h3><dl><dt>Name</dt><dd>${esc(a.name)}</dd><dt>Output</dt><dd>${esc(outLabel(a.output))}</dd><dt>Stream</dt><dd><button class="rowbtn" data-sel="stream" data-id="${esc(a.stream)}">${esc(a.stream)}</button></dd>
     ${a.output === 'rtsp' ? `<dt>Play URL</dt><dd><code>${esc(url)}</code></dd>` : ''}<dt>Address</dt><dd>${a.address ? esc(a.address) + (connected ? ' · connected' : ' · not connected now') : 'not given, so the page cannot tell when it is connected'}</dd><dt>Added</dt><dd>${new Date(a.created * 1000).toLocaleString()}</dd></dl>
-    <div class="actions">${a.output === 'rtsp' ? `<button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>` : ''}<button class="btn danger" id="rmclient" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove client</button></div><div id="msg"></div>`;
+    <div class="actions">${a.output === 'rtsp' ? `<button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>` : ''}<button class="btn" id="editclientbtn">Edit</button><button class="btn danger" id="rmclient" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove client</button></div><div id="msg"></div>`;
 }
 function addForm(stream) {
   formState = formState || {};
@@ -459,7 +500,9 @@ function renderDetail() {
   const el = $('detail'), as = $('aside');
   if (!selected || !model) { as.hidden = true; return; }
   let html = '';
-  if (selected.type === 'add') {
+  if (selected.type === 'addsource') {
+    html = addSourceForm();
+  } else if (selected.type === 'add') {
     html = addForm(selected.id);
   } else if (selected.type === 'stream') {
     const s = model.byName.get(selected.id);
@@ -473,7 +516,8 @@ function renderDetail() {
       <h3>Clients</h3>${s.client_list.length ? `<table><tr><th>Client</th><th class="n">Rate</th><th class="n">Sent</th><th class="n">Dropped</th></tr>${clientRows(s.client_list, false)}</table>` : '<div class="dim">Nobody is watching this stream.</div>'}
       <h3>Stream</h3><dl><dt>Play URL</dt><dd><code>${esc(url)}</code></dd><dt>Tracks</dt><dd>${s.tracks.length ? s.tracks.map(esc).join(', ') : 'not known yet'}</dd><dt>Received</dt><dd>${fmtSize(s.bytes)} in ${s.frames} frames</dd><dt>Source connects</dt><dd>${s.connects}</dd><dt>Dropped for slow clients</dt><dd>${s.dropped}</dd><dt>Defined in</dt><dd>${s.adopted ? (s.replaced_config ? 'adopted from this page, in place of the config-file stream of this name (removing it brings that one back)' : 'adopted from this page') : 'the config file'}</dd>${s.linked_camera ? `<dt>Same camera as</dt><dd>${esc(s.linked_camera)}, through ${esc(s.source_host)}</dd>` : ''}</dl>${linkBox(s)}
       <h3>Added clients</h3>${(data.clients || []).filter(a => a.stream === s.name).map(a => `<div><button class="rowbtn" data-sel="client" data-id="${esc(model.clients.find(g => g.added && g.added.id === a.id)?.id || 'ac:' + a.id)}">${esc(a.name)}</button> <span class="dim">${esc(outLabel(a.output))}</span></div>`).join('') || '<div class="dim">None.</div>'}
-      <div class="actions"><button class="btn primary" id="addfor" data-stream="${esc(s.name)}">Add a client for this stream</button><button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>${s.adopted ? `<button class="btn danger" id="remove" data-name="${esc(s.name)}">Remove stream</button>` : ''}</div><div id="msg"></div>`;
+      <div class="actions"><button class="btn primary" id="addfor" data-stream="${esc(s.name)}">Add a client for this stream</button><button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>${s.editable.name ? '<button class="btn" id="editstreambtn">Edit</button>' : ''}${s.adopted ? `<button class="btn danger" id="remove" data-name="${esc(s.name)}">${s.replaced_config ? 'Undo changes (use the config file again)' : 'Remove stream'}</button>` : ''}</div><div id="msg"></div>`;
+    if (editing === 'stream' && s.editable.name) html = editStreamForm(s);
   } else if (selected.type === 'client') {
     const g = model.clients.find(g => g.id === selected.id);
     if (!g) { select(null); return; }
@@ -498,15 +542,16 @@ function renderDetail() {
       const st = d.direct ? ['ok', 'Adopted'] : d.streams.length ? ['', 'Not adopted. It comes in through a restreamer only: ' + d.streams.map(s => esc(s.name)).join(', ') + '.'] : c.rtsp === 'ok' ? ['', 'Not adopted. It answers RTSP, so it can be adopted.'] : c.rtsp === 'closed' ? ['closed', 'Cannot be adopted: nothing answers RTSP on port 554.'] : ['checking', 'Checking whether it answers RTSP'];
       html = `<h2>${esc(c.instance)}</h2><div class="sub">Thingino camera found on the network</div>
         <div class="status"><span class="dot ${st[0]}"></span>${st[1]}</div>
-        <h3>Camera</h3><dl><dt>Address</dt><dd>${esc(c.ip)} · <a href="http://${esc(c.ip)}${c.web_port && c.web_port != 80 ? ':' + c.web_port : ''}/" target="_blank" rel="noopener">open its web page</a></dd><dt>Model</dt><dd>${esc(c.product || 'unknown')}</dd><dt>Firmware</dt><dd>${esc(c.version || 'unknown')}</dd><dt>Streamer</dt><dd>${esc(c.streamer || 'unknown')}</dd><dt>MAC</dt><dd>${esc(c.mac || 'unknown')}</dd></dl>${streams}`;
+        <h3>Camera</h3><dl><dt>Address</dt><dd>${esc(c.ip)} · <a href="http://${esc(c.ip)}${c.web_port && c.web_port != 80 ? ':' + c.web_port : ''}/" target="_blank" rel="noopener">open its web page</a></dd><dt>Model</dt><dd>${esc(c.product || 'unknown')}</dd><dt>Firmware</dt><dd>${esc(c.version || 'unknown')}</dd><dt>Streamer</dt><dd>${esc(c.streamer || 'unknown')}</dd><dt>MAC</dt><dd>${esc(c.mac || 'unknown')}</dd></dl><div class="dim" style="font-size:12px;margin-top:6px">The camera's name and address come from the camera itself. Each stream's name and login can be changed on the stream.</div>${streams}`;
       if (!d.direct && c.rtsp === 'ok') html += data.adopt_enabled ? adoptForm(c) : '<h3>Adopt</h3><div class="dim">Adopting is off. Set <code>data_dir</code> in the config file to turn it on.</div>';
     } else {
-      html = `<h2>${esc(d.title)}</h2><div class="sub">RTSP source set in the config file. It was not found as a Thingino camera.</div>${streams}`;
+      html = `<h2>${esc(d.title)}</h2><div class="sub">RTSP source at ${esc(d.host)}. It was not found as a Thingino camera.</div>${streams}
+        ${data.adopt_enabled ? `<details class="keep" style="margin-top:14px"><summary>Change the name shown on the map</summary><form id="labelform" data-host="${esc(d.host)}"><label>Name<input type="text" name="label" value="${esc((data.labels || {})[d.host] || '')}" placeholder="${esc(d.host)}" maxlength="64" autocomplete="off"></label><div class="dim" style="font-size:12px;margin-top:4px">Leave it empty to show the address again. Each stream's name, URL and login are changed on the stream.</div><div class="actions"><button class="btn primary" type="submit">Save name</button></div><div id="msg"></div></form></details>` : ''}`;
     }
   }
   // Keep a form the user is typing in; refresh everything else.
   const key = selected.type + ':' + selected.id;
-  const linkOpen = el.querySelector('#linkd[open]');
+  const linkOpen = el.querySelector('details.keep[open]');
   if (key === detailKey && ((formState && el.querySelector('form')) || linkOpen)) { updateLive(el, html); }
   else { el.innerHTML = html; detailKey = key; }
   as.hidden = false; wire(el);
@@ -541,6 +586,42 @@ function wire(el) {
     const r = await fetch('/api/streams/' + encodeURIComponent(rm.dataset.name), { method: 'DELETE' });
     if (r.ok) { select(null); refresh(); } else { const j = await r.json().catch(() => ({})); el.querySelector('#msg').innerHTML = `<div class="err">${esc(j.error || 'Could not remove the stream.')}</div>`; rm.disabled = false; }
   };
+  // ---- edit forms
+  const post = async (method, url, body) => {
+    const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    return { ok: r.ok, j: await r.json().catch(() => ({})) };
+  };
+  const say = (form, j, fallback) => { form.querySelector('#msg').innerHTML = `<div class="err">${esc(j.error || fallback)}</div>`; };
+  const reopen = async sel => { editing = null; formState = null; detailKey = ''; selected = sel; await refresh(); select(sel); };
+  const esb = el.querySelector('#editstreambtn'); if (esb) esb.onclick = () => { editing = 'stream'; detailKey = ''; renderDetail(); };
+  const ecb = el.querySelector('#editclientbtn'); if (ecb) ecb.onclick = () => { editing = 'client'; detailKey = ''; renderDetail(); };
+  const cancel = el.querySelector('#cancel'); if (cancel) cancel.onclick = () => { editing = null; formState = null; detailKey = ''; renderDetail(); };
+  const once = (id, handler) => { const f = el.querySelector(id); if (f && !f.dataset.wired) { f.dataset.wired = '1'; f.onsubmit = async ev => { ev.preventDefault(); const b = f.querySelector('button[type=submit]'), t = b.textContent; b.disabled = true; f.querySelector('#msg').innerHTML = ''; try { await handler(f, new FormData(f), b); } catch { say(f, {}, 'Could not reach umfula.'); } b.disabled = false; b.textContent = t; }; } };
+  once('#editstream', async (f, fd, b) => {
+    const body = {}, name = fd.get('name').trim();
+    if (name !== f.dataset.name) body.name = name;
+    if (fd.has('url') && fd.get('url').trim() !== f.dataset.url) body.url = fd.get('url').trim();
+    if (fd.get('username') !== f.dataset.user) body.username = fd.get('username');
+    if (fd.get('password')) body.password = fd.get('password');
+    if (!!fd.get('on_demand') !== (f.dataset.od === '1')) body.on_demand = !!fd.get('on_demand');
+    if (!Object.keys(body).length) { await reopen({ type: 'stream', id: f.dataset.name }); return; }
+    if (body.url || body.username !== undefined || body.password) b.textContent = 'Checking the source…';
+    const r = await post('PATCH', '/api/streams/' + encodeURIComponent(f.dataset.name), body);
+    if (r.ok) await reopen({ type: 'stream', id: r.j.name }); else say(f, r.j, 'The stream could not be changed.');
+  });
+  once('#addsource', async (f, fd, b) => {
+    b.textContent = 'Checking the source…';
+    const r = await post('POST', '/api/sources', { name: fd.get('name').trim(), url: fd.get('url').trim(), username: fd.get('username') || undefined, password: fd.get('password') || undefined, on_demand: !!fd.get('on_demand') });
+    if (r.ok) await reopen({ type: 'stream', id: r.j.added }); else say(f, r.j, 'The source could not be added.');
+  });
+  once('#editclient', async (f, fd) => {
+    const r = await post('PATCH', '/api/clients/' + encodeURIComponent(f.dataset.id), { name: fd.get('name').trim(), stream: fd.get('stream'), address: fd.get('address').trim() });
+    if (r.ok) await reopen(selected); else say(f, r.j, 'The client could not be changed.');
+  });
+  once('#labelform', async (f, fd) => {
+    const r = await post('POST', '/api/labels', { host: f.dataset.host, label: fd.get('label').trim() || null });
+    if (r.ok) await reopen(selected); else say(f, r.j, 'The name could not be saved.');
+  });
   const addfor = el.querySelector('#addfor');
   if (addfor) addfor.onclick = () => select({ type: 'add', id: addfor.dataset.stream });
   const rmc = el.querySelector('#rmclient');
@@ -660,6 +741,7 @@ function setView(list) {
 }
 $('viewbtn').onclick = () => setView(!listView);
 $('addbtn').onclick = () => select({ type: 'add', id: selected && selected.type === 'stream' ? selected.id : '' });
+$('addsrcbtn').onclick = () => select({ type: 'addsource', id: '' });
 // A phone is too narrow for the map; start with the list there.
 if (innerWidth < 640) setView(true);
 
@@ -677,7 +759,8 @@ async function refresh() {
     if (firstLoad) {
       firstLoad = false;
       const m = location.hash.match(/^#(stream|device|client|hub|add)=(.*)$/);
-      if (m) selected = { type: m[1], id: decodeURIComponent(m[2]) };
+      if (m) { const edit = m[2].endsWith('&edit'); selected = { type: m[1], id: decodeURIComponent(edit ? m[2].slice(0, -5) : m[2]) }; if (edit) editing = m[1] === 'client' ? 'client' : 'stream'; }
+      else if (location.hash === '#addsource') selected = { type: 'addsource', id: '' };
     }
     renderDetail(); if (listView) renderList(); else draw();
   } catch (e) { $('note').textContent = 'Cannot reach umfula. Retrying.'; }
