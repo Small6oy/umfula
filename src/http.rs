@@ -20,6 +20,7 @@ use crate::clients::Clients;
 use crate::config::{StreamConfig, valid_stream_name};
 use crate::discovery::{Camera, Discovery, RTSP_PORT};
 use crate::hub::{self, Hub};
+use crate::onvif;
 use crate::store::{self, Saved};
 
 const INDEX: &str = include_str!("../assets/index.html");
@@ -58,6 +59,7 @@ pub async fn serve(listen: String, app: App) -> anyhow::Result<()> {
         .route("/api/streams", get(streams))
         .route("/api/adopt", post(adopt))
         .route("/api/adopt/check", post(adopt_check))
+        .route("/api/onvif/streams", post(onvif_streams))
         .route("/api/link", post(link))
         .route("/api/streams/{name}", delete(remove).patch(edit_stream))
         .route("/api/sources", post(add_source))
@@ -172,10 +174,12 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
                 "host": c.host,
                 "ip": ip,
                 "web_port": c.web_port,
-                "product": c.txt.get("product"),
+                "product": c.txt.get("product").cloned().or_else(|| c.onvif.as_ref().map(|o| o.hardware.clone()).filter(|h| !h.is_empty())),
                 "version": c.txt.get("version"),
                 "streamer": c.txt.get("streamer"),
                 "mac": c.txt.get("mac"),
+                "thingino": c.mdns,
+                "onvif": c.onvif.as_ref().map(|o| json!({ "endpoint": o.endpoint, "xaddr": o.xaddr, "name": o.name, "hardware": o.hardware })),
                 "rtsp": match c.rtsp { Some(true) => "ok", Some(false) => "closed", None => "checking" },
                 "streams": used_by,
                 "linked": all
@@ -190,7 +194,12 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_ms": app.hub.started.elapsed().as_millis() as u64,
         "rtsp_port": app.rtsp_port,
-        "discovery": { "enabled": app.discovery.enabled, "error": app.discovery.error() },
+        "discovery": {
+            "enabled": app.discovery.enabled,
+            "error": app.discovery.error(),
+            "onvif": app.discovery.onvif_enabled,
+            "onvif_error": app.discovery.onvif_error(),
+        },
         "adopt_enabled": app.data_dir.is_some(),
         "labels": labels,
         "streams": list,
@@ -217,8 +226,11 @@ struct AdoptStream {
     /// The name clients will play. Ignored when `replace` is set.
     #[serde(default)]
     name: String,
-    /// The camera's RTSP path, e.g. `/ch0`.
+    /// The camera's RTSP path, e.g. `/ch0`. May carry a query.
     path: String,
+    /// The camera's RTSP port; 554 when not given.
+    #[serde(default)]
+    port: Option<u16>,
     /// Take over this existing stream's name: it then pulls from the camera.
     #[serde(default)]
     replace: Option<String>,
@@ -240,7 +252,15 @@ fn sources(app: &App, req: &AdoptRequest) -> Result<(Camera, Vec<StreamConfig>),
         if !s.path.starts_with('/') || s.path.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(err_box(StatusCode::BAD_REQUEST, format!("path {:?} must start with /", s.path)));
         }
-        let built = url::Url::parse(&format!("rtsp://{}:{}{}", camera.ip, RTSP_PORT, s.path))
+        let port = s.port.unwrap_or(RTSP_PORT);
+        if port == 0 {
+            return Err(err_box(StatusCode::BAD_REQUEST, "port 0 is not a port"));
+        }
+        let host = match camera.ip {
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+            ip => ip.to_string(),
+        };
+        let built = url::Url::parse(&format!("rtsp://{host}:{port}{}", s.path))
             .ok()
             .and_then(|mut u| {
                 if !req.username.is_empty() {
@@ -270,6 +290,68 @@ fn refused(failures: BTreeMap<&str, &String>) -> Response {
         })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct OnvifRequest {
+    instance: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+}
+
+/// Logs in to a camera's ONVIF service and lists the streams it offers, so the
+/// page can offer them for adopting. Adds nothing and saves no login.
+async fn onvif_streams(State(app): State<App>, Json(req): Json<OnvifRequest>) -> Response {
+    let Some(camera) = app.discovery.get(&req.instance) else {
+        return error(StatusCode::NOT_FOUND, "that camera is not on the network right now");
+    };
+    let Some(seen) = &camera.onvif else {
+        return error(StatusCode::CONFLICT, "that camera did not answer ONVIF discovery");
+    };
+    match onvif::streams(&seen.xaddr, &req.username, &req.password).await {
+        Ok((info, profiles)) => {
+            let streams: Vec<Value> = profiles
+                .iter()
+                .map(|p| {
+                    let uri = p.uri.as_deref().and_then(|u| url::Url::parse(u).ok());
+                    // Only the path and port are used: adopting always connects
+                    // to the address the camera was found at.
+                    let path = uri.as_ref().map(|u| match u.query() {
+                        Some(q) => format!("{}?{q}", u.path()),
+                        None => u.path().to_string(),
+                    });
+                    json!({
+                        "token": p.token,
+                        "name": p.name,
+                        "encoding": p.encoding,
+                        "width": p.width,
+                        "height": p.height,
+                        "uri": uri.as_ref().map(|u| {
+                            let mut u = u.clone();
+                            let _ = u.set_username("");
+                            let _ = u.set_password(None);
+                            u.to_string()
+                        }),
+                        "rtsp": uri.as_ref().is_some_and(|u| u.scheme() == "rtsp"),
+                        "path": path,
+                        "port": uri.as_ref().and_then(|u| u.port()).unwrap_or(RTSP_PORT),
+                    })
+                })
+                .collect();
+            info!(camera = %camera.instance, profiles = streams.len(), "ONVIF streams listed");
+            Json(json!({
+                "manufacturer": info.manufacturer,
+                "model": info.model,
+                "firmware": info.firmware,
+                "streams": streams,
+            }))
+            .into_response()
+        }
+        Err(onvif::Error::Login) => error(StatusCode::UNPROCESSABLE_ENTITY, onvif::Error::Login.to_string()),
+        Err(e) => error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
 }
 
 /// Before adopting: checks the login, and watches the camera next to every

@@ -9,6 +9,7 @@ mod homekit;
 mod http;
 mod hub;
 mod media;
+mod onvif;
 mod rtp;
 mod rtsp;
 mod sdp;
@@ -127,7 +128,7 @@ async fn main() -> anyhow::Result<()> {
         let app = http::App {
             hub: hub.clone(),
             clients,
-            discovery: discovery::Discovery::start(cfg.discovery.enabled),
+            discovery: discovery::Discovery::start(cfg.discovery.enabled, cfg.discovery.onvif),
             rtsp_port: cfg.rtsp.shown_port(),
             data_dir: cfg.data_dir.clone(),
             config_streams: std::sync::Arc::new(cfg.streams.clone()),

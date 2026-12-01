@@ -165,7 +165,7 @@ function build(d) {
     const own = c.streams.map(n => byName.get(n)).filter(Boolean);
     const linked = (c.linked || []).map(n => byName.get(n)).filter(Boolean);
     own.concat(linked).forEach(s => claimed.add(s.name));
-    devices.push({ id: 'cam:' + c.instance, kind: 'camera', title: c.instance, sub: (c.product || 'Thingino camera').replace(/_/g, ' '), camera: c, streams: own.concat(linked), direct: own.length });
+    devices.push({ id: 'cam:' + c.instance, kind: 'camera', title: c.instance, sub: (c.product || camKind(c)).replace(/_/g, ' '), camera: c, streams: own.concat(linked), direct: own.length });
   }
   const hosts = new Map();
   for (const s of streams) if (!claimed.has(s.name)) {
@@ -312,11 +312,11 @@ function draw(now = performance.now()) {
     cameraIcon(n.x + 14, n.y + 13, d.kind === 'camera' ? css['text-2'] : css.muted, d.kind);
     let right = n.x + n.w - 12;
     if (d.kind === 'camera' && !d.direct) {
-      const c = d.camera, label = c.rtsp === 'ok' ? 'Adopt' : c.rtsp === 'closed' ? 'No RTSP' : 'Checking';
+      const c = d.camera, label = adoptable(c) ? 'Adopt' : c.rtsp === 'closed' ? 'No RTSP' : 'Checking';
       ctx.font = '600 11.5px system-ui, sans-serif';
       const pw = ctx.measureText(label).width + 18;
       rr(right - pw, n.y + 12, pw, 22, 11);
-      if (c.rtsp === 'ok') { ctx.fillStyle = css.flow; ctx.fill(); ctx.fillStyle = '#fff'; }
+      if (adoptable(c)) { ctx.fillStyle = css.flow; ctx.fill(); ctx.fillStyle = '#fff'; }
       else { ctx.fillStyle = css.sunken; ctx.fill(); ctx.fillStyle = css['text-2']; }
       ctx.textAlign = 'center'; ctx.fillText(label, right - pw / 2, n.y + 23.5); ctx.textAlign = 'left';
       right -= pw + 8;
@@ -429,6 +429,9 @@ function clientRows(conns, withStream) {
   return conns.map(c => `<tr><td>${withStream ? `<button class="rowbtn" data-sel="stream" data-id="${esc(c.stream)}">${esc(c.stream)}</button>` : `<button class="rowbtn" data-sel="client" data-id="${esc('cl:' + c.ip + '\n' + c.user_agent)}">${esc(c.ip)}</button><div class="dim">${esc(c.user_agent || 'unknown client')}</div>`}<div class="dim">${c.playing ? 'playing' : 'not playing'} · ${fmtDur(c.connected_secs)}</div></td><td class="n">${fmtRate(c.rate)}</td><td class="n">${fmtSize(c.bytes)}</td><td class="n">${c.dropped}</td></tr>`).join('');
 }
 let formState = null;
+// A camera can be adopted when it answers RTSP on 554, or when ONVIF can tell where its streams are.
+const adoptable = c => c.rtsp === 'ok' || !!c.onvif;
+const camKind = c => c.thingino ? 'Thingino camera' : 'ONVIF camera';
 let editing = null;          // 'stream' or 'client' while its edit form is open
 // ---- editing. What a form offers depends on the kind of thing it edits.
 function editStreamForm(s) {
@@ -449,7 +452,7 @@ function editStreamForm(s) {
 function addSourceForm() {
   formState = formState || {};
   if (!data.adopt_enabled) return `<h2>Add source</h2><div class="dim" style="margin-top:8px">Adding sources is off. Set <code>data_dir</code> in the config file to turn it on.</div>`;
-  return `<h2>Add source</h2><div class="sub">An RTSP stream by its URL: a camera, a restreamer or another server. Thingino cameras on the network are found on their own and adopted from the map.</div>
+  return `<h2>Add source</h2><div class="sub">An RTSP stream by its URL: a camera, a restreamer or another server. Thingino and ONVIF cameras on the network are found on their own and adopted from the map.</div>
     <form id="addsource">
     <label>Name<input type="text" name="name" placeholder="e.g. back-door" maxlength="64" required autocomplete="off"></label>
     <label>RTSP URL<input type="text" name="url" placeholder="rtsp://192.168.1.20:554/stream1" required autocomplete="off"></label>
@@ -554,11 +557,11 @@ function renderDetail() {
     const c = d.camera;
     const streams = d.streams.length ? `<h3>Streams</h3><table><tr><th>Stream</th><th class="n">In</th><th class="n">Clients</th></tr>${d.streams.map(s => `<tr><td><button class="rowbtn" data-sel="stream" data-id="${esc(s.name)}">${esc(s.name)}</button><div class="dim">${esc(STATE_TEXT[s.state] || s.state)}</div></td><td class="n">${fmtRate(s.state === 'live' ? s.inRate : 0)}</td><td class="n">${s.client_list.length}</td></tr>`).join('')}</table>` : '';
     if (c) {
-      const st = d.direct ? ['ok', 'Adopted'] : d.streams.length ? ['', 'Not adopted. It comes in through a restreamer only: ' + d.streams.map(s => esc(s.name)).join(', ') + '.'] : c.rtsp === 'ok' ? ['', 'Not adopted. It answers RTSP, so it can be adopted.'] : c.rtsp === 'closed' ? ['closed', 'Cannot be adopted: nothing answers RTSP on port 554.'] : ['checking', 'Checking whether it answers RTSP'];
-      html = `<h2>${esc(c.instance)}</h2><div class="sub">Thingino camera found on the network</div>
+      const st = d.direct ? ['ok', 'Adopted'] : d.streams.length ? ['', 'Not adopted. It comes in through a restreamer only: ' + d.streams.map(s => esc(s.name)).join(', ') + '.'] : c.rtsp === 'ok' ? ['', 'Not adopted. It answers RTSP, so it can be adopted.'] : c.onvif ? ['', 'Not adopted. Nothing answers RTSP on port 554, but ONVIF can tell where its streams are.'] : c.rtsp === 'closed' ? ['closed', 'Cannot be adopted: nothing answers RTSP on port 554.'] : ['checking', 'Checking whether it answers RTSP'];
+      html = `<h2>${esc(c.instance)}</h2><div class="sub">${camKind(c)} found on the network</div>
         <div class="status"><span class="dot ${st[0]}"></span>${st[1]}</div>
-        <h3>Camera</h3><dl><dt>Address</dt><dd>${esc(c.ip)} · <a href="http://${esc(c.ip)}${c.web_port && c.web_port != 80 ? ':' + c.web_port : ''}/" target="_blank" rel="noopener">open its web page</a></dd><dt>Model</dt><dd>${esc(c.product || 'unknown')}</dd><dt>Firmware</dt><dd>${esc(c.version || 'unknown')}</dd><dt>Streamer</dt><dd>${esc(c.streamer || 'unknown')}</dd><dt>MAC</dt><dd>${esc(c.mac || 'unknown')}</dd></dl><div class="dim" style="font-size:12px;margin-top:6px">The camera's name and address come from the camera itself. Each stream's name and login can be changed on the stream.</div>${streams}`;
-      if (!d.direct && c.rtsp === 'ok') html += data.adopt_enabled ? adoptForm(c) : '<h3>Adopt</h3><div class="dim">Adopting is off. Set <code>data_dir</code> in the config file to turn it on.</div>';
+        <h3>Camera</h3><dl><dt>Address</dt><dd>${esc(c.ip)} · <a href="http://${esc(c.ip)}${c.web_port && c.web_port != 80 ? ':' + c.web_port : ''}/" target="_blank" rel="noopener">open its web page</a></dd><dt>Found by</dt><dd>${[c.thingino ? 'mDNS (Thingino)' : '', c.onvif ? 'ONVIF' : ''].filter(Boolean).join(', ')}</dd><dt>Model</dt><dd>${esc(c.product || 'unknown')}</dd>${c.thingino ? `<dt>Firmware</dt><dd>${esc(c.version || 'unknown')}</dd><dt>Streamer</dt><dd>${esc(c.streamer || 'unknown')}</dd><dt>MAC</dt><dd>${esc(c.mac || 'unknown')}</dd>` : ''}${c.onvif ? `<dt>ONVIF service</dt><dd><code>${esc(c.onvif.xaddr)}</code></dd>` : ''}</dl><div class="dim" style="font-size:12px;margin-top:6px">The camera's name and address come from the camera itself. Each stream's name and login can be changed on the stream.</div>${streams}`;
+      if (!d.direct && adoptable(c)) html += data.adopt_enabled ? adoptForm(c) : '<h3>Adopt</h3><div class="dim">Adopting is off. Set <code>data_dir</code> in the config file to turn it on.</div>';
     } else {
       html = `<h2>${esc(d.title)}</h2><div class="sub">RTSP source at ${esc(d.host)}. It was not found as a Thingino camera.</div>${streams}
         ${data.adopt_enabled ? `<details class="keep" style="margin-top:14px"><summary>Change the name shown on the map</summary><form id="labelform" data-host="${esc(d.host)}"><label>Name<input type="text" name="label" value="${esc((data.labels || {})[d.host] || '')}" placeholder="${esc(d.host)}" maxlength="64" autocomplete="off"></label><div class="dim" style="font-size:12px;margin-top:4px">Leave it empty to show the address again. Each stream's name, URL and login are changed on the stream.</div><div class="actions"><button class="btn primary" type="submit">Save name</button></div><div id="msg"></div></form></details>` : ''}`;
@@ -579,14 +582,19 @@ function updateLive(el, html) {
     if (a && b) a.innerHTML = b.innerHTML;
   }
 }
+function pickRows(c, picks) {
+  return picks.map((p, i) => `<input type="checkbox" name="pick_${i}" id="pk${i}" class="pickbox" data-path="${esc(p.path)}" data-port="${p.port || 554}" data-label="${esc(p.label)}"${p.checked ? ' checked' : ''}><label for="pk${i}" style="margin:0">${esc(p.label)} <code>${esc(p.path)}</code>${p.port && p.port != 554 ? ` port ${p.port}` : ''}${p.detail ? ` <span class="dim">${esc(p.detail)}</span>` : ''}</label><input type="text" name="pickname_${i}" value="${esc(p.name)}" aria-label="Name for the ${esc(p.label)} stream">`).join('');
+}
 function adoptForm(c) {
   formState = formState || {};
+  // Thingino cameras have /ch0 and /ch1; for any other camera ONVIF has to tell.
+  const picks = c.thingino ? [{ label: 'Main', path: '/ch0', name: c.instance, checked: true }, { label: 'Sub', path: '/ch1', name: c.instance + '_sub', checked: true }] : [];
   return `<h3>Adopt this camera</h3><form id="adopt" data-instance="${esc(c.instance)}">
-    <div class="dim">umfula will connect to the camera with this login, check both streams, and then serve them.</div>
-    <label>RTSP user name<input type="text" name="username" value="thingino" autocomplete="off"></label>
-    <label>RTSP password<input type="password" name="password" autocomplete="off"></label>
-    <div class="pick"><input type="checkbox" name="main" id="pm" checked><label for="pm" style="margin:0">Main <code>/ch0</code></label><input type="text" name="main_name" value="${esc(c.instance)}" aria-label="Name for the main stream">
-      <input type="checkbox" name="sub" id="ps" checked><label for="ps" style="margin:0">Sub <code>/ch1</code></label><input type="text" name="sub_name" value="${esc(c.instance)}_sub" aria-label="Name for the sub stream"></div>
+    <div class="dim">umfula will connect to the camera with this login, check the chosen streams, and then serve them.${c.onvif ? ' The same login is used for ONVIF, to find the streams.' : ''}</div>
+    <label>${c.onvif ? 'User name (RTSP and ONVIF)' : 'RTSP user name'}<input type="text" name="username" value="${c.thingino ? 'thingino' : ''}" autocomplete="off"></label>
+    <label>Password<input type="password" name="password" autocomplete="off"></label>
+    ${c.onvif ? `<div class="actions"><button class="btn" type="button" id="onviffind">${c.thingino ? 'Find streams with ONVIF instead' : 'Find streams'}</button></div>` : ''}
+    <div class="pick" id="picks">${pickRows(c, picks)}</div>${!picks.length ? '<div class="dim" id="pickhint" style="margin-top:6px">Enter the camera\'s login and choose <b>Find streams</b>.</div>' : ''}
     <div id="choices"></div>
     <div class="actions"><button class="btn primary" type="submit">Check and adopt</button></div><div id="msg"></div></form>`;
 }
@@ -675,11 +683,29 @@ function wire(el) {
     let checked = null;      // result of the comparison, once it has run
     const reset = () => { checked = null; choices.innerHTML = ''; btn.textContent = 'Check and adopt'; };
     form.querySelectorAll('input').forEach(i => i.addEventListener('input', ev => { if (!ev.target.closest('#choices')) reset(); }));
-    const wanted = () => {
-      const f = new FormData(form), out = [];
-      if (f.get('main')) out.push({ name: f.get('main_name').trim(), path: '/ch0', label: 'Main' });
-      if (f.get('sub')) out.push({ name: f.get('sub_name').trim(), path: '/ch1', label: 'Sub' });
-      return out;
+    const wanted = () => [...form.querySelectorAll('.pickbox')].filter(b => b.checked).map(b => ({
+      name: form.querySelector(`[name=pickname_${b.name.slice(5)}]`).value.trim(), path: b.dataset.path, port: +b.dataset.port, label: b.dataset.label,
+    }));
+    const find = form.querySelector('#onviffind');
+    if (find) find.onclick = async () => {
+      const f = new FormData(form), cam = data.cameras.find(c => c.instance === form.dataset.instance);
+      find.disabled = true; find.textContent = 'Asking the camera…'; msg.innerHTML = '';
+      try {
+        const r = await call('/api/onvif/streams', { instance: form.dataset.instance, username: f.get('username'), password: f.get('password') });
+        if (!r.ok) { msg.innerHTML = `<div class="err">${esc(r.j.error || 'The camera did not answer.')}</div>`; return; }
+        const usable = r.j.streams.filter(s => s.rtsp && s.path);
+        if (!usable.length) { msg.innerHTML = '<div class="err">The camera listed no RTSP streams.</div>'; return; }
+        // Name the first stream after the camera and the others after it.
+        const picks = usable.map((s, i) => ({ label: s.name || s.token, path: s.path, port: s.port, checked: i < 2,
+          name: i === 0 ? cam.instance : i === 1 ? cam.instance + '_sub' : cam.instance + '_' + (i + 1),
+          detail: [s.encoding, s.width && s.height ? s.width + 'x' + s.height : ''].filter(Boolean).join(' ') }));
+        form.querySelector('#picks').innerHTML = pickRows(cam, picks);
+        form.querySelector('#pickhint')?.remove();
+        form.querySelectorAll('#picks input').forEach(i => i.addEventListener('input', reset));
+        reset();
+        msg.innerHTML = `<div class="dim" style="margin-top:6px">${esc([r.j.manufacturer, r.j.model].filter(Boolean).join(' '))}: ${usable.length} stream${usable.length === 1 ? '' : 's'} found.</div>`;
+      } catch { msg.innerHTML = '<div class="err">Could not reach umfula.</div>'; }
+      finally { find.disabled = false; find.textContent = 'Find streams again'; }
     };
     const call = async (url, body) => {
       const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -694,7 +720,7 @@ function wire(el) {
       try {
         if (!checked) {
           btn.textContent = 'Checking the login and comparing with your streams (about 8 s)…';
-          const r = await call('/api/adopt/check', { ...login, streams: streams.map(s => ({ path: s.path })) });
+          const r = await call('/api/adopt/check', { ...login, streams: streams.map(s => ({ path: s.path, port: s.port })) });
           if (!r.ok) { fail(r.j); btn.disabled = false; btn.textContent = 'Check and adopt'; return; }
           checked = r.j;
           if (checked.matches.length) {
@@ -712,9 +738,9 @@ function wire(el) {
         const f2 = new FormData(form);
         const body = streams.map(s => {
           const i = checked.matches.findIndex(m => m.path === s.path);
-          if (i < 0) return { name: s.name, path: s.path };
+          if (i < 0) return { name: s.name, path: s.path, port: s.port };
           const m = checked.matches[i];
-          return f2.get('choice_' + i) === 'replace' ? { path: s.path, replace: m.same_as } : { name: s.name, path: s.path, same_as: m.same_as };
+          return f2.get('choice_' + i) === 'replace' ? { path: s.path, port: s.port, replace: m.same_as } : { name: s.name, path: s.path, port: s.port, same_as: m.same_as };
         });
         const r = await call('/api/adopt', { ...login, streams: body });
         if (r.ok) { formState = null; detailKey = ''; await refresh(); return; }
@@ -749,7 +775,7 @@ function renderList() {
   const btn = (type, id, label) => `<button class="rowbtn" data-sel="${type}" data-id="${esc(id)}">${esc(label)}</button>`;
   $('list').innerHTML = `<h3 style="margin-top:0">Streams</h3><table><tr><th>Stream</th><th>Source</th><th>State</th><th class="n">In</th><th class="n">Out</th><th class="n">Clients</th></tr>${model.streams.map(s => `<tr><td>${btn('stream', s.name, s.name)}</td><td class="dim">${esc(s.source)}</td><td><span class="status" style="margin:0"><span class="dot ${esc(s.state)}"></span>${esc(STATE_TEXT[s.state] || s.state)}</span></td><td class="n">${fmtRate(s.state === 'live' ? s.inRate : 0)}</td><td class="n">${fmtRate(s.outRate)}</td><td class="n">${s.client_list.length}</td></tr>`).join('') || '<tr><td colspan="6" class="dim">No streams.</td></tr>'}</table>
     <h3>Clients</h3><table><tr><th>Client</th><th>Program</th><th class="n">Connections</th><th class="n">Rate</th></tr>${model.clients.map(g => `<tr><td>${btn('client', g.id, g.added ? g.added.name : g.ip)}${g.added ? `<div class="dim">${esc(outLabel(g.added.output))} · ${esc(g.added.stream)}</div>` : ''}</td><td class="dim">${esc(g.conns.length ? (g.added ? g.ip + ' · ' : '') + (g.ua || 'unknown') : 'not connected')}</td><td class="n">${g.conns.length}</td><td class="n">${g.conns.length ? fmtRate(g.rate) : '–'}</td></tr>`).join('') || '<tr><td colspan="4" class="dim">No clients yet.</td></tr>'}</table>
-    <h3>Cameras found on the network</h3><table><tr><th>Camera</th><th>Address</th><th>Model</th><th>State</th></tr>${data.cameras.map(c => `<tr><td>${btn('device', 'cam:' + c.instance, c.instance)}</td><td>${esc(c.ip)}</td><td class="dim">${esc(c.product || '')}</td><td>${c.streams.length ? 'Adopted' : (c.linked || []).length ? 'Through a restreamer only' : c.rtsp === 'ok' ? 'Can be adopted' : c.rtsp === 'closed' ? 'No RTSP' : 'Checking'}</td></tr>`).join('') || `<tr><td colspan="4" class="dim">${data.discovery.enabled ? 'None found yet.' : 'Discovery is off.'}</td></tr>`}</table>`;
+    <h3>Cameras found on the network</h3><table><tr><th>Camera</th><th>Address</th><th>Model</th><th>State</th></tr>${data.cameras.map(c => `<tr><td>${btn('device', 'cam:' + c.instance, c.instance)}</td><td>${esc(c.ip)}</td><td class="dim">${esc(c.product || '')}</td><td>${c.streams.length ? 'Adopted' : (c.linked || []).length ? 'Through a restreamer only' : adoptable(c) ? 'Can be adopted' : c.rtsp === 'closed' ? 'No RTSP' : 'Checking'}</td></tr>`).join('') || `<tr><td colspan="4" class="dim">${data.discovery.enabled ? 'None found yet.' : 'Discovery is off.'}</td></tr>`}</table>`;
   wire($('list'));
 }
 function setView(list) {
@@ -774,7 +800,7 @@ async function refresh() {
     model = build(data);
     $('ver').textContent = 'v' + data.version;
     $('totals').innerHTML = `<span class="chip">In <b class="rate">${fmtRate(model.hub.inRate)}</b></span><span class="chip">Out <b class="rate">${fmtRate(model.hub.outRate)}</b></span><span class="chip"><b>${model.hub.live}</b> of ${model.streams.length} streams live</span><span class="chip"><b>${model.hub.clients}</b> client connection${model.hub.clients === 1 ? '' : 's'}</span>`;
-    const free = data.cameras.filter(c => !c.streams.length && c.rtsp === 'ok').length;
+    const free = data.cameras.filter(c => !c.streams.length && adoptable(c)).length;
     $('note').textContent = !data.discovery.enabled ? '' : data.discovery.error ? 'Camera discovery failed: ' + data.discovery.error : free ? free + (free === 1 ? ' camera' : ' cameras') + ' on the network can be adopted. Click one to start.' : '';
     if (firstLoad) {
       firstLoad = false;

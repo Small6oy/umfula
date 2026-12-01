@@ -26,14 +26,18 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscoveryConfig {
-    /// Look for Thingino cameras on the local network (mDNS `_thingino._tcp`).
+    /// Look for cameras on the local network: Thingino cameras over mDNS
+    /// (`_thingino._tcp`), and ONVIF cameras when `onvif` is on too.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Also look for ONVIF cameras (WS-Discovery).
+    #[serde(default = "default_true")]
+    pub onvif: bool,
 }
 
 impl Default for DiscoveryConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: true, onvif: true }
     }
 }
 
