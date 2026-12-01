@@ -314,4 +314,114 @@ CameraError CameraDevice::UmfulaCaptureSnapshot(const VideoResolutionStruct & re
 '''
     p.write_text(s)
 
+# Video only while somebody watches. The SDK starts a video stream when a controller allocates it and stops it only
+# on deallocation; Home Assistant keeps its allocation, so the camera would pull from umfula around the clock. Under
+# umfula the stream is opened at allocation and plays only while a transport (WebRTC session, push recording) is
+# registered for it.
+edit("examples/camera-app/linux/include/camera-device.h", [
+    ('    CameraError UmfulaCaptureSnapshot(const VideoResolutionStruct & resolution, ImageSnapshot & outImageSnapshot);',
+     '    CameraError UmfulaCaptureSnapshot(const VideoResolutionStruct & resolution, ImageSnapshot & outImageSnapshot);\n'
+     '    std::mutex mUmfulaMutex; // UMFULA-DEMAND: guards mUmfulaVideo'),
+    ('    size_t GetPreRollBufferSize()',
+     '    // UMFULA-DEMAND: the media controller calls this after a transport registers or unregisters.\n'
+     '    void UmfulaDemandChanged();\n'
+     '    size_t GetPreRollBufferSize()'),
+], marker="UMFULA-DEMAND")
+
+edit(cpp, [
+    ("""        auto source = std::make_unique<UmfulaVideoSource>();
+        bool ok     = source->Start(ring, [this, streamID](const uint8_t * data, size_t size, int64_t ts, bool) {
+            DistributeVideoIfCurrentGeneration(data, size, streamID, ts, GetPrivacyZoneGeneration());
+        });""",
+     """        // UMFULA-DEMAND: frames flow only while a transport is registered for this stream.
+        bool watched = mMediaController.GetTransportForVideoStream(streamID) != nullptr;
+        auto source  = std::make_unique<UmfulaVideoSource>();
+        bool ok      = source->Start(
+            ring,
+            [this, streamID](const uint8_t * data, size_t size, int64_t ts, bool) {
+                DistributeVideoIfCurrentGeneration(data, size, streamID, ts, GetPrivacyZoneGeneration());
+            },
+            watched);"""),
+    ("""        mUmfulaVideo[streamID] = std::move(source);""",
+     """        {
+            std::lock_guard<std::mutex> lock(mUmfulaMutex);
+            mUmfulaVideo[streamID] = std::move(source);
+        }
+        UmfulaDemandChanged(); // a transport may have registered while the source was opening"""),
+    ("""    if (auto u = mUmfulaVideo.find(streamID); u != mUmfulaVideo.end())
+    {
+        mUmfulaVideo.erase(u); // stops the source""",
+     """    std::unique_ptr<UmfulaVideoSource> umfulaSource;
+    {
+        std::lock_guard<std::mutex> lock(mUmfulaMutex);
+        if (auto u = mUmfulaVideo.find(streamID); u != mUmfulaVideo.end())
+        {
+            umfulaSource = std::move(u->second);
+            mUmfulaVideo.erase(u);
+        }
+    }
+    if (umfulaSource)
+    {
+        umfulaSource.reset(); // stops the source, outside the lock"""),
+], marker="UMFULA-DEMAND")
+
+p2 = chip / cpp
+s2 = p2.read_text()
+if "CameraDevice::UmfulaDemandChanged" not in s2:
+    s2 += """
+// UMFULA-DEMAND: plays each umfula source while a transport is registered for its stream, pauses it otherwise.
+void CameraDevice::UmfulaDemandChanged()
+{
+    std::lock_guard<std::mutex> lock(mUmfulaMutex);
+    for (auto & entry : mUmfulaVideo)
+    {
+        entry.second->SetPlaying(mMediaController.GetTransportForVideoStream(entry.first) != nullptr);
+    }
+}
+"""
+    p2.write_text(s2)
+
+edit("examples/camera-app/linux/include/media-controller/default-media-controller.h", [
+    ('    void UnregisterTransportLocked(Transport * transport) CHIP_REQUIRES(mConnectionsMutex);',
+     '    void UnregisterTransportLocked(Transport * transport) CHIP_REQUIRES(mConnectionsMutex);\n'
+     '    // UMFULA-DEMAND: the original RegisterTransport; the public one also tells the camera device.\n'
+     '    void RegisterTransportImpl(Transport * transport, const std::vector<uint16_t> & videoStreams,\n'
+     '                               const std::vector<uint16_t> & audioStreams);'),
+], marker="UMFULA-DEMAND")
+
+edit("examples/camera-app/linux/src/media-controller/default-media-controller.cpp", [
+    ("""void DefaultMediaController::RegisterTransport(Transport * transport, const std::vector<uint16_t> & videoStreams,
+                                               const std::vector<uint16_t> & audioStreams)
+{""",
+     """void DefaultMediaController::RegisterTransport(Transport * transport, const std::vector<uint16_t> & videoStreams,
+                                               const std::vector<uint16_t> & audioStreams)
+{
+    RegisterTransportImpl(transport, videoStreams, audioStreams);
+    if (mCameraDevice) // UMFULA-DEMAND: outside mConnectionsMutex
+    {
+        mCameraDevice->UmfulaDemandChanged();
+    }
+}
+
+void DefaultMediaController::RegisterTransportImpl(Transport * transport, const std::vector<uint16_t> & videoStreams,
+                                                   const std::vector<uint16_t> & audioStreams)
+{"""),
+    ("""void DefaultMediaController::UnregisterTransport(Transport * transport)
+{
+    std::lock_guard<std::mutex> lock(mConnectionsMutex);
+    UnregisterTransportLocked(transport);
+}""",
+     """void DefaultMediaController::UnregisterTransport(Transport * transport)
+{
+    {
+        std::lock_guard<std::mutex> lock(mConnectionsMutex);
+        UnregisterTransportLocked(transport);
+    }
+    if (mCameraDevice) // UMFULA-DEMAND: outside mConnectionsMutex
+    {
+        mCameraDevice->UmfulaDemandChanged();
+    }
+}"""),
+], marker="UMFULA-DEMAND")
+
 print("applied")
