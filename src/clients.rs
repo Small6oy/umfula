@@ -18,6 +18,7 @@ use tracing::info;
 
 use crate::homekit::HomeKit;
 use crate::matter::Matter;
+use crate::outputs::Outputs;
 
 const FILE: &str = "clients.json";
 
@@ -47,6 +48,20 @@ pub const OUTPUTS: &[Output] = &[
         summary: "The stream as a camera in Apple Home, paired with a setup code.",
         available: true,
         note: "Live view, passed through as the camera sends it: H.264 only, no sound yet. Runs rhkd (our Thingino HomeKit daemon) for this client only.",
+    },
+    Output {
+        id: "webrtc",
+        label: "WebRTC (browser)",
+        summary: "A live view page for any browser, and a WHEP URL for WHEP players.",
+        available: true,
+        note: "Runs inside umfula and costs nothing until someone opens the page: then one small task per viewer. Video as the camera sends it; sound only when it is G.711 or Opus. Needs UDP from the viewer to umfula (LAN or VPN).",
+    },
+    Output {
+        id: "onvif",
+        label: "ONVIF camera",
+        summary: "The stream as an ONVIF camera, for NVRs that add cameras over ONVIF (UniFi Protect, Home Assistant, Synology, Blue Iris).",
+        available: true,
+        note: "Found by ONVIF discovery, with its own port and login. Video still flows as RTSP from umfula. No snapshots, PTZ or events.",
     },
     Output {
         id: "matter",
@@ -88,6 +103,8 @@ pub struct Clients {
     list: Mutex<Vec<ClientConfig>>,
     homekit: Option<Arc<HomeKit>>,
     matter: Option<Arc<Matter>>,
+    /// WebRTC and ONVIF, which run inside umfula.
+    outputs: Option<Arc<Outputs>>,
 }
 
 impl Clients {
@@ -97,12 +114,13 @@ impl Clients {
         dir: Option<&Path>,
         homekit: Option<Arc<HomeKit>>,
         matter: Option<Arc<Matter>>,
+        outputs: Option<Arc<Outputs>>,
     ) -> anyhow::Result<Self> {
         let list = match dir {
             Some(d) => load(d)?,
             None => Vec::new(),
         };
-        let this = Self { dir: dir.map(Path::to_path_buf), list: Mutex::new(list), homekit, matter };
+        let this = Self { dir: dir.map(Path::to_path_buf), list: Mutex::new(list), homekit, matter, outputs };
         for c in this.list() {
             this.start(&c);
         }
@@ -114,6 +132,7 @@ impl Clients {
             && match o.id {
                 "homekit" => self.homekit.as_ref().is_some_and(|h| h.available()),
                 "matter" => self.matter.as_ref().is_some_and(|m| m.available()),
+                "webrtc" | "onvif" => self.outputs.is_some(),
                 _ => true,
             }
     }
@@ -160,6 +179,11 @@ impl Clients {
                         && let Some(m) = &self.matter
                     {
                         v["matter"] = m.status(&c.id);
+                    }
+                    if let Some(o) = &self.outputs
+                        && let Some(s) = o.status(&c)
+                    {
+                        v[c.output.as_str()] = s;
                     }
                     v
                 })
@@ -362,6 +386,12 @@ impl Clients {
                 Some(m) => m.start(c),
                 None => tracing::warn!(client = %c.name, "Matter is off (no data_dir)"),
             },
+            "webrtc" | "onvif" => match &self.outputs {
+                Some(o) => {
+                    o.start(c);
+                }
+                None => tracing::warn!(client = %c.name, "{} is off (no data_dir)", c.output),
+            },
             other => tracing::warn!(client = %c.name, output = other, "no connector for this output"),
         }
     }
@@ -370,6 +400,9 @@ impl Clients {
     /// HomeKit pairing). RTSP clients keep an open connection until they hang
     /// up, as before.
     fn stop(&self, c: &ClientConfig, forget: bool) {
+        if let Some(o) = &self.outputs {
+            o.stop(c, forget);
+        }
         if c.output == "homekit"
             && let Some(h) = &self.homekit
         {
@@ -425,28 +458,28 @@ mod tests {
     #[test]
     fn add_remove_round_trip() {
         let dir = temp("rt");
-        let c = Clients::load(Some(&dir), None, None).unwrap();
+        let c = Clients::load(Some(&dir), None, None, None).unwrap();
         let a = c.add("Frigate", "cam", "rtsp", Some("192.0.2.9".into()), None).unwrap();
         assert_eq!(a.output, "rtsp");
-        let again = Clients::load(Some(&dir), None, None).unwrap();
+        let again = Clients::load(Some(&dir), None, None, None).unwrap();
         assert_eq!(again.list(), vec![a.clone()]);
         assert_eq!(again.on_stream("cam"), vec!["Frigate".to_string()]);
         again.remove(&a.id).unwrap();
-        assert!(Clients::load(Some(&dir), None, None).unwrap().list().is_empty());
+        assert!(Clients::load(Some(&dir), None, None, None).unwrap().list().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn refuses_bad_input() {
         let dir = temp("bad");
-        let c = Clients::load(Some(&dir), None, None).unwrap();
+        let c = Clients::load(Some(&dir), None, None, None).unwrap();
         assert!(c.add("", "cam", "rtsp", None, None).is_err());
         assert!(c.add("x", "cam", "nope", None, None).is_err());
         assert!(c.add("x", "cam", "homekit", None, None).is_err(), "no HomeKit without rhkd");
         assert!(c.add("x", "cam", "rtsp", Some("not-an-ip".into()), None).is_err());
         c.add("x", "cam", "rtsp", None, None).unwrap();
         assert!(c.add("X", "cam2", "rtsp", None, None).is_err(), "names are unique");
-        assert!(Clients::load(None, None, None).unwrap().add("y", "cam", "rtsp", None, None).is_err());
+        assert!(Clients::load(None, None, None, None).unwrap().add("y", "cam", "rtsp", None, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

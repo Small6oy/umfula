@@ -144,11 +144,31 @@ Turn discovery off with `[discovery] enabled = false`, or only the ONVIF part wi
 |---|---|
 | RTSP | Available. Gives the play URL; served by the built-in RTSP server. |
 | Apple HomeKit | Available. The stream becomes a camera in Apple Home: the page shows a setup code to enter in the Home app. Live view only for now: video passes through as the camera sends it (H.264; no sound, no re-encoding). Optionally a smaller stream of the same camera for phones and remote viewing. |
+| WebRTC (browser) | Available. A live view page (`/play/<id>`) for any browser, and a WHEP endpoint (`/whep/<id>`, RFC 9725) for WHEP players. Video as the camera sends it (H.264 everywhere; H.265 where the browser can decode it); sound only when the camera sends G.711 or Opus. |
+| ONVIF camera | Available. The stream becomes an ONVIF Profile S camera with its own port and login, found by ONVIF discovery: for NVRs that add cameras over ONVIF (UniFi Protect, Home Assistant, Synology, Blue Iris). Optionally a smaller stream as the second profile. |
 | Matter | Available. The stream becomes a Matter 1.5 camera: the page shows a QR code and a manual pairing code. Live view over WebRTC and snapshots; video passes through as the camera sends it (H.264; no sound yet). Controllers: Home Assistant 2026.11+ (with the matter.js Matter Server), SmartThings; Apple, Google and Alexa have no Matter camera support yet. |
 
 **An output costs nothing until a client uses it.** RTSP starts nothing extra. Each HomeKit client runs its own [rhkd](https://github.com/Small6oy/thingino-homekit) process (about 3 MB of memory, no CPU while idle), started when the client is added and stopped when it is removed; with no HomeKit client there is no process, no open port and no mDNS responder. rhkd reads video over a Unix socket in the data folder, and only while Home is watching.
 
 Each Matter client runs its own Matter SDK camera program (`chip-camera-app`, built from `connectors/matter/`; about 9 MB), with its own Matter port from 5560 up and its state in `data_dir/clients/<id>/`. Removing the client removes the camera from every controller. It uses the SDK's test vendor ID and certificates: the controller has to accept development devices (the Matter Server's `--enable-test-net-dcl`).
+
+WebRTC and ONVIF run inside umfula, under the same rule. A WebRTC client is only a page until someone opens it; each viewer then gets one task and one UDP socket, and the stream is subscribed only once the browser has connected. Both end when the page closes. An ONVIF client opens its own HTTP port while it exists; ONVIF discovery answers (UDP 3702) only while at least one ONVIF client exists.
+
+WebRTC details:
+
+- umfula is an ICE-lite peer with a single host candidate: the local address the viewer's traffic arrives on. The browser must reach that address over UDP, so it works on the LAN or over a VPN, not from the internet (no STUN or TURN).
+- With host networking that address is found by itself. In a bridged container, set `UMFULA_WEBRTC_IP` to the host's LAN address (and publish the UDP ports, which are random: host networking is the easy way).
+- The page works over plain HTTP: browsers allow WebRTC playback without HTTPS. A viewer starts from the key-frame cache, so the picture comes at once.
+- AAC and L16 sound is left out (browsers cannot play it over WebRTC); that needs re-encoding, which is not built yet.
+- At most 8 viewers per WebRTC client.
+
+ONVIF details:
+
+- Each ONVIF client gets its own port, starting at 8600 and kept across restarts, because NVRs only ask for a camera's address and port. The services are at the standard paths (`/onvif/device_service`, `/onvif/media_service`).
+- The login (user `umfula`, a random password) is shown on the client's panel and checked with WS-UsernameToken. It is saved in `data_dir/clients/<id>/onvif.json` and deleted with the client.
+- GetStreamUri gives umfula's RTSP play URL, so the NVR then plays RTSP like any other client (and shows on the map as one).
+- Supported: device information, capabilities, services, scopes, network interfaces (a made-up but stable MAC, which some NVRs use as the camera's id), profiles, stream URIs. Not supported: snapshots, PTZ, imaging, events, Media2.
+- Every device has the scope `onvif://www.onvif.org/hardware/umfula`, so umfula's own ONVIF camera discovery skips it.
 
 HomeKit details:
 
@@ -225,7 +245,7 @@ Sources and clients can be changed from their details panel. What a form offers 
 
 - **No authentication on the server side.** Anyone who can reach the RTSP port can play every stream, and anyone who can reach the status page can adopt or remove cameras. Run it on a trusted network only.
 - **TCP only towards clients.** A client that asks for UDP gets `461 Unsupported Transport`; ffmpeg and most players then retry over TCP if allowed to.
-- **RTSP only.** No WebRTC, HLS, RTMP or SRT.
+- **RTSP, WebRTC (LAN), ONVIF, HomeKit and Matter out.** No HLS, RTMP or SRT. WebRTC has no STUN/TURN, so it needs UDP to umfula (LAN or VPN).
 - **No back channel** (two-way audio) and no ONVIF metadata tracks.
 
 ## Roadmap
@@ -234,8 +254,8 @@ umfula is a restreamer, not an NVR: it will not record or keep footage. Point an
 
 1. Server-side authentication.
 2. UDP towards clients.
-3. Browser live view (WebRTC or MSE).
-4. HomeKit output, then Matter output (see Clients).
+3. Re-encoding per client (sound for WebRTC and HomeKit, H.265 to H.264, size caps), running only while a client that asked for it is receiving.
+4. ONVIF snapshots (needs a decoder) and HLS for players that have neither RTSP nor WebRTC.
 
 ## How it is built
 

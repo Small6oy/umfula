@@ -11,6 +11,7 @@ mod hub;
 mod matter;
 mod media;
 mod onvif;
+mod outputs;
 mod rtp;
 mod rtsp;
 mod sdp;
@@ -115,10 +116,15 @@ async fn main() -> anyhow::Result<()> {
     }
     let set_aside = saved.replaced.keys().cloned().collect();
     let hub = hub::Hub::start(&cfg, &saved.streams, &set_aside);
+    let outputs = cfg
+        .data_dir
+        .as_ref()
+        .map(|d| outputs::Outputs::new(hub.clone(), cfg.rtsp.shown_port(), Some(d.clone())));
     let clients = std::sync::Arc::new(clients::Clients::load(
         cfg.data_dir.as_deref(),
         cfg.data_dir.as_ref().map(|d| homekit::HomeKit::new(hub.clone(), Some(d.clone()))),
         cfg.data_dir.as_ref().map(|d| matter::Matter::new(hub.clone(), Some(d.clone()))),
+        outputs.clone(),
     )?);
     if !clients.list().is_empty() {
         info!("{} added client(s) from the data folder", clients.list().len());
@@ -135,6 +141,7 @@ async fn main() -> anyhow::Result<()> {
             data_dir: cfg.data_dir.clone(),
             config_streams: std::sync::Arc::new(cfg.streams.clone()),
             saved: std::sync::Arc::new(tokio::sync::Mutex::new(saved)),
+            outputs,
         };
         tokio::spawn(http::serve(cfg.http.listen.clone(), app))
     };

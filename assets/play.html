@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{NAME}} · umfula</title>
+<link rel="icon" href="/logo.svg">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 14px system-ui, sans-serif; }
+  video { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+  #bar { position: fixed; left: 0; right: 0; top: 0; display: flex; gap: 10px; align-items: center; padding: 8px 12px;
+         background: linear-gradient(#000c, #0000); transition: opacity .4s; }
+  body.quiet #bar { opacity: 0; }
+  #bar b { font-weight: 600; }
+  #state { color: #9a9a9a; flex: 1; }
+  #state.err { color: #ff8a80; }
+  button { background: #ffffff1f; color: #eee; border: 1px solid #ffffff33; border-radius: 6px; padding: 4px 10px; font: inherit; cursor: pointer; }
+  button:hover { background: #ffffff33; }
+</style>
+</head>
+<body>
+<video id="v" autoplay muted playsinline></video>
+<div id="bar"><b>{{NAME}}</b><span id="state">Connecting…</span><button id="sound" hidden>Sound on</button><button id="again" hidden>Try again</button></div>
+<script>
+const id = '{{ID}}';
+const v = document.getElementById('v'), state = document.getElementById('state');
+const sound = document.getElementById('sound'), again = document.getElementById('again');
+let pc = null, session = null, quietTimer = null;
+
+function say(text, err) { state.textContent = text; state.className = err ? 'err' : ''; }
+function wake() { document.body.classList.remove('quiet'); clearTimeout(quietTimer); quietTimer = setTimeout(() => document.body.classList.add('quiet'), 3000); }
+document.addEventListener('mousemove', wake); document.addEventListener('touchstart', wake);
+
+async function hangUp() {
+  if (pc) { pc.close(); pc = null; }
+  if (session) { const s = session; session = null; try { await fetch(s, { method: 'DELETE', keepalive: true }); } catch (_) {} }
+}
+
+async function start() {
+  await hangUp();
+  again.hidden = true; say('Connecting…');
+  pc = new RTCPeerConnection();
+  const media = new MediaStream();
+  v.srcObject = media;
+  pc.addTransceiver('video', { direction: 'recvonly' });
+  pc.addTransceiver('audio', { direction: 'recvonly' });
+  pc.ontrack = e => { media.addTrack(e.track); if (e.track.kind === 'audio') sound.hidden = !v.muted; };
+  pc.onconnectionstatechange = () => {
+    const s = pc && pc.connectionState;
+    if (s === 'connected') { say('Live'); wake(); }
+    else if (s === 'failed' || s === 'disconnected') { say(s === 'failed' ? 'Could not connect: is UDP to umfula blocked?' : 'Connection lost', true); again.hidden = false; }
+  };
+  try {
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const r = await fetch('/whep/' + encodeURIComponent(id), { method: 'POST', headers: { 'Content-Type': 'application/sdp' }, body: offer.sdp });
+    const body = await r.text();
+    if (!r.ok) throw new Error(body || r.statusText);
+    const loc = r.headers.get('Location');
+    session = loc ? new URL(loc, location.href).href : null;
+    await pc.setRemoteDescription({ type: 'answer', sdp: body });
+    say('Waiting for the picture…');
+  } catch (e) {
+    say(String(e.message || e), true); again.hidden = false;
+  }
+}
+
+sound.onclick = () => { v.muted = false; v.play(); sound.hidden = true; };
+again.onclick = start;
+window.addEventListener('pagehide', hangUp);
+v.addEventListener('playing', () => say('Live'));
+start();
+</script>
+</body>
+</html>
