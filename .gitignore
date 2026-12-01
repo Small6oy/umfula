@@ -3,3 +3,4 @@
 /deploy/
 *.mkv
 *.mp4
+/.env
