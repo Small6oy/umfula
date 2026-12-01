@@ -151,6 +151,17 @@ fn parse_target(url: &str) -> (String, Option<usize>) {
     (name, track)
 }
 
+/// The added client a play URL names: `rtsp://host/front?client=1a2b3c4d`.
+/// Only short ids of letters and digits are taken.
+fn parse_client_tag(url: &str) -> Option<String> {
+    let query = url.split_once('?')?.1.split('#').next()?;
+    let id = query.split('&').find_map(|kv| kv.strip_prefix("client="))?;
+    // Some players add the track to the end of the whole URL.
+    let id = id.split('/').next()?;
+    (!id.is_empty() && id.len() <= 32 && id.chars().all(|c| c.is_ascii_alphanumeric()))
+        .then(|| id.to_string())
+}
+
 /// Channel pair from a `Transport` header, or `None` when the client did not
 /// ask for TCP interleaved.
 fn parse_interleaved(transport: &str, default: (u8, u8)) -> Option<(u8, u8)> {
@@ -326,7 +337,12 @@ impl Conn {
     }
 
     /// Attaches this connection to the stream a URL names, once.
-    async fn attach(&mut self, name: &str, user_agent: &str) -> Result<(), (u16, &'static str)> {
+    async fn attach(
+        &mut self,
+        name: &str,
+        user_agent: &str,
+        tag: Option<String>,
+    ) -> Result<(), (u16, &'static str)> {
         if let Some(sub) = &self.sub {
             return if sub.stream.name == name {
                 Ok(())
@@ -338,6 +354,9 @@ impl Conn {
             .hub
             .subscribe(name, self.peer, user_agent)
             .ok_or((404, "Not Found"))?;
+        if let Some(tag) = tag {
+            let _ = sub.client.tag.set(tag);
+        }
         let wait = Duration::from_secs(sub.stream.cfg.stall_secs.max(5) + 5);
         let info = sub
             .wait_info(wait)
@@ -365,7 +384,10 @@ impl Conn {
                 "OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN, GET_PARAMETER, SET_PARAMETER"
                     .into(),
             )),
-            "DESCRIBE" => match self.attach(&name, req.header("User-Agent").unwrap_or("")).await {
+            "DESCRIBE" => match self
+                .attach(&name, req.header("User-Agent").unwrap_or(""), parse_client_tag(&req.url))
+                .await
+            {
                 Ok(()) => {
                     let info = self.info.as_ref().expect("attached");
                     body = sdp::build(&name, info);
@@ -442,7 +464,8 @@ impl Conn {
         track: Option<usize>,
         req: &Request,
     ) -> Result<String, (u16, &'static str)> {
-        self.attach(name, req.header("User-Agent").unwrap_or("")).await?;
+        self.attach(name, req.header("User-Agent").unwrap_or(""), parse_client_tag(&req.url))
+            .await?;
         let info = self.info.clone().ok_or((500, "Internal Server Error"))?;
         // A single-track stream may be set up without a track in the URL.
         let track = match track {
@@ -486,6 +509,15 @@ mod tests {
         );
         assert_eq!(parse_target("rtsp://h:8554"), (String::new(), None));
         assert_eq!(parse_target("*"), (String::new(), None));
+    }
+
+    #[test]
+    fn parses_client_tags() {
+        assert_eq!(parse_client_tag("rtsp://h:8554/front?client=1a2b3c4d"), Some("1a2b3c4d".into()));
+        assert_eq!(parse_client_tag("rtsp://h/front?x=1&client=ab12/trackID=0"), Some("ab12".into()));
+        assert_eq!(parse_client_tag("rtsp://h/front"), None);
+        assert_eq!(parse_client_tag("rtsp://h/front?client="), None);
+        assert_eq!(parse_client_tag("rtsp://h/front?client=a%20b"), None);
     }
 
     #[test]

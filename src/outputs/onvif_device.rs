@@ -458,12 +458,14 @@ impl Ctx<'_> {
                 let p = self.find(arg("ProfileToken"))?;
                 let host = self.host_only();
                 format!(
-                    "<trt:GetStreamUriResponse><trt:MediaUri><tt:Uri>rtsp://{}:{}/{}</tt:Uri>\
+                    "<trt:GetStreamUriResponse><trt:MediaUri><tt:Uri>rtsp://{}:{}/{}?client={}</tt:Uri>\
                      <tt:InvalidAfterConnect>false</tt:InvalidAfterConnect><tt:InvalidAfterReboot>false</tt:InvalidAfterReboot>\
                      <tt:Timeout>PT0S</tt:Timeout></trt:MediaUri></trt:GetStreamUriResponse>",
                     xml(host),
                     self.this.rtsp_port,
-                    xml(&p.stream)
+                    xml(&p.stream),
+                    // Tells umfula's RTSP server whose connection this is.
+                    xml(&self.d.cfg.id)
                 )
             }
             "GetSnapshotUri" => {

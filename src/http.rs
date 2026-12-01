@@ -141,6 +141,7 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
                         "ip": c.peer.ip().to_string(),
                         "port": c.peer.port(),
                         "user_agent": c.user_agent,
+                        "client": c.tag.get(),
                         "connected_secs": c.connected.elapsed().as_secs(),
                         "playing": c.playing.load(Ordering::Relaxed),
                         "bytes": c.bytes.load(Ordering::Relaxed),

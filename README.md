@@ -139,7 +139,7 @@ Turn discovery off with `[discovery] enabled = false`, or only the ONVIF part wi
 
 ## Clients
 
-**Add client** (top right, or from a stream's details panel) records who receives a stream and how: pick the stream, the output and a name, and optionally the client's IP address. With an address, the map shows the client by name and whether it is connected; without one it stays a dashed node. Added clients are saved in `data_dir/clients.json`. A stream with added clients cannot be removed until they are.
+**Add client** (top right, or from a stream's details panel) records who receives a stream and how: pick the output, the stream and a name. An RTSP client gets its own play URL (`rtsp://host:8554/front?client=<id>`); when a connection arrives with that URL, umfula knows whose it is, so the map shows the client by name with its address and whether it is connected. An ONVIF client hands the same kind of URL to the NVR. The plain URL (`rtsp://host:8554/front`) keeps working; for a client that stays on it, an IP address can be set under **Edit** to match it instead. Added clients are saved in `data_dir/clients.json`. A stream with added clients cannot be removed until they are.
 
 | Output | State |
 |---|---|
