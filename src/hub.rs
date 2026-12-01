@@ -107,6 +107,51 @@ struct Status {
     live_since: Option<Instant>,
 }
 
+/// Everything a stream carried since its last video key frame, in order: what
+/// a new client needs to show a picture at once.
+#[derive(Default)]
+struct KeyCache {
+    items: Vec<Arc<Item>>,
+    bytes: usize,
+    /// False until a key frame arrives, and after the cache overflowed.
+    valid: bool,
+}
+
+/// A camera with a very long key-frame interval is not worth this much
+/// memory; past these the cache waits for the next key frame.
+const KEY_CACHE_MAX_ITEMS: usize = 2048;
+const KEY_CACHE_MAX_BYTES: usize = 8 << 20;
+
+impl KeyCache {
+    fn push(&mut self, item: &Arc<Item>, video: bool) {
+        let size = match &**item {
+            Item::Frame { key, data, .. } => {
+                if video && *key {
+                    self.clear();
+                    self.valid = true;
+                }
+                data.len()
+            }
+            Item::SenderReport { .. } => 0,
+        };
+        if !self.valid {
+            return;
+        }
+        if self.items.len() >= KEY_CACHE_MAX_ITEMS || self.bytes + size > KEY_CACHE_MAX_BYTES {
+            self.clear();
+            return;
+        }
+        self.bytes += size;
+        self.items.push(item.clone());
+    }
+
+    fn clear(&mut self) {
+        self.items = Vec::new();
+        self.bytes = 0;
+        self.valid = false;
+    }
+}
+
 /// Counters for one connected client, shown on the status page.
 pub struct ClientStats {
     pub id: u64,
@@ -131,6 +176,7 @@ pub struct StreamState {
     /// The source's host name or address, to match it to a discovered camera.
     pub source_host: String,
     tx: broadcast::Sender<Arc<Item>>,
+    key_cache: Mutex<KeyCache>,
     info: watch::Sender<Option<Arc<StreamInfo>>>,
     subscribers: AtomicUsize,
     wake: Notify,
@@ -182,6 +228,18 @@ impl StreamState {
         }
     }
 
+    /// Hands one item to every client. The cache is updated under the same
+    /// lock, so `Subscription::start_live` sees each item exactly once.
+    fn publish(&self, item: Item, video: bool) {
+        let item = Arc::new(item);
+        let mut cache = self.key_cache.lock().unwrap();
+        if self.cfg.key_frame_cache {
+            cache.push(&item, video);
+        }
+        // An error only means nobody is listening right now.
+        let _ = self.tx.send(item);
+    }
+
     fn set_state(&self, state: SourceState) {
         let mut st = self.status.lock().unwrap();
         st.state = state;
@@ -212,6 +270,15 @@ pub struct Subscription {
 }
 
 impl Subscription {
+    /// Starts playing from now: drops what queued up during setup and
+    /// returns the cached frames since the last key frame, to send first.
+    /// Nothing is in both the returned list and the queue.
+    pub fn start_live(&mut self) -> Vec<Arc<Item>> {
+        let cache = self.stream.key_cache.lock().unwrap();
+        self.rx = self.rx.resubscribe();
+        cache.items.clone()
+    }
+
     /// Waits until the source has described its tracks.
     pub async fn wait_info(&mut self, limit: Duration) -> Option<Arc<StreamInfo>> {
         let ready = self.info.wait_for(|i| i.is_some());
@@ -253,6 +320,7 @@ fn spawn_stream(name: &str, cfg: &StreamConfig, adopted: bool) -> Entry {
             .and_then(|u| u.host_str().map(str::to_string))
             .unwrap_or_default(),
         tx,
+        key_cache: Mutex::new(KeyCache::default()),
         info,
         subscribers: AtomicUsize::new(0),
         wake: Notify::new(),
@@ -462,7 +530,10 @@ async fn run_source(st: Arc<StreamState>) {
         st.set_state(SourceState::Connecting);
         let started = Instant::now();
         let connects_before = st.connects.load(Ordering::Relaxed);
-        match run_session(&st, &mut clocks).await {
+        let ended = run_session(&st, &mut clocks).await;
+        // Old frames must not reach a client that joins after a reconnect.
+        st.key_cache.lock().unwrap().clear();
+        match ended {
             Ok(()) => {
                 info!(stream = %st.name, "source closed: no clients");
                 failing = false;
@@ -769,15 +840,16 @@ async fn run_session(st: &Arc<StreamState>, clocks: &mut Vec<TrackClock>) -> any
                     }
                     _ => continue,
                 };
+                let mut video = false;
                 if let Item::Frame { data, track, .. } = &out {
                     st.frames.fetch_add(1, Ordering::Relaxed);
-                    if info.tracks[*track].is_video() {
+                    video = info.tracks[*track].is_video();
+                    if video {
                         st.video_frames.fetch_add(1, Ordering::Relaxed);
                     }
                     st.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 }
-                // An error only means nobody is listening right now.
-                let _ = st.tx.send(Arc::new(out));
+                st.publish(out, video);
             }
             _ = tick.tick() => {
                 if last_item.elapsed() >= stall {
@@ -892,6 +964,35 @@ mod tests {
         );
         let ma = ma.unwrap();
         println!("A {} marks, B {} marks, shared {}", ma.len(), mb.len(), ma.intersection(&mb).count());
+    }
+
+    #[test]
+    fn key_cache_holds_one_group_of_pictures() {
+        fn frame(track: usize, key: bool, len: usize) -> Arc<Item> {
+            Arc::new(Item::Frame { track, timestamp: 0, key, data: Bytes::from(vec![0u8; len]) })
+        }
+        let mut c = KeyCache::default();
+        // Nothing is kept before the first key frame.
+        c.push(&frame(0, false, 10), true);
+        c.push(&frame(1, false, 10), false);
+        assert!(c.items.is_empty());
+        c.push(&frame(0, true, 100), true);
+        c.push(&frame(1, false, 10), false);
+        c.push(&frame(0, false, 20), true);
+        assert_eq!((c.items.len(), c.bytes), (3, 130));
+        // An audio frame flagged as key does not start a new group.
+        c.push(&frame(1, true, 10), false);
+        assert_eq!(c.items.len(), 4);
+        // The next key frame replaces the group.
+        c.push(&frame(0, true, 50), true);
+        assert_eq!((c.items.len(), c.bytes), (1, 50));
+        // Overflow empties the cache until the next key frame.
+        c.push(&frame(0, false, KEY_CACHE_MAX_BYTES), true);
+        assert!(c.items.is_empty());
+        c.push(&frame(0, false, 10), true);
+        assert!(c.items.is_empty());
+        c.push(&frame(0, true, 10), true);
+        assert_eq!(c.items.len(), 1);
     }
 
     #[test]

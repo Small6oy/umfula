@@ -6,7 +6,7 @@ A small RTSP restreamer written in Rust. It connects to each camera once and ser
 
 *umfula* is isiNdebele for "river": one source, many channels.
 
-> **Status: early (0.5).** It relays H.264, H.265 and common audio over RTSP, finds Thingino cameras on the network, and shows a live map of cameras and clients. It does no WebRTC, HLS, recording or transcoding yet. See [Limits](#limits) and [Roadmap](#roadmap).
+> **Status: early (0.8).** It relays H.264, H.265 and common audio over RTSP, finds Thingino cameras on the network, and shows a live map of cameras and clients. It does no WebRTC, HLS, recording or transcoding yet. See [Limits](#limits) and [Roadmap](#roadmap).
 
 ## What it does
 
@@ -82,8 +82,11 @@ Per-stream settings:
 | `transport` | `"tcp"` | `"tcp"` or `"udp"` towards the camera. |
 | `stall_secs` | `10` | Reconnect when the camera sends nothing for this long. |
 | `queue_frames` | `256` | Frames buffered per client before a slow client starts losing frames. |
+| `key_frame_cache` | `true` | Keep the video since the camera's last key frame and send it first to a new client, so the picture starts at once. See below. |
 
 Stream names may use letters, digits, `-`, `_` and `.`.
+
+**Key-frame cache.** Video can only start at a key frame, and cameras send one every one to several seconds. With the cache on, a client that joins a stream that is already running gets the frames since the last key frame straight away, then live video. The cost is memory for those frames (one key-frame interval per connected source, at most 8 MB) and a start that is behind live by up to one key-frame interval in players that do not catch up. Turn it off for a stream where the lowest delay matters more than a fast start. It does not help the first client of an on-demand stream, which still waits for the camera to connect.
 
 ## Status page
 
@@ -222,17 +225,15 @@ Sources and clients can be changed from their details panel. What a form offers 
 - **TCP only towards clients.** A client that asks for UDP gets `461 Unsupported Transport`; ffmpeg and most players then retry over TCP if allowed to.
 - **RTSP only.** No WebRTC, HLS, RTMP or SRT.
 - **No back channel** (two-way audio) and no ONVIF metadata tracks.
-- A new client waits for the next key frame before video starts.
 
 ## Roadmap
 
 umfula is a restreamer, not an NVR: it will not record or keep footage. Point an NVR at it for that.
 
-1. Key-frame cache, so new clients start at once.
-2. Server-side authentication.
-3. UDP towards clients.
-4. Browser live view (WebRTC or MSE).
-5. HomeKit output, then Matter output (see Clients).
+1. Server-side authentication.
+2. UDP towards clients.
+3. Browser live view (WebRTC or MSE).
+4. HomeKit output, then Matter output (see Clients).
 
 ## How it is built
 

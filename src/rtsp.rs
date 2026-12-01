@@ -188,6 +188,8 @@ struct Conn {
     playing: bool,
     /// Video is held back until a key frame (at start and after lost frames).
     need_key: bool,
+    /// Cached frames since the last key frame, sent right after the PLAY reply.
+    backlog: Vec<Arc<Item>>,
     out: Vec<u8>,
 }
 
@@ -214,6 +216,7 @@ impl Conn {
             tracks: Vec::new(),
             playing: false,
             need_key: true,
+            backlog: Vec::new(),
             out: Vec::with_capacity(64 * 1024),
         }
     }
@@ -228,6 +231,9 @@ impl Conn {
                 {
                     return Ok(());
                 }
+            }
+            for item in std::mem::take(&mut self.backlog) {
+                self.send(&item, &mut wr).await?;
             }
             if !self.playing {
                 // Before PLAY a client has a minute to say something.
@@ -387,9 +393,10 @@ impl Conn {
                     if let Some(sub) = &self.sub {
                         sub.client.playing.store(true, Ordering::Relaxed);
                     }
-                    // Start from live, not from what queued up during setup.
+                    // Start from the last key frame if it is cached, else
+                    // from live; never from what queued up during setup.
                     if let Some(sub) = self.sub.as_mut() {
-                        sub.rx = sub.rx.resubscribe();
+                        self.backlog = sub.start_live();
                     }
                     extra.push(("Session", self.session_id.clone()));
                     extra.push(("Range", "npt=0.000-".into()));
