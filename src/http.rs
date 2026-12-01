@@ -617,15 +617,15 @@ async fn add_client(State(app): State<App>, Json(req): Json<AddClientRequest>) -
     }
 }
 
-/// The HomeKit pairing QR code: the same secret as the setup code the page
-/// already shows as text.
+/// The HomeKit pairing or Matter commissioning QR code: the same secret as
+/// the setup code the page already shows as text.
 async fn client_qr(State(app): State<App>, Path(id): Path<String>) -> Response {
-    match app.clients.homekit_qr(&id) {
+    match app.clients.setup_qr(&id) {
         Some(svg) => {
             let headers = [(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "no-store")];
             (headers, svg).into_response()
         }
-        None => error(StatusCode::NOT_FOUND, "no HomeKit setup code for this client"),
+        None => error(StatusCode::NOT_FOUND, "no setup code for this client"),
     }
 }
 

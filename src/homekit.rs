@@ -158,15 +158,7 @@ impl HomeKit {
         let dir = self.running.lock().unwrap().get(id)?.dir.clone();
         let setup = std::fs::read_to_string(dir.join("setup.txt")).ok()?;
         let payload = setup.lines().nth(5).filter(|p| p.starts_with("X-HM://"))?;
-        let code = qrcode::QrCode::with_error_correction_level(payload, qrcode::EcLevel::Q).ok()?;
-        Some(
-            code.render::<qrcode::render::svg::Color>()
-                .min_dimensions(200, 200)
-                .quiet_zone(true)
-                .dark_color(qrcode::render::svg::Color("#000000"))
-                .light_color(qrcode::render::svg::Color("#ffffff"))
-                .build(),
-        )
+        qr_svg_for(payload)
     }
 
     /// What the page shows for a HomeKit client.
@@ -344,6 +336,19 @@ impl HomeKit {
             Err(e) => warn!(client = %c.name, "mDNS record: {e}"),
         }
     }
+}
+
+/// A setup payload (HomeKit `X-HM://...`, Matter `MT:...`) as a black-on-white QR code.
+pub fn qr_svg_for(payload: &str) -> Option<String> {
+    let code = qrcode::QrCode::with_error_correction_level(payload, qrcode::EcLevel::Q).ok()?;
+    Some(
+        code.render::<qrcode::render::svg::Color>()
+            .min_dimensions(200, 200)
+            .quiet_zone(true)
+            .dark_color(qrcode::render::svg::Color("#000000"))
+            .light_color(qrcode::render::svg::Color("#ffffff"))
+            .build(),
+    )
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);

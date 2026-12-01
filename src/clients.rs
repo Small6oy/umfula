@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use tracing::info;
 
 use crate::homekit::HomeKit;
+use crate::matter::Matter;
 
 const FILE: &str = "clients.json";
 
@@ -50,9 +51,9 @@ pub const OUTPUTS: &[Output] = &[
     Output {
         id: "matter",
         label: "Matter",
-        summary: "The stream as a Matter 1.5 camera.",
-        available: false,
-        note: "After HomeKit, built on the Matter SDK camera app.",
+        summary: "The stream as a Matter 1.5 camera (Home Assistant 2026.11+, SmartThings), commissioned with a QR code.",
+        available: true,
+        note: "Live view over WebRTC and snapshots, passed through as the camera sends it: H.264 only, no sound yet. Runs the Matter SDK camera app for this client only.",
     },
 ];
 
@@ -74,8 +75,8 @@ pub struct ClientConfig {
     /// whether that client is connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
-    /// HomeKit: a smaller stream of the same camera, for live view on a
-    /// small screen or a slow link.
+    /// HomeKit and Matter: a smaller stream of the same camera, for live view
+    /// on a small screen or a slow link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub: Option<String>,
     /// Seconds since 1970.
@@ -86,17 +87,22 @@ pub struct Clients {
     dir: Option<PathBuf>,
     list: Mutex<Vec<ClientConfig>>,
     homekit: Option<Arc<HomeKit>>,
+    matter: Option<Arc<Matter>>,
 }
 
 impl Clients {
     /// Loads the saved clients and starts what their outputs need. Must run
     /// inside the tokio runtime when `homekit` is given.
-    pub fn load(dir: Option<&Path>, homekit: Option<Arc<HomeKit>>) -> anyhow::Result<Self> {
+    pub fn load(
+        dir: Option<&Path>,
+        homekit: Option<Arc<HomeKit>>,
+        matter: Option<Arc<Matter>>,
+    ) -> anyhow::Result<Self> {
         let list = match dir {
             Some(d) => load(d)?,
             None => Vec::new(),
         };
-        let this = Self { dir: dir.map(Path::to_path_buf), list: Mutex::new(list), homekit };
+        let this = Self { dir: dir.map(Path::to_path_buf), list: Mutex::new(list), homekit, matter };
         for c in this.list() {
             this.start(&c);
         }
@@ -104,7 +110,12 @@ impl Clients {
     }
 
     fn output_ready(&self, o: &Output) -> bool {
-        o.available && (o.id != "homekit" || self.homekit.as_ref().is_some_and(|h| h.available()))
+        o.available
+            && match o.id {
+                "homekit" => self.homekit.as_ref().is_some_and(|h| h.available()),
+                "matter" => self.matter.as_ref().is_some_and(|m| m.available()),
+                _ => true,
+            }
     }
 
     pub fn outputs_json(&self) -> Value {
@@ -128,6 +139,11 @@ impl Clients {
         self.homekit.as_ref()?.qr_svg(id)
     }
 
+    /// A client's pairing or commissioning QR code (HomeKit or Matter) as SVG.
+    pub fn setup_qr(&self, id: &str) -> Option<String> {
+        self.homekit_qr(id).or_else(|| self.matter.as_ref()?.qr_svg(id))
+    }
+
     /// The saved clients with what the page shows about their connectors.
     pub fn list_json(&self) -> Value {
         Value::Array(
@@ -139,6 +155,11 @@ impl Clients {
                         && let Some(h) = &self.homekit
                     {
                         v["homekit"] = h.status(&c.id);
+                    }
+                    if c.output == "matter"
+                        && let Some(m) = &self.matter
+                    {
+                        v["matter"] = m.status(&c.id);
                     }
                     v
                 })
@@ -200,8 +221,8 @@ impl Clients {
             name: name.to_string(),
             stream: stream.to_string(),
             output: out.id.to_string(),
-            address: if out.id == "homekit" { None } else { address },
-            sub: if out.id == "homekit" { sub.filter(|s| s != stream) } else { None },
+            address: if out.id == "rtsp" { address } else { None },
+            sub: if out.id == "rtsp" { None } else { sub.filter(|s| s != stream) },
             created: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         };
         let mut next = list.clone();
@@ -214,6 +235,12 @@ impl Clients {
             && let Err(e) = h.provision(&c.id)
         {
             tracing::warn!(client = %c.name, "HomeKit setup code: {e:#}");
+        }
+        if c.output == "matter"
+            && let Some(m) = &self.matter
+            && let Err(e) = m.provision(&c.id)
+        {
+            tracing::warn!(client = %c.name, "Matter setup: {e:#}");
         }
         self.start(&c);
         info!(client = %c.name, stream = %c.stream, output = %c.output, "client added");
@@ -330,6 +357,10 @@ impl Clients {
                 Some(h) => h.start(c),
                 None => tracing::warn!(client = %c.name, "HomeKit is off (no data_dir)"),
             },
+            "matter" => match &self.matter {
+                Some(m) => m.start(c),
+                None => tracing::warn!(client = %c.name, "Matter is off (no data_dir)"),
+            },
             other => tracing::warn!(client = %c.name, output = other, "no connector for this output"),
         }
     }
@@ -342,6 +373,11 @@ impl Clients {
             && let Some(h) = &self.homekit
         {
             h.stop(&c.id, forget);
+        }
+        if c.output == "matter"
+            && let Some(m) = &self.matter
+        {
+            m.stop(&c.id, forget);
         }
     }
 
@@ -388,28 +424,28 @@ mod tests {
     #[test]
     fn add_remove_round_trip() {
         let dir = temp("rt");
-        let c = Clients::load(Some(&dir), None).unwrap();
+        let c = Clients::load(Some(&dir), None, None).unwrap();
         let a = c.add("Frigate", "cam", "rtsp", Some("192.0.2.9".into()), None).unwrap();
         assert_eq!(a.output, "rtsp");
-        let again = Clients::load(Some(&dir), None).unwrap();
+        let again = Clients::load(Some(&dir), None, None).unwrap();
         assert_eq!(again.list(), vec![a.clone()]);
         assert_eq!(again.on_stream("cam"), vec!["Frigate".to_string()]);
         again.remove(&a.id).unwrap();
-        assert!(Clients::load(Some(&dir), None).unwrap().list().is_empty());
+        assert!(Clients::load(Some(&dir), None, None).unwrap().list().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn refuses_bad_input() {
         let dir = temp("bad");
-        let c = Clients::load(Some(&dir), None).unwrap();
+        let c = Clients::load(Some(&dir), None, None).unwrap();
         assert!(c.add("", "cam", "rtsp", None, None).is_err());
         assert!(c.add("x", "cam", "nope", None, None).is_err());
         assert!(c.add("x", "cam", "homekit", None, None).is_err(), "no HomeKit without rhkd");
         assert!(c.add("x", "cam", "rtsp", Some("not-an-ip".into()), None).is_err());
         c.add("x", "cam", "rtsp", None, None).unwrap();
         assert!(c.add("X", "cam2", "rtsp", None, None).is_err(), "names are unique");
-        assert!(Clients::load(None, None).unwrap().add("y", "cam", "rtsp", None, None).is_err());
+        assert!(Clients::load(None, None, None).unwrap().add("y", "cam", "rtsp", None, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
