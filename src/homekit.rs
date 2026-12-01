@@ -153,6 +153,22 @@ impl HomeKit {
         }
     }
 
+    /// The pairing QR code (the setup payload, `X-HM://...`) as SVG.
+    pub fn qr_svg(&self, id: &str) -> Option<String> {
+        let dir = self.running.lock().unwrap().get(id)?.dir.clone();
+        let setup = std::fs::read_to_string(dir.join("setup.txt")).ok()?;
+        let payload = setup.lines().nth(5).filter(|p| p.starts_with("X-HM://"))?;
+        let code = qrcode::QrCode::with_error_correction_level(payload, qrcode::EcLevel::Q).ok()?;
+        Some(
+            code.render::<qrcode::render::svg::Color>()
+                .min_dimensions(200, 200)
+                .quiet_zone(true)
+                .dark_color(qrcode::render::svg::Color("#000000"))
+                .light_color(qrcode::render::svg::Color("#ffffff"))
+                .build(),
+        )
+    }
+
     /// What the page shows for a HomeKit client.
     pub fn status(&self, id: &str) -> Value {
         let running = self.running.lock().unwrap();

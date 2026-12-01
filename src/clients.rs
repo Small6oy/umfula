@@ -123,6 +123,11 @@ impl Clients {
         )
     }
 
+    /// A HomeKit client's pairing QR code as SVG.
+    pub fn homekit_qr(&self, id: &str) -> Option<String> {
+        self.homekit.as_ref()?.qr_svg(id)
+    }
+
     /// The saved clients with what the page shows about their connectors.
     pub fn list_json(&self) -> Value {
         Value::Array(
