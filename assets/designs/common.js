@@ -114,7 +114,7 @@ const UM = (() => {
   const peak = key => Math.max(0, ...(hist.get(key) || []).map(p => Math.max(p.a, p.b)));
 
   // ---- page chrome
-  const PAGES = [['/', 'Current'], ['/designs/a', 'A · River'], ['/designs/b', 'B · Console'], ['/designs/c', 'C · Patch bay']];
+  const PAGES = [['/', 'Current'], ['/designs/a', 'A · River'], ['/designs/b', 'B · Map plus'], ['/designs/c', 'C · Topology']];
   function header(active) {
     const h = document.createElement('header');
     h.className = 'um';
@@ -179,6 +179,25 @@ const UM = (() => {
       `<a class="open" href="/#device=${encodeURIComponent(v.key)}">${v.kind === 'found' ? 'Adopt on the current page' : 'Open on the current page'}</a>`;
   };
 
+  // What deserves a look: [icon, colour, text, data attribute].
+  function attention(m) {
+    const att = [];
+    for (const s of m.streams) {
+      if (s.state === 'retrying' || s.last_error) att.push(['!', 'var(--critical)', `${esc(s.name)}: ${esc(s.last_error || 'reconnecting')}`, `data-s="${esc(s.name)}"`]);
+      if (s.dropped) att.push(['!', 'var(--warning)', `${esc(s.name)}: ${s.dropped} frames lost by slow clients`, `data-s="${esc(s.name)}"`]);
+    }
+    for (const k of m.sinks) {
+      const st = k.added && k.added[k.added.output];
+      if (!st) continue;
+      if (st.running === false) att.push(['!', 'var(--critical)', `${esc(k.name)}: its ${esc(k.label)} process is not running`, `data-k="${esc(k.key)}"`]);
+      else if (st.restarts) att.push(['!', 'var(--warning)', `${esc(k.name)}: restarted ${st.restarts} time${st.restarts === 1 ? '' : 's'}`, `data-k="${esc(k.key)}"`]);
+      if (st.commissioned === false || st.paired === false) att.push(['i', 'var(--in)', `${esc(k.name)}: waiting to be paired`, `data-k="${esc(k.key)}"`]);
+    }
+    for (const v of m.devices) if (v.kind === 'found') att.push(['i', 'var(--in)', `${esc(v.name)} was found on the network and is not adopted`, `data-dev="${esc(v.key)}"`]);
+    for (const e of [m.d.discovery.error, m.d.discovery.onvif_error]) if (e) att.push(['!', 'var(--warning)', 'Discovery: ' + esc(e), '']);
+    return att;
+  }
+
   function start(active, render) {
     header(active);
     let busy = false;
@@ -198,5 +217,5 @@ const UM = (() => {
     let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => model && render(model), 120); });
     darkMq.addEventListener('change', poll);
   }
-  return { start, codec, esc, fmtRate, fmtSize, fmtDur, STATE, chart, peak, panel, tip, legendIO, streamDetail, sinkDetail, deviceDetail, sum };
+  return { start, attention, codec, esc, fmtRate, fmtSize, fmtDur, STATE, chart, peak, panel, tip, legendIO, streamDetail, sinkDetail, deviceDetail, sum };
 })();

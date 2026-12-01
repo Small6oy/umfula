@@ -3,99 +3,149 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>umfula · design C: Patch bay</title>
+<title>umfula · design C: Topology</title>
 <link rel="icon" href="/logo.svg">
 <link rel="stylesheet" href="/designs/common.css">
 <style>
-  #wrap { padding: 16px 20px 24px; }
-  #sum { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  #sum { display: flex; gap: 10px; flex-wrap: wrap; padding: 14px 20px 0; }
   #sum span { border: 1px solid var(--line); border-radius: 999px; padding: 3px 12px; font-size: 13px; color: var(--text-2); }
   #sum b { color: var(--text); }
-  #grid { overflow: auto; }
-  table { border-collapse: separate; border-spacing: 2px; }
-  th, td { padding: 0; font-weight: 400; text-align: left; }
-  th.grp { font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); padding: 0 8px 4px; border-bottom: 2px solid var(--line); white-space: nowrap; }
-  th.col { width: 112px; min-width: 112px; padding: 8px; vertical-align: bottom; cursor: pointer; border-radius: 8px; }
-  th.col b { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 96px; }
-  th.col span { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 96px; }
-  th.rowh { min-width: 300px; padding: 6px 10px 6px 8px; cursor: pointer; border-radius: 8px; position: sticky; left: 0; background: var(--surface); z-index: 1; }
-  th.rowh .l1 { display: flex; align-items: center; gap: 8px; font-weight: 600; }
-  th.rowh .l1 .r { margin-left: auto; font-weight: 400; color: var(--text-2); }
-  th.rowh .bar { height: 4px; border-radius: 2px; background: var(--sunken); margin-top: 5px; overflow: hidden; }
-  th.rowh .bar i { display: block; height: 100%; border-radius: 0 2px 2px 0; }
-  th.devh { padding: 14px 8px 4px; font-size: 12px; color: var(--text-2); position: sticky; left: 0; background: var(--surface); }
-  td.cell { height: 46px; text-align: center; border-radius: 8px; background: var(--sunken); font-size: 12px; cursor: pointer; position: relative; }
-  td.cell.on { color: var(--text); font-weight: 600; }
-  td.cell.wait { background: none; border: 1.5px dashed var(--line); color: var(--muted); }
-  td.cell small { display: block; font-size: 10px; font-weight: 400; color: var(--text-2); }
-  td.tot, th.tot { padding: 0 10px; text-align: right; white-space: nowrap; color: var(--text-2); }
-  tr.totr td { padding-top: 8px; text-align: center; font-size: 12px; color: var(--text-2); }
-  .hl { outline: 2px solid var(--text-2); outline-offset: -2px; }
-  th.col:hover, th.rowh:hover { background: var(--sunken); }
-  #key { display: flex; gap: 18px; align-items: center; margin-top: 18px; font-size: 12px; color: var(--text-2); flex-wrap: wrap; }
-  #key .ramp { width: 120px; height: 10px; border-radius: 5px; background: linear-gradient(90deg, color-mix(in srgb, var(--in) 14%, var(--sunken)), color-mix(in srgb, var(--in) 70%, var(--sunken))); }
-  #key .sw { display: inline-block; width: 22px; height: 14px; border-radius: 4px; vertical-align: -2px; margin-right: 6px; }
+  #stage { position: relative; margin: 14px 20px 24px; min-width: 1280px; }
+  #stage > svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  .hd { position: absolute; top: 0; }
+  .n { position: absolute; display: flex; align-items: center; gap: 9px; padding: 0 11px; cursor: pointer; border-radius: 10px; }
+  .n:hover { background: var(--sunken); }
+  .n.lit { outline: 2px solid var(--text-2); outline-offset: -1px; }
+  .n.off { opacity: .5; }
+  .n.dash { border-style: dashed; }
+  .n .tx { flex: 1; min-width: 0; }
+  .n .l1 { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .n .l2 { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .n svg { flex: none; width: 40px; height: 16px; }
+  .n .bar { align-self: stretch; width: 4px; border-radius: 2px; margin: 8px 0 8px -4px; flex: none; }
+  #hub { position: absolute; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; text-align: center; border-radius: 14px; }
+  #hub img { width: 40px; height: 40px; border-radius: 10px; margin-bottom: 4px; }
+  #hub span { font-size: 12px; color: var(--text-2); }
+  .w { fill: none; stroke-linejoin: round; transition: opacity .15s; }
+  .w.st { stroke: var(--line); stroke-width: 1.5; }
+  .w.idle { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 5; opacity: .6; }
+  .dots { fill: none; stroke: #fff; stroke-opacity: .7; stroke-width: 1.6; stroke-linecap: round; stroke-dasharray: 1 13; animation: run 1s linear infinite; pointer-events: none; }
+  svg.dim .w:not(.st), svg.dim .dots { opacity: .12; }
+  svg.dim .w.hot, svg.dim .dots.hot { opacity: 1; }
+  @keyframes run { to { stroke-dashoffset: -14; } }
+  @media (prefers-reduced-motion: reduce) { .dots { animation: none; } }
 </style>
 </head>
 <body>
-<main><div id="wrap">
+<main>
   <div id="sum"></div>
-  <div id="grid"></div>
-  <div id="key"></div>
-</div></main>
+  <div id="stage"></div>
+</main>
 <script src="/designs/common.js"></script>
 <script>
 'use strict';
-const { esc, fmtRate, STATE } = UM;
-const short = b => b == null ? '…' : b >= 1e6 ? (b / 1e6).toFixed(2) + ' M' : b >= 1e3 ? Math.round(b / 1e3) + ' k' : Math.round(b) + '';
+const { esc, fmtRate } = UM;
+let hot = null; // { streams: Set, sinks: Set, outs: Set }
+let last = null;
+const CW = { dev: 190, st: 310, hub: 120, out: 160, cl: 320 };
 function render(m) {
+  last = m;
   document.getElementById('sum').innerHTML =
-    `<span>In <b class="num">${fmtRate(m.tin)}</b></span><span>Out <b class="num">${fmtRate(m.tout)}</b></span>` +
-    `<span><b>${m.live}</b> of ${m.streams.length} streams live</span><span><b>${m.conns}</b> connections</span>`;
-  const cols = [], groups = [];
-  for (const o of m.outputs) {
-    const ks = m.sinks.filter(k => k.output === o.id);
-    if (ks.length) { groups.push([o.label, ks.length]); cols.push(...ks); }
-  }
-  const maxL = Math.max(1, ...m.links.map(l => l.rate || 0)), maxIn = Math.max(1, ...m.streams.map(s => s.in || 0));
-  let h = `<table><thead><tr><th></th>${groups.map(([l, n]) => `<th class="grp" colspan="${n}">${esc(l)}</th>`).join('')}<th></th></tr>` +
-    `<tr><th class="sect" style="vertical-align:bottom;padding:0 8px 8px">Stream → client, bit/s</th>${cols.map((k, i) => `<th class="col" data-k="${esc(k.key)}" data-c="${i}"><b>${esc(k.name)}</b><span>${esc(k.sub)}</span></th>`).join('')}<th class="tot sect" style="vertical-align:bottom;padding-bottom:8px">Out</th></tr></thead><tbody>`;
+    `<span>In <b class="num">${fmtRate(m.tin)}</b></span><span>Out <b class="num">${fmtRate(m.tout)}</b></span><span><b>${m.live}</b> of ${m.streams.length} streams live</span><span><b>${m.conns}</b> connections</span>` +
+    UM.attention(m).map(([i, c, t, d]) => `<span ${d} style="cursor:pointer;border-color:${c}"><b style="color:${c}">${i}</b> ${t}</span>`).join('');
+  const stage = document.getElementById('stage');
+  const W = Math.max(1280, stage.clientWidth);
+  const gap = (W - CW.dev - CW.st - CW.hub - CW.out - CW.cl) / 4;
+  const X = { dev: 0 }; X.st = CW.dev + gap; X.hub = X.st + CW.st + gap; X.out = X.hub + CW.hub + gap; X.cl = X.out + CW.out + gap;
+  const TOP = 28;
+  let html = [['dev', 'Cameras and sources'], ['st', 'Streams'], ['out', 'Outputs'], ['cl', 'Clients']].map(([k, t]) => `<div class="hd sect" style="left:${X[k]}px">${t}</div>`).join('');
+  let wires = '', dots = '';
+  const elbow = (x0, y0, x1, y1, mx) => {
+    mx = mx ?? (x0 + x1) / 2;
+    const r = Math.min(10, Math.abs(y1 - y0) / 2), sg = y1 > y0 ? 1 : -1;
+    return r < 1 ? `M${x0} ${y0}H${x1}` : `M${x0} ${y0}H${mx - r}Q${mx} ${y0} ${mx} ${y0 + sg * r}V${y1 - sg * r}Q${mx} ${y1} ${mx + r} ${y1}H${x1}`;
+  };
+  const maxR = Math.max(1, m.tout || 0, m.tin || 0);
+  const wd = r => 1.6 + 7 * Math.sqrt(r / maxR);
+
+  // left: devices, each with its streams
+  let y = TOP;
+  const sY = new Map();
   for (const v of m.devices) {
-    if (!v.streams.length) continue;
-    h += `<tr><th class="devh" colspan="${cols.length + 2}"><span class="chip" style="background:${v.color}"></span> ${esc(v.name)} <span class="muted">· ${esc(v.sub)}</span></th></tr>`;
-    for (const s of v.streams) {
-      h += `<tr><th class="rowh" data-s="${esc(s.name)}"><div class="l1"><span class="dot ${s.state}"></span>${esc(s.name)}<span class="r num">${s.state === 'idle' ? 'Idle' : fmtRate(s.in)}</span></div><div class="bar"><i style="width:${(s.in || 0) / maxIn * 100}%;background:${v.color}"></i></div></th>`;
-      cols.forEach((k, i) => {
-        const l = s.links.find(l => l.sink === k);
-        if (!l) h += `<td class="cell" data-c="${i}" data-s="${esc(s.name)}" title="${esc(k.name)} does not play ${esc(s.name)}"></td>`;
-        else if (!l.conns) h += `<td class="cell wait" data-c="${i}" data-s="${esc(s.name)}" data-k="${esc(k.key)}" title="${esc(k.name)} is set up for ${esc(s.name)} but not connected">ready</td>`;
-        else h += `<td class="cell on num" data-c="${i}" data-s="${esc(s.name)}" data-k="${esc(k.key)}" style="background:color-mix(in srgb, var(--in) ${Math.round(14 + (l.rate || 0) / maxL * 56)}%, var(--sunken))" title="${esc(s.name)} to ${esc(k.name)} (${esc(k.sub)}): ${fmtRate(l.rate)}, ${l.conns} connection${l.conns === 1 ? '' : 's'}">${short(l.rate)}${l.conns > 1 ? `<small>${l.conns} connections</small>` : ''}</td>`;
-      });
-      h += `<td class="tot num">${s.clients ? fmtRate(s.out) : '–'}</td></tr>`;
-    }
+    const n = Math.max(1, v.streams.length), gh = n * 44 + (n - 1) * 8, vy = y + gh / 2;
+    html += `<div class="n card${v.kind === 'found' ? ' dash' : ''}" data-dev="${esc(v.key)}" style="left:0;top:${vy - 26}px;width:${CW.dev}px;height:52px"><span class="bar" style="background:${v.color}"></span><div class="tx"><div class="l1">${esc(v.name)}</div><div class="l2">${esc(v.sub)}</div></div></div>`;
+    v.streams.forEach((s, i) => {
+      const sy = y + i * 52 + 22; sY.set(s.name, sy);
+      wires += `<path class="w st" d="${elbow(CW.dev, vy, X.st, sy)}"/>`;
+      html += `<div class="n card" data-s="${esc(s.name)}" style="left:${X.st}px;top:${sy - 22}px;width:${CW.st}px;height:44px"><span class="dot ${s.state}"></span><div class="tx"><div class="l1">${esc(s.name)}</div></div>${UM.chart('s:' + s.name, 46, 16, false, v.color)}<span class="num t2" style="font-size:12px;text-align:right">${s.state === 'idle' ? 'Idle' : fmtRate(s.in)}</span></div>`;
+    });
+    y += gh + 22;
   }
-  h += `<tr class="totr"><th class="rowh sect" style="cursor:default;text-align:right">Receives</th>${cols.map(k => `<td class="num">${k.conns ? short(k.rate) : '–'}</td>`).join('')}<td class="tot num"><b>${fmtRate(m.tout)}</b></td></tr></tbody></table>`;
-  const found = m.devices.filter(v => v.kind === 'found');
-  if (found.length) h += `<p class="t2" style="margin:16px 8px 0">Found on the network, not adopted: ${found.map(v => `<a href="/#device=${encodeURIComponent(v.key)}">${esc(v.name)}</a>`).join(', ')}</p>`;
-  document.getElementById('grid').innerHTML = h;
-  document.getElementById('key').innerHTML =
-    `<span>Lower rate</span><span class="ramp"></span><span>Higher rate</span>` +
-    `<span><i class="sw" style="background:var(--sunken)"></i>not playing</span>` +
-    `<span><i class="sw" style="border:1.5px dashed var(--line)"></i>set up, not connected</span>` +
-    `<span>Click a stream, a client or a cell for details.</span>`;
+  const leftH = y;
+  // right: every output kind, each with its clients
+  y = TOP;
+  const oY = new Map(), kY = new Map();
+  for (const o of m.outputs) {
+    const ks = m.sinks.filter(k => k.output === o.id), n = Math.max(1, ks.length), gh = n * 46 + (n - 1) * 8, oy = y + gh / 2;
+    const r = UM.sum(ks, k => k.rate);
+    oY.set(o.id, { y: oy, r, n: ks.length });
+    html += `<div class="n card${ks.length ? '' : ' off'}" data-o="${esc(o.id)}" title="${esc(o.summary)}" style="left:${X.out}px;top:${oy - 23}px;width:${CW.out}px;height:46px"><div class="tx"><div class="l1">${esc(o.label.replace(/ \(.*/, ''))}</div><div class="l2 num">${!o.available ? 'not installed' : ks.length ? fmtRate(r) : 'no clients yet'}</div></div></div>`;
+    ks.forEach((k, i) => {
+      const ky = y + i * 54 + 23; kY.set(k.key, ky);
+      const d = elbow(X.out + CW.out, oy, X.cl, ky), kk = esc(k.key);
+      if (k.rate > 0) { wires += `<path class="w" data-k="${kk}" stroke="var(--out)" stroke-width="${wd(k.rate).toFixed(1)}" d="${d}"><title>${esc(k.name)}: ${fmtRate(k.rate)}</title></path>`; dots += `<path class="dots" data-k="${kk}" d="${d}"/>`; }
+      else wires += `<path class="w idle" d="${d}"/>`;
+      html += `<div class="n card${k.added ? ' dash' : ''}" data-k="${kk}" style="left:${X.cl}px;top:${ky - 23}px;width:${CW.cl}px;height:46px"><div class="tx"><div class="l1">${esc(k.name)}</div><div class="l2">${esc(k.sub)}${k.conns > 1 ? ' · ' + k.conns + ' connections' : !k.conns ? ' · not connected' : ''}</div></div>${UM.chart('k:' + k.key, 46, 16, false, 'var(--out)')}<span class="num t2" style="font-size:12px;text-align:right">${k.conns ? fmtRate(k.rate) : ''}</span></div>`;
+    });
+    y += gh + 18;
+  }
+  const H = Math.max(leftH, y, 300), cy = Math.round((H + TOP) / 2);
+  // streams into the hub, the hub out to each output kind
+  const live = m.streams.filter(s => s.in > 0), outs = m.outputs.filter(o => oY.get(o.id).r > 0);
+  const spread = (i, n, w) => (i - (n - 1) / 2) * Math.min(12, w / Math.max(1, n));
+  for (const s of m.streams) {
+    const i = live.indexOf(s), d = elbow(X.st + CW.st, sY.get(s.name), X.hub, cy + (i < 0 ? 0 : spread(i, live.length, 90)), X.st + CW.st + gap * .55), sn = esc(s.name);
+    if (i < 0) wires += `<path class="w idle" d="${d}"/>`;
+    else { wires += `<path class="w" data-s="${sn}" stroke="${s.dev.color}" stroke-width="${wd(s.in).toFixed(1)}" d="${d}"><title>${sn}: ${fmtRate(s.in)} in</title></path>`; dots += `<path class="dots" data-s="${sn}" d="${d}"/>`; }
+  }
+  for (const o of m.outputs) {
+    const p = oY.get(o.id), i = outs.indexOf(o), d = elbow(X.hub + CW.hub, cy + (i < 0 ? 0 : spread(i, outs.length, 90)), X.out, p.y, X.hub + CW.hub + gap * .45);
+    if (i < 0) { if (p.n) wires += `<path class="w idle" d="${d}"/>`; }
+    else { wires += `<path class="w" data-o="${esc(o.id)}" stroke="var(--out)" stroke-width="${wd(p.r).toFixed(1)}" d="${d}"><title>${esc(o.label)}: ${fmtRate(p.r)}</title></path>`; dots += `<path class="dots" data-o="${esc(o.id)}" d="${d}"/>`; }
+  }
+  html += `<div id="hub" class="card" style="left:${X.hub}px;top:${cy - 68}px;width:${CW.hub}px;height:136px"><img src="/logo.svg" alt=""><b>umfula</b><span class="num">in ${fmtRate(m.tin)}</span><span class="num">out ${fmtRate(m.tout)}</span>${m.tin && m.tout ? `<span class="num">×${(m.tout / m.tin).toFixed(1)}</span>` : ''}</div>`;
+  stage.style.height = H + 'px';
+  stage.innerHTML = `<svg>${wires}${dots}</svg>` + html;
+  applyHot();
 }
-const grid = document.getElementById('grid');
-grid.addEventListener('mouseover', e => {
-  for (const x of grid.querySelectorAll('.hl')) x.classList.remove('hl');
-  const c = e.target.closest('td.cell');
-  if (!c) return;
-  grid.querySelector(`th.col[data-c="${c.dataset.c}"]`)?.classList.add('hl');
-  c.parentElement.querySelector('th.rowh')?.classList.add('hl');
-});
-grid.addEventListener('mouseleave', () => { for (const x of grid.querySelectorAll('.hl')) x.classList.remove('hl'); });
-grid.addEventListener('click', e => {
-  const el = e.target.closest('[data-k], [data-s]');
-  UM.panel(!el ? null : el.matches('th.col') ? UM.sinkDetail(el.dataset.k) : UM.streamDetail(el.dataset.s));
+// Hovering a stream lights up everyone who plays it, and the other way round.
+function setHot(el) {
+  const m = last;
+  if (!el || !m) return hot = null;
+  let links;
+  if (el.dataset.s) links = m.links.filter(l => l.stream.name === el.dataset.s);
+  else if (el.dataset.k) links = m.links.filter(l => l.sink.key === el.dataset.k);
+  else if (el.dataset.o) links = m.links.filter(l => l.sink.output === el.dataset.o);
+  else links = m.links.filter(l => l.stream.dev.key === el.dataset.dev);
+  hot = { s: new Set(links.map(l => l.stream.name)), k: new Set(links.map(l => l.sink.key)), o: new Set(links.map(l => l.sink.output)) };
+  if (el.dataset.s) hot.s.add(el.dataset.s);
+  if (el.dataset.k) hot.k.add(el.dataset.k);
+}
+function applyHot() {
+  const stage = document.getElementById('stage'), svg = stage.querySelector('svg');
+  if (!svg) return;
+  svg.classList.toggle('dim', !!hot);
+  for (const p of stage.querySelectorAll('.w, .dots, .n')) {
+    const d = p.dataset, on = !!hot && (d.s ? hot.s.has(d.s) : d.k ? hot.k.has(d.k) : d.o ? hot.o.has(d.o) : false);
+    p.classList.toggle(p.classList.contains('n') ? 'lit' : 'hot', on);
+  }
+}
+const stage = document.getElementById('stage');
+stage.addEventListener('mouseover', e => { setHot(e.target.closest('.n')); applyHot(); });
+stage.addEventListener('mouseleave', () => { hot = null; applyHot(); });
+document.querySelector('main').addEventListener('click', e => {
+  const el = e.target.closest('[data-s], [data-k], [data-dev]');
+  UM.panel(!el ? null : el.dataset.s ? UM.streamDetail(el.dataset.s) : el.dataset.k ? UM.sinkDetail(el.dataset.k) : UM.deviceDetail(el.dataset.dev));
 });
 UM.start('/designs/c', render);
 </script>

@@ -3,111 +3,145 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>umfula · design B: Console</title>
+<title>umfula · design B: Map plus</title>
 <link rel="icon" href="/logo.svg">
 <link rel="stylesheet" href="/designs/common.css">
 <style>
-  #wrap { padding: 16px 20px 24px; display: grid; gap: 16px; }
-  #kpi { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
-  .tile { padding: 12px 14px; display: flex; flex-direction: column; gap: 2px; min-height: 96px; }
-  .tile .v { font-size: 24px; font-weight: 650; letter-spacing: -.01em; }
-  .tile .s { font-size: 12px; color: var(--muted); }
-  .tile svg { width: 100%; height: 26px; margin-top: auto; display: block; }
-  #cols { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; align-items: start; }
-  @media (max-width: 1000px) { #cols { grid-template-columns: 1fr; } }
-  #streams { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
-  .sc { padding: 14px; cursor: pointer; display: flex; flex-direction: column; gap: 8px; border-top-width: 3px; }
-  .sc:hover, .rk:hover { background: var(--sunken); }
-  .sc.idle { opacity: .62; }
-  .sc .hd { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 15px; }
-  .sc .hd .st { margin-left: auto; font-size: 12px; font-weight: 400; color: var(--text-2); display: flex; align-items: center; gap: 6px; }
-  .sc .io { display: flex; gap: 22px; }
-  .sc .io b { font-size: 18px; font-weight: 650; display: block; }
-  .sc .io span { font-size: 12px; color: var(--muted); }
-  .sc svg { width: 100%; height: 52px; display: block; }
-  .sc .who { display: flex; flex-wrap: wrap; gap: 5px; min-height: 22px; }
-  .sc .ft { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
-  .sc .ft span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .sc .ft span:last-child { flex: none; }
-  .rail { display: grid; gap: 16px; }
-  .box { padding: 14px; }
-  .box h3 { margin: 0 0 8px; }
-  .rk { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; padding: 7px 6px; border-radius: 8px; cursor: pointer; }
-  .rk .n { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .rk .n span { font-weight: 400; color: var(--muted); font-size: 12px; }
-  .rk .bar { grid-column: 1 / -1; height: 6px; border-radius: 3px; background: var(--sunken); overflow: hidden; }
-  .rk .bar i { display: block; height: 100%; background: var(--out); border-radius: 0 3px 3px 0; }
-  .li { display: flex; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); font-size: 13px; align-items: baseline; }
-  .li:first-of-type { border-top: 0; }
-  .li .r { margin-left: auto; color: var(--text-2); white-space: nowrap; }
-  .ic { width: 16px; text-align: center; flex: none; font-weight: 700; }
+  body { overflow: hidden; }
+  main { display: flex; flex-direction: column; overflow: hidden; }
+  #scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; padding: 14px 20px 20px; }
+  #stage { position: relative; min-width: 900px; }
+  #stage > svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  .col-h { position: absolute; display: flex; justify-content: space-between; }
+  .dev { position: absolute; padding: 10px 12px 6px; cursor: pointer; }
+  .dev.found { border-style: dashed; }
+  .dev .hd { display: flex; gap: 8px; align-items: center; font-weight: 600; }
+  .dev .sb { font-size: 12px; color: var(--muted); margin: 0 0 4px 18px; }
+  .row { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 2px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  .row svg, .sink svg { flex: none; width: 54px; height: 16px; }
+  .row .nm { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .r { color: var(--text-2); min-width: 78px; text-align: right; }
+  .row:hover, .sink:hover, .dev:hover, .hot-card { background: var(--sunken); }
+  .sink { position: absolute; height: 50px; padding: 0 12px; display: flex; align-items: center; gap: 10px; cursor: pointer; }
+  .sink.added { border-style: dashed; }
+  .sink .tx { flex: 1; min-width: 0; }
+  .sink .l1 { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sink .l2 { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sink .r { color: var(--text-2); white-space: nowrap; }
+  #hub { position: absolute; width: 150px; height: 132px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; text-align: center; }
+  #hub img { width: 44px; height: 44px; border-radius: 11px; margin-bottom: 4px; }
+  #hub span { font-size: 12px; color: var(--text-2); }
+  .ln { fill: none; stroke-linecap: round; opacity: .8; transition: opacity .15s; }
+  .dots { fill: none; stroke: #fff; stroke-opacity: .7; stroke-width: 1.6; stroke-linecap: round; stroke-dasharray: 1 13; animation: run 1s linear infinite; pointer-events: none; }
+  .idle { fill: none; stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 5; opacity: .55; }
+  svg.dim .ln, svg.dim .dots, svg.dim .idle { opacity: .1; }
+  svg.dim .ln.hot { opacity: 1; } svg.dim .dots.hot { opacity: 1; }
+  @keyframes run { to { stroke-dashoffset: -14; } }
+  @media (prefers-reduced-motion: reduce) { .dots { animation: none; } }
+  #dock { flex: none; border-top: 1px solid var(--line); background: var(--raised); display: grid; grid-template-columns: minmax(240px, 1.1fr) minmax(260px, 1.6fr) minmax(240px, 1fr); }
+  #dock > div { padding: 12px 18px; border-left: 1px solid var(--line); min-width: 0; }
+  #dock > div:first-child { border-left: 0; }
+  #dock .sect { margin-bottom: 6px; display: flex; justify-content: space-between; gap: 10px; }
+  #dock .li { display: flex; gap: 8px; font-size: 13px; padding: 2px 0; cursor: pointer; }
+  #dock .ic { width: 14px; text-align: center; font-weight: 700; flex: none; }
+  #dock #tot svg { width: 100%; height: 54px; display: block; }
+  #dock .nums { display: flex; gap: 18px; align-items: baseline; margin-bottom: 4px; }
+  #dock .nums b { font-size: 18px; }
+  #outs { display: flex; flex-wrap: wrap; gap: 6px; }
+  #outs .tag { font-size: 12px; padding: 3px 10px; }
+  #outs .tag.off { opacity: .5; }
+  @media (max-width: 900px) { #dock { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
-<main><div id="wrap">
-  <div id="kpi"></div>
-  <div id="cols">
-    <div><div class="sect" style="margin-bottom:8px;display:flex;justify-content:space-between"><span>Streams</span><span id="leg" style="text-transform:none;letter-spacing:0;font-weight:400"></span></div><div id="streams"></div></div>
-    <div class="rail">
-      <div class="box card"><h3 class="sect">Needs attention</h3><div id="att"></div></div>
-      <div class="box card"><h3 class="sect">Clients by rate</h3><div id="rank"></div></div>
-      <div class="box card"><h3 class="sect">Outputs</h3><div id="outs"></div></div>
-    </div>
+<main>
+  <div id="scroll"><div id="stage"></div></div>
+  <div id="dock">
+    <div><div class="sect">Needs attention</div><div id="att"></div></div>
+    <div id="tot"></div>
+    <div><div class="sect">Outputs</div><div id="outs"></div></div>
   </div>
-</div></main>
+</main>
 <script src="/designs/common.js"></script>
 <script>
 'use strict';
-const { esc, fmtRate, fmtDur, STATE } = UM;
+const { esc, fmtRate } = UM;
+let hot = null;
+const LW = 330, RW = 330, HW = 150;
 function render(m) {
-  const mult = m.tin && m.tout ? '×' + (m.tout / m.tin).toFixed(1) : '…';
-  const tile = (label, v, s, extra = '') => `<div class="tile card"><span class="sect">${label}</span><span class="v num">${v}</span><span class="s">${s}</span>${extra}</div>`;
-  document.getElementById('kpi').innerHTML =
-    tile('In', fmtRate(m.tin), 'from ' + m.devices.filter(v => v.streams.length).length + ' sources', UM.chart('total', 200, 26, false)) +
-    tile('Out', fmtRate(m.tout), 'to ' + m.sinks.length + ' clients', UM.chart('total', 200, 26, true).replace(/<path[^>]*var\(--in\)[^>]*>/, '')) +
-    tile('Fan-out', mult, 'out for every bit in') +
-    tile('Streams live', `${m.live}<span class="muted" style="font-size:15px;font-weight:400"> of ${m.streams.length}</span>`, m.streams.filter(s => s.state === 'idle').length + ' idle, waiting for a client') +
-    tile('Connections', m.conns, 'across ' + m.outputs.filter(o => m.sinks.some(k => k.output === o.id)).length + ' output kinds') +
-    tile('Dropped frames', m.dropped, m.dropped ? 'since umfula started' : 'none since umfula started');
-  document.getElementById('leg').innerHTML = UM.legendIO;
-
-  document.getElementById('streams').innerHTML = m.streams.map(s =>
-    `<div class="sc card ${s.state}" data-s="${esc(s.name)}" style="border-top-color:${s.dev.color}">` +
-    `<div class="hd">${esc(s.name)}<span class="st"><span class="dot ${s.state}"></span>${STATE[s.state]}</span></div>` +
-    `<div class="io"><div><span>In</span><b class="num">${s.state === 'idle' ? '–' : fmtRate(s.in)}</b></div><div><span>Out</span><b class="num">${s.clients ? fmtRate(s.out) : '–'}</b></div><div><span>Watching</span><b class="num">${s.clients}</b></div></div>` +
-    UM.chart('s:' + s.name, 300, 52) +
-    `<div class="who">${s.links.map(l => `<span class="tag">${esc(l.sink.name)}${l.conns > 1 ? ' ×' + l.conns : ''}</span>`).join('') || '<span class="muted" style="font-size:12px">Nobody is watching</span>'}</div>` +
-    `<div class="ft"><span>${esc(s.dev.name)} · ${esc(s.tracks.map(UM.codec).join(' + ') || 'not seen yet')}</span><span>${s.live_secs != null ? 'up ' + fmtDur(s.live_secs) : ''}</span></div>` +
-    (s.last_error ? `<div style="color:var(--critical);font-size:12px">${esc(s.last_error)}</div>` : '') + `</div>`).join('');
-
-  const ranked = [...m.sinks].sort((a, b) => (b.rate || 0) - (a.rate || 0));
-  const top = Math.max(1, ...ranked.map(k => k.rate || 0));
-  document.getElementById('rank').innerHTML = ranked.map(k =>
-    `<div class="rk" data-k="${esc(k.key)}"><div class="n">${esc(k.name)} <span>${esc(k.sub)} · ${esc(k.label)}</span></div><div class="num t2">${k.conns ? fmtRate(k.rate) : 'not connected'}</div><div class="bar"><i style="width:${(k.rate || 0) / top * 100}%"></i></div></div>`).join('') || '<div class="muted">No clients.</div>';
-
-  document.getElementById('outs').innerHTML = m.outputs.map(o => {
+  const stage = document.getElementById('stage');
+  const W = Math.max(900, stage.clientWidth), RX = W - RW;
+  let html = `<div class="col-h sect" style="left:0;top:0;width:${LW}px"><span>Cameras and sources</span></div>`;
+  const sPort = new Map(), kPort = new Map();
+  let y = 26;
+  for (const v of m.devices) {
+    const h = 48 + v.streams.length * 30 + 6;
+    html += `<div class="dev card ${v.kind}" data-dev="${esc(v.key)}" style="left:0;top:${y}px;width:${LW}px;height:${h}px"><div class="hd"><span class="chip" style="background:${v.color}"></span>${esc(v.name)}</div><div class="sb">${esc(v.sub)}</div>` +
+      v.streams.map((s, i) => { sPort.set(s.name, y + 48 + i * 30 + 15);
+        return `<div class="row" data-s="${esc(s.name)}"><span class="dot ${s.state}"></span><span class="nm">${esc(s.name)}</span>${UM.chart('s:' + s.name, 54, 16, false, v.color)}<span class="r num">${s.state === 'idle' ? 'Idle' : fmtRate(s.in)}</span></div>`; }).join('') + `</div>`;
+    y += h + 12;
+  }
+  const leftH = y;
+  y = 0;
+  for (const o of m.outputs) {
     const ks = m.sinks.filter(k => k.output === o.id);
-    return `<div class="li" title="${esc(o.summary)}"><span class="ic" style="color:${o.available ? 'var(--good)' : 'var(--muted)'}">${o.available ? '✓' : '–'}</span><span>${esc(o.label)}</span><span class="r num">${o.available ? ks.length + ' client' + (ks.length === 1 ? '' : 's') : 'not installed'}</span></div>`; }).join('');
-
-  const att = [];
+    if (!ks.length) continue;
+    html += `<div class="col-h sect" style="left:${RX}px;top:${y}px;width:${RW}px"><span>${esc(o.label)}</span><span class="num" style="text-transform:none;letter-spacing:0;font-weight:400">${fmtRate(UM.sum(ks, k => k.rate))}</span></div>`;
+    y += 26;
+    for (const k of ks) {
+      kPort.set(k.key, y + 25);
+      html += `<div class="sink card${k.added ? ' added' : ''}" data-k="${esc(k.key)}" style="left:${RX}px;top:${y}px;width:${RW}px"><div class="tx"><div class="l1">${esc(k.name)}</div><div class="l2">${esc(k.sub)}${k.conns > 1 ? ' · ' + k.conns + ' connections' : !k.conns ? ' · not connected' : ''}</div></div>${UM.chart('k:' + k.key, 54, 16, false, 'var(--out)')}<span class="r num">${k.conns ? fmtRate(k.rate) : ''}</span></div>`;
+      y += 58;
+    }
+    y += 8;
+  }
+  const H = Math.max(leftH, y, 280), hx = Math.round(W / 2 - HW / 2), cy = Math.round(H / 2);
+  html += `<div id="hub" class="card" style="left:${hx}px;top:${cy - 66}px"><img src="/logo.svg" alt=""><b>umfula</b><span class="num">in ${fmtRate(m.tin)}</span><span class="num">out ${fmtRate(m.tout)}</span></div>`;
+  const maxR = Math.max(1, ...m.streams.map(s => s.in || 0), ...m.links.map(l => l.rate || 0));
+  const wd = r => 1.6 + 5 * Math.sqrt(r / maxR);
+  const path = (x0, y0, x1, y1) => { const mx = (x0 + x1) / 2; return `M${x0} ${y0}C${mx} ${y0} ${mx} ${y1} ${x1} ${y1}`; };
+  let lines = '', dots = '';
   for (const s of m.streams) {
-    if (s.state === 'retrying' || s.last_error) att.push(['!', 'var(--critical)', `${esc(s.name)}: ${esc(s.last_error || 'reconnecting')}`, `data-s="${esc(s.name)}"`]);
-    if (s.dropped) att.push(['!', 'var(--warning)', `${esc(s.name)}: ${s.dropped} frames lost by slow clients`, `data-s="${esc(s.name)}"`]);
+    const d = path(LW, sPort.get(s.name), hx, cy), sn = esc(s.name);
+    if (s.in > 0) { lines += `<path class="ln" data-s="${sn}" stroke="${s.dev.color}" stroke-width="${wd(s.in).toFixed(1)}" d="${d}"><title>${sn}: ${fmtRate(s.in)} in</title></path>`; dots += `<path class="dots" data-s="${sn}" d="${d}"/>`; }
+    else lines += `<path class="idle" d="${d}"/>`;
   }
+  // Several streams to one client fan out a little, so each stays visible.
   for (const k of m.sinks) {
-    const st = k.added && k.added[k.added.output];
-    if (!st) continue;
-    if (st.running === false) att.push(['!', 'var(--critical)', `${esc(k.name)}: its ${esc(k.label)} process is not running`, `data-k="${esc(k.key)}"`]);
-    else if (st.restarts) att.push(['!', 'var(--warning)', `${esc(k.name)}: restarted ${st.restarts} time${st.restarts === 1 ? '' : 's'}`, `data-k="${esc(k.key)}"`]);
-    if (st.commissioned === false || st.paired === false) att.push(['i', 'var(--in)', `${esc(k.name)}: waiting to be paired`, `data-k="${esc(k.key)}"`]);
+    k.links.forEach((l, i) => {
+      const off = (i - (k.links.length - 1) / 2) * 7, sn = esc(l.stream.name), kk = esc(k.key);
+      const d = path(hx + HW, cy + off * .6, RX, kPort.get(k.key) + off);
+      if (l.rate > 0) { lines += `<path class="ln" data-s="${sn}" data-k="${kk}" stroke="${l.stream.dev.color}" stroke-width="${wd(l.rate).toFixed(1)}" d="${d}"><title>${sn} to ${esc(k.name)} (${esc(k.sub)}): ${fmtRate(l.rate)}</title></path>`; dots += `<path class="dots" data-s="${sn}" data-k="${kk}" d="${d}"/>`; }
+      else lines += `<path class="idle" d="${d}"/>`;
+    });
   }
-  for (const v of m.devices) if (v.kind === 'found') att.push(['i', 'var(--in)', `${esc(v.name)} was found on the network and is not adopted`, `data-dev="${esc(v.key)}"`]);
-  for (const e of [m.d.discovery.error, m.d.discovery.onvif_error]) if (e) att.push(['!', 'var(--warning)', 'Discovery: ' + esc(e), '']);
-  document.getElementById('att').innerHTML = att.map(([i, c, t, d]) => `<div class="li" ${d} style="cursor:pointer"><span class="ic" style="color:${c}">${i}</span><span>${t}</span></div>`).join('')
-    || '<div class="li"><span class="ic" style="color:var(--good)">✓</span><span>Nothing needs attention.</span></div>';
+  stage.style.height = H + 'px';
+  stage.innerHTML = `<svg>${lines}${dots}</svg>` + html;
+  applyHot();
+
+  const att = UM.attention(m);
+  document.getElementById('att').innerHTML = att.map(([i, c, t, d]) => `<div class="li" ${d}><span class="ic" style="color:${c}">${i}</span><span>${t}</span></div>`).join('') || `<div class="li" style="cursor:default"><span class="ic" style="color:var(--good)">✓</span><span>Nothing needs attention.</span></div>`;
+  document.getElementById('tot').innerHTML = `<div class="sect"><span>Last two minutes</span><span style="text-transform:none;letter-spacing:0;font-weight:400">peak ${fmtRate(UM.peak('total'))}</span></div>` +
+    `<div class="nums"><span><b class="num" style="color:var(--in)">${fmtRate(m.tin)}</b> in</span><span><b class="num" style="color:var(--out)">${fmtRate(m.tout)}</b> out</span><span class="t2">${m.live} of ${m.streams.length} streams live · ${m.conns} connections</span></div>` + UM.chart('total', 400, 54);
+  document.getElementById('outs').innerHTML = m.outputs.map(o => { const n = m.sinks.filter(k => k.output === o.id).length;
+    return `<span class="tag${n ? '' : ' off'}" title="${esc(o.summary)}">${esc(o.label)} · ${o.available ? n : 'not installed'}</span>`; }).join('');
 }
+function applyHot() {
+  const svg = document.querySelector('#stage svg');
+  if (!svg) return;
+  svg.classList.toggle('dim', !!hot);
+  if (hot) for (const p of svg.querySelectorAll('.ln, .dots')) p.classList.toggle('hot', hot.s ? p.dataset.s === hot.s : hot.k ? p.dataset.k === hot.k : hot.dev.includes(p.dataset.s));
+}
+const stage = document.getElementById('stage');
+stage.addEventListener('mouseover', e => {
+  const el = e.target.closest('[data-s], [data-k], [data-dev]');
+  hot = !el ? null : el.classList.contains('sink') ? { k: el.dataset.k } : el.dataset.s ? { s: el.dataset.s } : { dev: [...el.querySelectorAll('[data-s]')].map(r => r.dataset.s) };
+  applyHot();
+});
+stage.addEventListener('mouseleave', () => { hot = null; applyHot(); });
 document.querySelector('main').addEventListener('click', e => {
   const el = e.target.closest('[data-s], [data-k], [data-dev]');
-  UM.panel(!el ? null : el.dataset.s ? UM.streamDetail(el.dataset.s) : el.dataset.k ? UM.sinkDetail(el.dataset.k) : UM.deviceDetail(el.dataset.dev));
+  UM.panel(!el ? null : el.classList.contains('sink') || (el.dataset.k && !el.dataset.s) ? UM.sinkDetail(el.dataset.k) : el.dataset.s ? UM.streamDetail(el.dataset.s) : UM.deviceDetail(el.dataset.dev));
 });
 UM.start('/designs/b', render);
 </script>
