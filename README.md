@@ -226,12 +226,13 @@ Sources and clients can be changed from their details panel. What a form offers 
 
 ## Roadmap
 
+umfula is a restreamer, not an NVR: it will not record or keep footage. Point an NVR at it for that.
+
 1. Key-frame cache, so new clients start at once.
 2. Server-side authentication.
 3. UDP towards clients.
-4. Recording to fragmented MP4.
-5. Browser live view (WebRTC or MSE).
-6. HomeKit output, then Matter output (see Clients).
+4. Browser live view (WebRTC or MSE).
+5. HomeKit output, then Matter output (see Clients).
 
 ## How it is built
 
