@@ -10,6 +10,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /umfula /usr/local/bin/umfula
+# Connector programs (HomeKit: rhkd), started only for clients that use them. See connectors/README.md.
+COPY connectors/ /usr/local/libexec/umfula/
 # Adopted cameras are saved here; a volume mounted on it starts out writable.
 COPY --from=build --chown=65532:65532 /data /data
 VOLUME /data

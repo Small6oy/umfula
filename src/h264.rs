@@ -1,0 +1,168 @@
+//! Picture size of an H.264 stream from its SDP (`sprop-parameter-sets`).
+
+/// `(width, height)` from an H.264 `a=fmtp` line, when it carries the SPS.
+pub fn size_from_fmtp(fmtp: &str) -> Option<(u32, u32)> {
+    let sets = fmtp
+        .split(';')
+        .find_map(|p| p.trim().strip_prefix("sprop-parameter-sets="))?;
+    let sps = base64(sets.split(',').next()?)?;
+    sps_size(&sps)
+}
+
+fn base64(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in s.trim().bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+struct Bits {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl Bits {
+    fn bit(&mut self) -> Option<u32> {
+        let b = *self.data.get(self.pos / 8)?;
+        let v = (b >> (7 - self.pos % 8)) & 1;
+        self.pos += 1;
+        Some(v as u32)
+    }
+    fn bits(&mut self, n: u32) -> Option<u32> {
+        (0..n).try_fold(0, |a, _| Some(a << 1 | self.bit()?))
+    }
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some((1u32 << zeros) - 1 + self.bits(zeros)?)
+    }
+    fn se(&mut self) -> Option<i32> {
+        let k = self.ue()?;
+        Some(if k % 2 == 1 { k.div_ceil(2) as i32 } else { -((k / 2) as i32) })
+    }
+}
+
+/// Parses a sequence parameter set NAL unit (with its 1-byte header).
+pub fn sps_size(nal: &[u8]) -> Option<(u32, u32)> {
+    if nal.first()? & 0x1f != 7 {
+        return None;
+    }
+    // Remove emulation prevention bytes (00 00 03).
+    let mut data = Vec::with_capacity(nal.len());
+    let mut zeros = 0;
+    for &b in &nal[1..] {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        data.push(b);
+    }
+    let mut r = Bits { data, pos: 0 };
+    let profile = r.bits(8)?;
+    r.bits(16)?; // constraint flags, level
+    r.ue()?; // sps id
+    let mut chroma = 1;
+    if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
+        chroma = r.ue()?;
+        if chroma == 3 {
+            r.bit()?;
+        }
+        r.ue()?;
+        r.ue()?;
+        r.bit()?;
+        if r.bit()? == 1 {
+            for i in 0..if chroma == 3 { 12 } else { 8 } {
+                if r.bit()? == 1 {
+                    let size = if i < 6 { 16 } else { 64 };
+                    let (mut last, mut next) = (8i32, 8i32);
+                    for _ in 0..size {
+                        if next != 0 {
+                            next = (last + r.se()? + 256) % 256;
+                        }
+                        if next != 0 {
+                            last = next;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r.ue()?; // log2_max_frame_num
+    match r.ue()? {
+        0 => {
+            r.ue()?;
+        }
+        1 => {
+            r.bit()?;
+            r.se()?;
+            r.se()?;
+            for _ in 0..r.ue()? {
+                r.se()?;
+            }
+        }
+        _ => {}
+    }
+    r.ue()?; // max_num_ref_frames
+    r.bit()?;
+    let w_mbs = r.ue()? + 1;
+    let h_units = r.ue()? + 1;
+    let frame_mbs_only = r.bit()?;
+    if frame_mbs_only == 0 {
+        r.bit()?;
+    }
+    r.bit()?;
+    let (mut cl, mut cr, mut ct, mut cb) = (0, 0, 0, 0);
+    if r.bit()? == 1 {
+        (cl, cr, ct, cb) = (r.ue()?, r.ue()?, r.ue()?, r.ue()?);
+    }
+    let (sub_w, sub_h) = match chroma {
+        0 | 3 => (1, 1),
+        1 => (2, 2),
+        _ => (2, 1),
+    };
+    let crop_x = if chroma == 0 { 1 } else { sub_w };
+    let crop_y = (if chroma == 0 { 1 } else { sub_h }) * (2 - frame_mbs_only);
+    let w = (w_mbs * 16).checked_sub((cl + cr) * crop_x)?;
+    let h = (h_units * 16 * (2 - frame_mbs_only)).checked_sub((ct + cb) * crop_y)?;
+    Some((w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_from_real_fmtp_lines() {
+        // From the streams on .5 (2026-12-01): a Thingino T41 main stream (High, 2560x1440) and a
+        // wyze-bridge stream (Main profile).
+        let t41 = "packetization-mode=1;profile-level-id=640033;sprop-parameter-sets=J2QAM60AzoAoALWm4CAg3gAAAwACAAADAGRgQAAtxsAAESqP//gU,KO48sA==";
+        assert_eq!(size_from_fmtp(t41), Some((2560, 1440)));
+        let sub = "packetization-mode=1;profile-level-id=640033;sprop-parameter-sets=J2QAM60AzoCgL/lm4CAg3gAAAwACAAADAGRgQAD0JAAFuN//+BQ=,KO48sA==";
+        assert_eq!(size_from_fmtp(sub), Some((640, 360)));
+        let bridge = "packetization-mode=1;profile-level-id=4d0032;sprop-parameter-sets=J00AMudAUBf8s1AQEB8AAAMAAQAAAwAoM1AE4gB1N//wKA==,KO48gA==";
+        assert_eq!(size_from_fmtp(bridge), Some((640, 360)));
+        assert_eq!(size_from_fmtp("packetization-mode=1"), None);
+    }
+}

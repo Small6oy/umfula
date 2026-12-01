@@ -2,19 +2,21 @@
 //! needs (RTSP today; HomeKit and Matter next).
 //!
 //! Resource rule: an output costs nothing until a client of that kind is
-//! added. RTSP is served by the built-in server, so it starts nothing. The
-//! HomeKit and Matter connectors will run as child processes, started when
-//! their client is added and stopped when it is removed; with no such client
-//! there is no process, no socket and no stream subscription.
+//! added. RTSP is served by the built-in server, so it starts nothing.
+//! HomeKit (and later Matter) runs as a child process per client, started
+//! when the client is added and stopped when it is removed; with no such
+//! client there is no process, no socket and no stream subscription.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::info;
+
+use crate::homekit::HomeKit;
 
 const FILE: &str = "clients.json";
 
@@ -42,8 +44,8 @@ pub const OUTPUTS: &[Output] = &[
         id: "homekit",
         label: "Apple HomeKit",
         summary: "The stream as a camera in Apple Home, paired with a setup code.",
-        available: false,
-        note: "Coming next, built from rhkd (our Thingino HomeKit daemon).",
+        available: true,
+        note: "Live view, passed through as the camera sends it: H.264 only, no sound yet. Runs rhkd (our Thingino HomeKit daemon) for this client only.",
     },
     Output {
         id: "matter",
@@ -58,19 +60,7 @@ pub fn output(id: &str) -> Option<&'static Output> {
     OUTPUTS.iter().find(|o| o.id == id)
 }
 
-pub fn outputs_json() -> Value {
-    Value::Array(
-        OUTPUTS
-            .iter()
-            .map(|o| {
-                json!({
-                    "id": o.id, "label": o.label, "summary": o.summary,
-                    "available": o.available, "note": o.note,
-                })
-            })
-            .collect(),
-    )
-}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +74,10 @@ pub struct ClientConfig {
     /// whether that client is connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// HomeKit: a smaller stream of the same camera, for live view on a
+    /// small screen or a slow link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub: Option<String>,
     /// Seconds since 1970.
     pub created: u64,
 }
@@ -91,18 +85,60 @@ pub struct ClientConfig {
 pub struct Clients {
     dir: Option<PathBuf>,
     list: Mutex<Vec<ClientConfig>>,
+    homekit: Option<Arc<HomeKit>>,
 }
 
 impl Clients {
-    pub fn load(dir: Option<&Path>) -> anyhow::Result<Self> {
+    /// Loads the saved clients and starts what their outputs need. Must run
+    /// inside the tokio runtime when `homekit` is given.
+    pub fn load(dir: Option<&Path>, homekit: Option<Arc<HomeKit>>) -> anyhow::Result<Self> {
         let list = match dir {
             Some(d) => load(d)?,
             None => Vec::new(),
         };
-        for c in &list {
-            start(c);
+        let this = Self { dir: dir.map(Path::to_path_buf), list: Mutex::new(list), homekit };
+        for c in this.list() {
+            this.start(&c);
         }
-        Ok(Self { dir: dir.map(Path::to_path_buf), list: Mutex::new(list) })
+        Ok(this)
+    }
+
+    fn output_ready(&self, o: &Output) -> bool {
+        o.available && (o.id != "homekit" || self.homekit.as_ref().is_some_and(|h| h.available()))
+    }
+
+    pub fn outputs_json(&self) -> Value {
+        Value::Array(
+            OUTPUTS
+                .iter()
+                .map(|o| {
+                    let ready = self.output_ready(o);
+                    json!({
+                        "id": o.id, "label": o.label, "summary": o.summary,
+                        "available": ready,
+                        "note": if o.available && !ready { "Not installed in this build of umfula." } else { o.note },
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// The saved clients with what the page shows about their connectors.
+    pub fn list_json(&self) -> Value {
+        Value::Array(
+            self.list()
+                .into_iter()
+                .map(|c| {
+                    let mut v = serde_json::to_value(&c).unwrap_or_default();
+                    if c.output == "homekit"
+                        && let Some(h) = &self.homekit
+                    {
+                        v["homekit"] = h.status(&c.id);
+                    }
+                    v
+                })
+                .collect(),
+        )
     }
 
     pub fn enabled(&self) -> bool {
@@ -118,7 +154,7 @@ impl Clients {
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| c.stream == stream)
+            .filter(|c| c.stream == stream || c.sub.as_deref() == Some(stream))
             .map(|c| c.name.clone())
             .collect()
     }
@@ -130,6 +166,7 @@ impl Clients {
         stream: &str,
         output_id: &str,
         address: Option<String>,
+        sub: Option<String>,
     ) -> Result<ClientConfig, String> {
         let Some(dir) = &self.dir else {
             return Err("adding clients is off: set data_dir in the config file".into());
@@ -141,8 +178,8 @@ impl Clients {
         let Some(out) = output(output_id) else {
             return Err(format!("unknown output {output_id:?}"));
         };
-        if !out.available {
-            return Err(format!("{} is not ready yet", out.label));
+        if !self.output_ready(out) {
+            return Err(format!("{} is not available in this build", out.label));
         }
         if let Some(a) = &address
             && a.parse::<std::net::IpAddr>().is_err()
@@ -158,14 +195,22 @@ impl Clients {
             name: name.to_string(),
             stream: stream.to_string(),
             output: out.id.to_string(),
-            address,
+            address: if out.id == "homekit" { None } else { address },
+            sub: if out.id == "homekit" { sub.filter(|s| s != stream) } else { None },
             created: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         };
         let mut next = list.clone();
         next.push(c.clone());
         save(dir, &next).map_err(|e| format!("not saved: {e:#}"))?;
         *list = next;
-        start(&c);
+        drop(list);
+        if c.output == "homekit"
+            && let Some(h) = &self.homekit
+            && let Err(e) = h.provision(&c.id)
+        {
+            tracing::warn!(client = %c.name, "HomeKit setup code: {e:#}");
+        }
+        self.start(&c);
         info!(client = %c.name, stream = %c.stream, output = %c.output, "client added");
         Ok(c)
     }
@@ -228,14 +273,20 @@ impl Clients {
     pub fn rename_stream(&self, old_name: &str, new_name: &str) -> Result<(), String> {
         let Some(dir) = &self.dir else { return Ok(()) };
         let mut list = self.list.lock().unwrap();
-        if !list.iter().any(|c| c.stream == old_name) {
+        let uses = |c: &ClientConfig| c.stream == old_name || c.sub.as_deref() == Some(old_name);
+        if !list.iter().any(uses) {
             return Ok(());
         }
         let mut next = list.clone();
         let mut changed = Vec::new();
-        for c in next.iter_mut().filter(|c| c.stream == old_name) {
+        for c in next.iter_mut().filter(|c| uses(c)) {
             let before = c.clone();
-            c.stream = new_name.to_string();
+            if c.stream == old_name {
+                c.stream = new_name.to_string();
+            }
+            if c.sub.as_deref() == Some(old_name) {
+                c.sub = Some(new_name.to_string());
+            }
             changed.push((before, c.clone()));
         }
         save(dir, &next).map_err(|e| format!("not saved: {e:#}"))?;
@@ -244,12 +295,6 @@ impl Clients {
             self.restart(before, after);
         }
         Ok(())
-    }
-
-    /// Restarts a client's connector after its stream or name changed.
-    fn restart(&self, old: &ClientConfig, new: &ClientConfig) {
-        stop(old);
-        start(new);
     }
 
     pub fn remove(&self, id: &str) -> Result<ClientConfig, String> {
@@ -264,23 +309,44 @@ impl Clients {
         let gone = next.remove(pos);
         save(dir, &next).map_err(|e| format!("not saved: {e:#}"))?;
         *list = next;
-        stop(&gone);
+        drop(list);
+        self.stop(&gone, true);
         info!(client = %gone.name, "client removed");
         Ok(gone)
     }
 }
 
-/// Starts whatever the client's output needs. RTSP needs nothing.
-fn start(c: &ClientConfig) {
-    match c.output.as_str() {
-        "rtsp" => {}
-        other => tracing::warn!(client = %c.name, output = other, "no connector for this output yet"),
+impl Clients {
+    /// Starts whatever the client's output needs. RTSP needs nothing.
+    fn start(&self, c: &ClientConfig) {
+        match c.output.as_str() {
+            "rtsp" => {}
+            "homekit" => match &self.homekit {
+                Some(h) => h.start(c),
+                None => tracing::warn!(client = %c.name, "HomeKit is off (no data_dir)"),
+            },
+            other => tracing::warn!(client = %c.name, output = other, "no connector for this output"),
+        }
+    }
+
+    /// Stops what `start` started; `forget` also drops its saved state (the
+    /// HomeKit pairing). RTSP clients keep an open connection until they hang
+    /// up, as before.
+    fn stop(&self, c: &ClientConfig, forget: bool) {
+        if c.output == "homekit"
+            && let Some(h) = &self.homekit
+        {
+            h.stop(&c.id, forget);
+        }
+    }
+
+    /// For a changed client (new name or stream): the connector restarts
+    /// with the new settings and keeps its pairing.
+    fn restart(&self, old: &ClientConfig, new: &ClientConfig) {
+        self.stop(old, false);
+        self.start(new);
     }
 }
-
-/// Stops what `start` started. RTSP clients keep any open connection until
-/// they hang up, as before; nothing else runs for them.
-fn stop(_c: &ClientConfig) {}
 
 fn new_id(list: &[ClientConfig]) -> String {
     loop {
@@ -317,28 +383,28 @@ mod tests {
     #[test]
     fn add_remove_round_trip() {
         let dir = temp("rt");
-        let c = Clients::load(Some(&dir)).unwrap();
-        let a = c.add("Frigate", "cam", "rtsp", Some("192.0.2.9".into())).unwrap();
+        let c = Clients::load(Some(&dir), None).unwrap();
+        let a = c.add("Frigate", "cam", "rtsp", Some("192.0.2.9".into()), None).unwrap();
         assert_eq!(a.output, "rtsp");
-        let again = Clients::load(Some(&dir)).unwrap();
+        let again = Clients::load(Some(&dir), None).unwrap();
         assert_eq!(again.list(), vec![a.clone()]);
         assert_eq!(again.on_stream("cam"), vec!["Frigate".to_string()]);
         again.remove(&a.id).unwrap();
-        assert!(Clients::load(Some(&dir)).unwrap().list().is_empty());
+        assert!(Clients::load(Some(&dir), None).unwrap().list().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn refuses_bad_input() {
         let dir = temp("bad");
-        let c = Clients::load(Some(&dir)).unwrap();
-        assert!(c.add("", "cam", "rtsp", None).is_err());
-        assert!(c.add("x", "cam", "nope", None).is_err());
-        assert!(c.add("x", "cam", "homekit", None).is_err(), "not available yet");
-        assert!(c.add("x", "cam", "rtsp", Some("not-an-ip".into())).is_err());
-        c.add("x", "cam", "rtsp", None).unwrap();
-        assert!(c.add("X", "cam2", "rtsp", None).is_err(), "names are unique");
-        assert!(Clients::load(None).unwrap().add("y", "cam", "rtsp", None).is_err());
+        let c = Clients::load(Some(&dir), None).unwrap();
+        assert!(c.add("", "cam", "rtsp", None, None).is_err());
+        assert!(c.add("x", "cam", "nope", None, None).is_err());
+        assert!(c.add("x", "cam", "homekit", None, None).is_err(), "no HomeKit without rhkd");
+        assert!(c.add("x", "cam", "rtsp", Some("not-an-ip".into()), None).is_err());
+        c.add("x", "cam", "rtsp", None, None).unwrap();
+        assert!(c.add("X", "cam2", "rtsp", None, None).is_err(), "names are unique");
+        assert!(Clients::load(None, None).unwrap().add("y", "cam", "rtsp", None, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

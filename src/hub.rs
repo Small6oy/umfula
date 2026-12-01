@@ -153,6 +153,11 @@ pub struct Snapshot {
 }
 
 impl StreamState {
+    /// The track description, if the source has been seen.
+    pub fn info_now(&self) -> Option<Arc<StreamInfo>> {
+        self.info.borrow().clone()
+    }
+
     pub fn clients(&self) -> usize {
         self.subscribers.load(Ordering::Relaxed)
     }
