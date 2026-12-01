@@ -1,0 +1,217 @@
+/*
+ * umfula video source for the Matter camera-app. See umfula-source.h.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "umfula-source.h"
+
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <lib/support/logging/CHIPLogging.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <vector>
+
+namespace Camera {
+namespace {
+
+constexpr uint8_t kInfo    = 1;
+constexpr uint8_t kFrame   = 2;
+constexpr uint8_t kEnd     = 3;
+constexpr uint32_t kMaxLen = 8u << 20;
+
+bool ReadFull(int fd, void * buf, size_t len)
+{
+    auto * p = static_cast<uint8_t *>(buf);
+    while (len)
+    {
+        ssize_t r = recv(fd, p, len, 0);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            return false;
+        p += r;
+        len -= static_cast<size_t>(r);
+    }
+    return true;
+}
+
+bool SendLine(int fd, const std::string & line)
+{
+    return send(fd, line.data(), line.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(line.size());
+}
+
+uint32_t Be32(const uint8_t * b)
+{
+    return static_cast<uint32_t>(b[0]) << 24 | static_cast<uint32_t>(b[1]) << 16 | static_cast<uint32_t>(b[2]) << 8 | b[3];
+}
+
+bool ReadMessage(int fd, uint8_t & type, uint8_t & flags, int64_t & tsUs, std::vector<uint8_t> & body)
+{
+    uint8_t h[16];
+    if (!ReadFull(fd, h, sizeof h))
+        return false;
+    type        = h[0];
+    flags       = h[1];
+    uint32_t n  = Be32(h + 4);
+    tsUs        = static_cast<int64_t>(static_cast<uint64_t>(Be32(h + 8)) << 32 | Be32(h + 12));
+    if (n > kMaxLen)
+        return false;
+    body.resize(n);
+    return n == 0 || ReadFull(fd, body.data(), n);
+}
+
+// Connects and opens a stream; returns the socket (with the INFO text) or -1.
+int Open(const std::string & stream, std::string & info)
+{
+    const char * path = getenv("UMFULA_SOCK");
+    if (path == nullptr || stream.empty() || strlen(path) >= sizeof(sockaddr_un::sun_path))
+        return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    strcpy(a.sun_path, path);
+    timeval tv{ 8, 0 }; // umfula may have to connect to the camera first
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    uint8_t type = 0, flags = 0;
+    int64_t ts = 0;
+    std::vector<uint8_t> body;
+    if (connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) != 0 || !SendLine(fd, "OPEN " + stream + "\n") ||
+        !ReadMessage(fd, type, flags, ts, body) || type != kInfo)
+    {
+        if (type == kEnd)
+            ChipLogError(Camera, "umfula: %s: %.*s", stream.c_str(), static_cast<int>(body.size()),
+                         reinterpret_cast<const char *>(body.data()));
+        close(fd);
+        return -1;
+    }
+    timeval none{ 0, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
+    info.assign(body.begin(), body.end());
+    return fd;
+}
+
+} // namespace
+
+bool UmfulaVideoSource::Enabled()
+{
+    const char * s = getenv("UMFULA_SOCK");
+    return s != nullptr && *s != '\0';
+}
+
+std::string UmfulaVideoSource::StreamFor(const char * ring)
+{
+    const char * map = getenv("UMFULA_RINGS");
+    if (map == nullptr)
+        return {};
+    std::string all(map), key = std::string(ring) + "=";
+    size_t pos = 0;
+    while (pos <= all.size())
+    {
+        size_t end       = all.find(',', pos);
+        std::string item = all.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        if (item.rfind(key, 0) == 0)
+            return item.substr(key.size());
+        if (end == std::string::npos)
+            break;
+        pos = end + 1;
+    }
+    return {};
+}
+
+bool UmfulaVideoSource::Describe(const char * ring, std::string & codec, uint16_t & width, uint16_t & height)
+{
+    std::string info;
+    int fd = Open(StreamFor(ring), info);
+    if (fd < 0)
+        return false;
+    close(fd);
+    unsigned w = 0, h = 0;
+    char c[16] = { 0 };
+    if (sscanf(info.c_str(), "codec=%15s width=%u height=%u", c, &w, &h) < 1)
+        return false;
+    codec  = c;
+    width  = static_cast<uint16_t>(w);
+    height = static_cast<uint16_t>(h);
+    return true;
+}
+
+bool UmfulaVideoSource::Start(const char * ring, Sink sink)
+{
+    Stop();
+    std::string info, stream = StreamFor(ring);
+    mFd = Open(stream, info);
+    if (mFd < 0)
+    {
+        ChipLogError(Camera, "umfula: cannot open %s (%s)", ring, stream.c_str());
+        return false;
+    }
+    if (info.rfind("codec=h264", 0) != 0)
+    {
+        ChipLogError(Camera, "umfula: %s is not H.264 (%s); Matter live view needs H.264", stream.c_str(), info.c_str());
+        close(mFd);
+        mFd = -1;
+        return false;
+    }
+    if (!SendLine(mFd, "PLAY\n"))
+    {
+        close(mFd);
+        mFd = -1;
+        return false;
+    }
+    ChipLogProgress(Camera, "umfula: playing %s (%s)", stream.c_str(), info.c_str());
+    mStop   = false;
+    mThread = std::thread(&UmfulaVideoSource::Run, this, std::move(sink));
+    return true;
+}
+
+void UmfulaVideoSource::Stop()
+{
+    mStop = true;
+    if (mFd >= 0)
+        shutdown(mFd, SHUT_RDWR);
+    if (mThread.joinable())
+        mThread.join();
+    if (mFd >= 0)
+        close(mFd);
+    mFd = -1;
+}
+
+void UmfulaVideoSource::Run(Sink sink)
+{
+    std::vector<uint8_t> body;
+    // umfula stamps frames on CLOCK_MONOTONIC_RAW; map them onto steady_clock milliseconds, which the
+    // camera-app's own pipeline uses, keeping the frame spacing.
+    int64_t offsetMs = 0;
+    bool first       = true;
+    while (!mStop)
+    {
+        uint8_t type = 0, flags = 0;
+        int64_t tsUs = 0;
+        if (!ReadMessage(mFd, type, flags, tsUs, body))
+            break;
+        if (type == kEnd)
+        {
+            ChipLogError(Camera, "umfula: stream ended: %.*s", static_cast<int>(body.size()),
+                         reinterpret_cast<const char *>(body.data()));
+            break;
+        }
+        if (type != kFrame)
+            continue;
+        if (first)
+        {
+            auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch());
+            offsetMs = now.count() - tsUs / 1000;
+            first    = false;
+        }
+        sink(body.data(), body.size(), offsetMs + tsUs / 1000, (flags & 1) != 0);
+    }
+}
+
+} // namespace Camera
