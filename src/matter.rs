@@ -355,9 +355,11 @@ fn free_port(used: &[u16]) -> Option<u16> {
 /// CHIP error: a report chunk that is full ("does not fit in packet ...
 /// No memory": the attribute goes into the next packet), and Bluetooth
 /// commissioning switching itself off at start (there is no Bluetooth in the
-/// container; umfula commissions over the network only).
+/// container; umfula commissions over the network only). The start-up
+/// banner's labels ("Setup Discriminator (0xFFFF for UNKNOWN/ERROR)") are
+/// not errors either.
 fn is_error_line(line: &str) -> bool {
-    const ROUTINE: &[&str] = &["does not fit in packet", "Disabling CHIPoBLE service"];
+    const ROUTINE: &[&str] = &["does not fit in packet", "Disabling CHIPoBLE service", "for UNKNOWN/ERROR)"];
     (line.contains("ERROR") || line.contains("Error") || line.contains("chipDie")) && !ROUTINE.iter().any(|r| line.contains(r))
 }
 
@@ -442,6 +444,7 @@ mod tests {
             "[1796168426.455] [14:14] [DL] Disabling CHIPoBLE service due to error: \
              src/platform/Linux/bluez/BluezObjectManager.cpp:178: CHIP Error 0x000000AC: Internal error"
         ));
+        assert!(!is_error_line("[1796168788.196] [14:14] [DL]   Setup Discriminator (0xFFFF for UNKNOWN/ERROR): 3996 (0xF9C)"));
         assert!(is_error_line(
             "[1796168427.583] [13:13] [DMG] <RE> Error sending out report data with \
              src/transport/SessionManager.cpp:209: CHIP Error 0x00000004: Message too long!"
