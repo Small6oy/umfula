@@ -43,7 +43,6 @@
   .btn:focus-visible, input:focus-visible, .rowbtn:focus-visible { outline: 2px solid var(--flow); outline-offset: 2px; }
   main { position: relative; flex: 1; min-height: 0; }
   #scroll { position: absolute; inset: 0; overflow: auto; scrollbar-gutter: stable; }
-  @media (min-width: 1000px) { main.with-aside #scroll { right: 418px; } }
   canvas { display: block; }
   /* `hidden` must win over the display rules above, or both views show at once. */
   [hidden] { display: none !important; }
@@ -458,7 +457,6 @@ function addForm(stream) {
 }
 function renderDetail() {
   const el = $('detail'), as = $('aside');
-  $('main').classList.toggle('with-aside', !!selected && !!model);
   if (!selected || !model) { as.hidden = true; return; }
   let html = '';
   if (selected.type === 'add') {
