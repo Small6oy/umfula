@@ -133,10 +133,16 @@ Turn discovery off with `[discovery] enabled = false`. Remove `data_dir` to turn
 | Output | State |
 |---|---|
 | RTSP | Available. Gives the play URL; served by the built-in RTSP server. |
-| Apple HomeKit | Coming next: the stream as an Apple Home camera, built from [rhkd](https://github.com/Small6oy/thingino-homekit). |
+| Apple HomeKit | Available. The stream becomes a camera in Apple Home: the page shows a setup code to enter in the Home app. Live view only for now: video passes through as the camera sends it (H.264; no sound, no re-encoding). Optionally a smaller stream of the same camera for phones and remote viewing. |
 | Matter | After HomeKit: a Matter 1.5 camera on the Matter SDK camera app. |
 
-**An output costs nothing until a client uses it.** RTSP starts nothing extra. HomeKit and Matter will run as child processes, one per added client, started when it is added and stopped when it is removed. With no such client there is no process, no open port and no stream subscription.
+**An output costs nothing until a client uses it.** RTSP starts nothing extra. Each HomeKit client runs its own [rhkd](https://github.com/Small6oy/thingino-homekit) process (about 3 MB of memory, no CPU while idle), started when the client is added and stopped when it is removed; with no HomeKit client there is no process, no open port and no mDNS responder. rhkd reads video over a Unix socket in the data folder, and only while Home is watching.
+
+HomeKit details:
+
+- Each HomeKit client keeps its pairing in `data_dir/clients/<id>/`. Removing the client deletes it; add it again and pair again.
+- umfula advertises the camera on the network itself (mDNS), so HomeKit needs host networking in Docker, like camera discovery.
+- The image needs the connector programs in `connectors/bin/` at build time (see `connectors/README.md`); without them the page shows HomeKit as not installed.
 
 ## Editing sources and clients
 
