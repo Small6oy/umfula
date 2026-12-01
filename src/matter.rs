@@ -324,7 +324,7 @@ impl Matter {
         if changed && let Err(e) = save_setup(dir, setup) {
             warn!(client = %c.name, "saving setup.json: {e:#}");
         }
-        if line.contains("ERROR") || line.contains("Error") || line.contains("chipDie") {
+        if is_error_line(line) {
             status.lock().unwrap().last_error = Some(line.trim().chars().take(300).collect());
         }
     }
@@ -349,6 +349,16 @@ fn free_port(used: &[u16]) -> Option<u16> {
 }
 
 /// The SDK colours its log lines; the page and our log want plain text.
+/// Whether a line of the camera program's output is worth showing as the
+/// client's last error. The SDK prints no log level, so this goes by words;
+/// lines that only report normal work are left out even though they quote a
+/// CHIP error, e.g. a report chunk that is full ("does not fit in packet ...
+/// No memory": the attribute goes into the next packet).
+fn is_error_line(line: &str) -> bool {
+    const ROUTINE: &[&str] = &["does not fit in packet"];
+    (line.contains("ERROR") || line.contains("Error") || line.contains("chipDie")) && !ROUTINE.iter().any(|r| line.contains(r))
+}
+
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -419,6 +429,18 @@ fn commissioned(dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn routine_lines_are_not_errors() {
+        use super::is_error_line;
+        assert!(!is_error_line(
+            "[1796168010.854] [14:14] [DMG] Next attribute value does not fit in packet, roll back on clusterId: 0x0000_0557, \
+             attributeId: 0x0000_FFF9, err = src/system/TLVPacketBufferBackingStore.cpp:91: CHIP Error 0x0000000B: No memory"
+        ));
+        assert!(is_error_line("[1.0] [1:1] [IN] Error: CHIP Error 0x00000003: Incorrect state"));
+        assert!(is_error_line("chipDie"));
+        assert!(!is_error_line("[1.0] [1:1] [DL] Device ready"));
+    }
+
     use super::*;
 
     #[test]
