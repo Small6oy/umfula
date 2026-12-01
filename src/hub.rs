@@ -5,7 +5,7 @@
 //! frames (and resumes at the next key frame); it can never slow down the
 //! source or the other clients.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -269,10 +269,19 @@ fn spawn_stream(name: &str, cfg: &StreamConfig, adopted: bool) -> Entry {
 
 impl Hub {
     /// Creates the hub and starts one source task per stream. `adopted` are
-    /// the streams added from the status page; a name in the config file wins.
-    pub fn start(cfg: &Config, adopted: &BTreeMap<String, StreamConfig>) -> Arc<Self> {
+    /// the streams added from the status page. A name in the config file wins,
+    /// unless the adoption was made to replace it (`replaced`).
+    pub fn start(
+        cfg: &Config,
+        adopted: &BTreeMap<String, StreamConfig>,
+        replaced: &BTreeSet<String>,
+    ) -> Arc<Self> {
         let mut streams = BTreeMap::new();
         for (name, sc) in &cfg.streams {
+            if replaced.contains(name) && adopted.contains_key(name) {
+                info!(stream = %name, "config stream replaced by an adopted camera");
+                continue;
+            }
             streams.insert(name.clone(), spawn_stream(name, sc, false));
         }
         for (name, sc) in adopted {
@@ -317,6 +326,18 @@ impl Hub {
         streams.insert(name.to_string(), spawn_stream(name, cfg, true));
         info!(stream = %name, "stream adopted");
         Ok(())
+    }
+
+    /// Points a name at a new source, whatever it was before, and disconnects
+    /// its clients (they reconnect to the same URL and get the new source).
+    pub fn set(&self, name: &str, cfg: &StreamConfig, adopted: bool) {
+        let mut streams = self.streams.write().unwrap();
+        if let Some(old) = streams.remove(name) {
+            old.task.abort();
+            old.state.info.send_replace(None);
+        }
+        streams.insert(name.to_string(), spawn_stream(name, cfg, adopted));
+        info!(stream = %name, "stream source changed");
     }
 
     /// Removes an adopted stream and disconnects its clients.
@@ -530,15 +551,110 @@ async fn open_source(
 pub async fn probe(cfg: &StreamConfig) -> Result<Vec<String>, String> {
     match open_source("probe", cfg).await {
         Ok((_, tracks, _)) => Ok(tracks.iter().map(Track::label).collect()),
-        Err(e) => {
-            let msg = format!("{e:#}").lines().next().unwrap_or("failed").to_string();
-            Err(if msg.contains(" 401 ") {
-                "the camera rejected the user name or password".to_string()
-            } else if msg.contains(" 404 ") {
-                "the camera has no stream at this path".to_string()
-            } else {
-                msg
+        Err(e) => Err(friendly(&format!("{e:#}"))),
+    }
+}
+
+/// Identifies a video frame by its picture data alone. Parameter sets, SEI and
+/// delimiters are left out because restreamers add and drop those; the slices
+/// themselves pass through a restreamer byte for byte. Small frames are
+/// skipped: two cameras looking at still scenes can produce the same tiny
+/// "nothing changed" frame.
+pub fn frame_mark(codec: Codec, frame: &[u8]) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut picture_bytes = 0;
+    for nal in crate::rtp::nal_units(frame) {
+        let is_picture = match codec {
+            Codec::H264 => matches!(nal[0] & 0x1f, 1..=5),
+            Codec::H265 => (nal[0] >> 1) & 0x3f < 32,
+            _ => false,
+        };
+        if is_picture {
+            nal.hash(&mut hasher);
+            picture_bytes += nal.len();
+        }
+    }
+    (picture_bytes >= 96).then(|| hasher.finish())
+}
+
+/// Connects to a source that is not in the hub and collects frame marks of
+/// its video for `window`. Fails like `probe` when the source refuses.
+pub async fn sample_source(cfg: &StreamConfig, window: Duration) -> Result<HashSet<u64>, String> {
+    let run = async {
+        let (mut session, tracks, track_of_stream) = open_source("compare", cfg).await?;
+        let (stream_i, codec) = track_of_stream
+            .iter()
+            .enumerate()
+            .find_map(|(i, t)| {
+                let track = &tracks[(*t)?];
+                track.is_video().then_some((i, track.codec))
             })
+            .ok_or_else(|| anyhow!("source has no video track"))?;
+        let format = FrameFormat {
+            parameter_set_insertion: ParameterSetInsertion::EachKeyFrame,
+            ..FrameFormat::MP4
+        };
+        session
+            .setup(stream_i, SetupOptions::default().frame_format(format))
+            .await
+            .context("SETUP failed")?;
+        let play = PlayOptions::default().initial_timestamp(InitialTimestampPolicy::Permissive);
+        let mut demuxed = session.play(play).await.context("PLAY failed")?.demuxed()?;
+        let mut marks = HashSet::new();
+        let end = tokio::time::Instant::now() + window;
+        while let Ok(Some(item)) = tokio::time::timeout_at(end, demuxed.next()).await {
+            if let CodecItem::VideoFrame(f) = item?
+                && let Some(mark) = frame_mark(codec, f.data())
+            {
+                marks.insert(mark);
+            }
+        }
+        anyhow::Ok(marks)
+    };
+    run.await.map_err(|e| friendly(&format!("{e:#}")))
+}
+
+fn friendly(error: &str) -> String {
+    let msg = error.lines().next().unwrap_or("failed").to_string();
+    if msg.contains(" 401 ") {
+        "the camera rejected the user name or password".to_string()
+    } else if msg.contains(" 404 ") {
+        "the camera has no stream at this path".to_string()
+    } else {
+        msg
+    }
+}
+
+impl Hub {
+    /// Collects frame marks of a stream that is in the hub, for `window`.
+    /// This counts as a client, so an on-demand source connects for it.
+    pub async fn sample_stream(&self, name: &str, window: Duration) -> HashSet<u64> {
+        let mut marks = HashSet::new();
+        let nowhere = SocketAddr::from(([0, 0, 0, 0], 0));
+        let Some(mut sub) = self.subscribe(name, nowhere, "umfula (comparing sources)") else {
+            return marks;
+        };
+        let end = tokio::time::Instant::now() + window;
+        let info = tokio::time::timeout_at(end, sub.info.wait_for(|i| i.is_some())).await;
+        let Ok(Ok(info)) = info.map(|r| r.map(|i| i.clone())) else {
+            return marks;
+        };
+        let Some(info) = info else { return marks };
+        loop {
+            match tokio::time::timeout_at(end, sub.rx.recv()).await {
+                Ok(Ok(item)) => {
+                    if let Item::Frame { track, data, .. } = &*item
+                        && let Some(t) = info.tracks.get(*track)
+                        && t.is_video()
+                        && let Some(mark) = frame_mark(t.codec, data)
+                    {
+                        marks.insert(mark);
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                _ => return marks,
+            }
         }
     }
 }
@@ -708,6 +824,53 @@ mod tests {
         let first = c.map(4_000_000_000, 90000);
         assert!(first > 4000 && first < 4000 + 90000, "{first}");
         assert_eq!(c.map(4_000_003_000, 90000), first + 3000);
+    }
+
+    #[test]
+    fn frame_marks_ignore_parameter_sets() {
+        fn frame(nals: &[&[u8]]) -> Vec<u8> {
+            let mut f = Vec::new();
+            for n in nals {
+                f.extend_from_slice(&(n.len() as u32).to_be_bytes());
+                f.extend_from_slice(n);
+            }
+            f
+        }
+        let mut slice = vec![0x65u8];
+        slice.extend((0..600u32).map(|i| (i % 251) as u8));
+        let (sps, pps, sei): (&[u8], &[u8], &[u8]) = (&[0x67, 1, 2, 3], &[0x68, 4], &[0x06, 9, 9]);
+        let bare = frame(&[&slice]);
+        let with_sets = frame(&[sps, pps, sei, &slice]);
+        let mark = frame_mark(Codec::H264, &bare);
+        assert!(mark.is_some());
+        assert_eq!(mark, frame_mark(Codec::H264, &with_sets));
+        let mut other = slice.clone();
+        other[300] ^= 1;
+        assert_ne!(mark, frame_mark(Codec::H264, &frame(&[&other])));
+        // Too small to tell cameras apart.
+        let tiny: &[u8] = &[0x41, 1, 2, 3];
+        assert_eq!(frame_mark(Codec::H264, &frame(&[tiny])), None);
+        assert_eq!(frame_mark(Codec::Aac, &bare), None);
+    }
+
+    /// Live check, needs two reachable sources:
+    /// UMFULA_TEST_A=rtsp://... UMFULA_TEST_B=rtsp://... cargo test live_compare -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn live_compare() {
+        let a = std::env::var("UMFULA_TEST_A").unwrap();
+        let b = std::env::var("UMFULA_TEST_B").unwrap();
+        let mut cfg = Config::default();
+        cfg.streams.insert("b".into(), StreamConfig::with_source(b));
+        let hub = Hub::start(&cfg, &BTreeMap::new(), &BTreeSet::new());
+        let window = Duration::from_secs(6);
+        let a = StreamConfig::with_source(a);
+        let (ma, mb) = tokio::join!(
+            sample_source(&a, window),
+            hub.sample_stream("b", window)
+        );
+        let ma = ma.unwrap();
+        println!("A {} marks, B {} marks, shared {}", ma.len(), mb.len(), ma.intersection(&mb).count());
     }
 
     #[test]

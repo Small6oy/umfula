@@ -100,14 +100,14 @@ async fn main() -> anyhow::Result<()> {
         path.display()
     );
 
-    let adopted = match &cfg.data_dir {
+    let saved = match &cfg.data_dir {
         Some(dir) => store::load(dir)?,
         None => Default::default(),
     };
-    if !adopted.is_empty() {
-        info!("{} adopted stream(s) from the data folder", adopted.len());
+    if !saved.streams.is_empty() {
+        info!("{} adopted stream(s) from the data folder", saved.streams.len());
     }
-    let hub = hub::Hub::start(&cfg, &adopted);
+    let hub = hub::Hub::start(&cfg, &saved.streams, &saved.replaced);
     let rtsp = tokio::spawn(rtsp::serve(cfg.rtsp.clone(), hub.clone()));
     let http = if cfg.http.listen.is_empty() {
         tokio::spawn(std::future::pending())
@@ -117,7 +117,8 @@ async fn main() -> anyhow::Result<()> {
             discovery: discovery::Discovery::start(cfg.discovery.enabled),
             rtsp_port: cfg.rtsp.shown_port(),
             data_dir: cfg.data_dir.clone(),
-            change: Default::default(),
+            config_streams: std::sync::Arc::new(cfg.streams.clone()),
+            saved: std::sync::Arc::new(tokio::sync::Mutex::new(saved)),
         };
         tokio::spawn(http::serve(cfg.http.listen.clone(), app))
     };

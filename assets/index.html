@@ -45,6 +45,8 @@
   #scroll { position: absolute; inset: 0; overflow: auto; scrollbar-gutter: stable; }
   @media (min-width: 1000px) { main.with-aside #scroll { right: 418px; } }
   canvas { display: block; }
+  /* `hidden` must win over the display rules above, or both views show at once. */
+  [hidden] { display: none !important; }
   #list { padding: 16px; max-width: 1000px; }
   #note { position: absolute; left: 16px; bottom: 12px; color: var(--muted); font-size: 12.5px; background: var(--surface); padding: 2px 6px; border-radius: 6px; }
 
@@ -152,8 +154,9 @@ function build(d) {
   const devices = [], claimed = new Set();
   for (const c of d.cameras) {
     const own = c.streams.map(n => byName.get(n)).filter(Boolean);
-    own.forEach(s => claimed.add(s.name));
-    devices.push({ id: 'cam:' + c.instance, kind: 'camera', title: c.instance, sub: (c.product || 'Thingino camera').replace(/_/g, ' '), camera: c, streams: own });
+    const linked = (c.linked || []).map(n => byName.get(n)).filter(Boolean);
+    own.concat(linked).forEach(s => claimed.add(s.name));
+    devices.push({ id: 'cam:' + c.instance, kind: 'camera', title: c.instance, sub: (c.product || 'Thingino camera').replace(/_/g, ' '), camera: c, streams: own.concat(linked), direct: own.length });
   }
   const hosts = new Map();
   for (const s of streams) if (!claimed.has(s.name)) {
@@ -289,7 +292,7 @@ function draw(now = performance.now()) {
     ctx.setLineDash(adopted ? [] : [5, 4]); ctx.stroke(); ctx.setLineDash([]);
     cameraIcon(n.x + 14, n.y + 13, d.kind === 'camera' ? css['text-2'] : css.muted, d.kind);
     let right = n.x + n.w - 12;
-    if (d.kind === 'camera' && !adopted) {
+    if (d.kind === 'camera' && !d.direct) {
       const c = d.camera, label = c.rtsp === 'ok' ? 'Adopt' : c.rtsp === 'closed' ? 'No RTSP' : 'Checking';
       ctx.font = '600 11.5px system-ui, sans-serif';
       const pw = ctx.measureText(label).width + 18;
@@ -313,7 +316,12 @@ function draw(now = performance.now()) {
       ctx.fillText(rt, n.x + n.w - 14, r.y + ROW / 2);
       const rw = ctx.measureText(rt).width; ctx.textAlign = 'left';
       ctx.font = '500 13px system-ui, sans-serif'; ctx.fillStyle = css.text;
-      ctx.fillText(fit(s.name, n.w - 60 - rw), n.x + 34, r.y + ROW / 2);
+      const nm = fit(s.name, n.w - 60 - rw);
+      ctx.fillText(nm, n.x + 34, r.y + ROW / 2);
+      if (s.linked_camera && d.kind === 'camera') {   // the camera, coming in through a restreamer
+        const nx = n.x + 34 + ctx.measureText(nm).width + 8, room = n.x + n.w - 22 - rw - nx;
+        if (room > 40) { ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = css['text-2']; ctx.fillText(fit('via ' + s.source_host, room), nx, r.y + ROW / 2); }
+      }
     }
   }
   if (!lay.nodes.length) { ctx.font = '13px system-ui, sans-serif'; ctx.fillStyle = css['text-2']; ctx.fillText('No streams or cameras yet.', PAD, TOP + 20); }
@@ -400,6 +408,13 @@ function clientRows(conns, withStream) {
   return conns.map(c => `<tr><td>${withStream ? `<button class="rowbtn" data-sel="stream" data-id="${esc(c.stream)}">${esc(c.stream)}</button>` : `<button class="rowbtn" data-sel="client" data-id="${esc('cl:' + c.ip + '\n' + c.user_agent)}">${esc(c.ip)}</button><div class="dim">${esc(c.user_agent || 'unknown client')}</div>`}<div class="dim">${c.playing ? 'playing' : 'not playing'} · ${fmtDur(c.connected_secs)}</div></td><td class="n">${fmtRate(c.rate)}</td><td class="n">${fmtSize(c.bytes)}</td><td class="n">${c.dropped}</td></tr>`).join('');
 }
 let formState = null;
+// For a stream that does not come straight from a found camera: say which camera it shows.
+function linkBox(s) {
+  if (!data.adopt_enabled || data.cameras.some(c => c.streams.includes(s.name))) return '';
+  if (s.linked_camera) return `<div class="actions"><button class="btn" id="unlink" data-name="${esc(s.name)}">Forget the link to ${esc(s.linked_camera)}</button></div>`;
+  if (!data.cameras.length) return '';
+  return `<details id="linkd"><summary>This is one of the cameras found on the network</summary><div class="dim" style="margin-top:6px">Use this when the stream comes through a restreamer, so the map shows it under its camera.</div><div class="actions"><select id="linksel" class="btn">${data.cameras.map(c => `<option value="${esc(c.instance)}">${esc(c.instance)}</option>`).join('')}</select><button class="btn" id="link" data-name="${esc(s.name)}">Link</button></div></details>`;
+}
 function renderDetail() {
   const el = $('detail'), as = $('aside');
   $('main').classList.toggle('with-aside', !!selected && !!model);
@@ -415,7 +430,7 @@ function renderDetail() {
       <div class="tiles">${tile('Coming in', fmtRate(s.state === 'live' ? s.inRate : 0))}${tile('Going out', fmtRate(s.outRate))}${tile('Clients', s.client_list.length)}${tile('Video', s.fps == null || s.state !== 'live' ? '–' : s.fps.toFixed(1) + ' <small>frames/s</small>')}</div>
       <h3>In and out, last 2 minutes</h3>${chart('s:' + s.name, true, 'In', 'Out')}
       <h3>Clients</h3>${s.client_list.length ? `<table><tr><th>Client</th><th class="n">Rate</th><th class="n">Sent</th><th class="n">Dropped</th></tr>${clientRows(s.client_list, false)}</table>` : '<div class="dim">Nobody is watching this stream.</div>'}
-      <h3>Stream</h3><dl><dt>Play URL</dt><dd><code>${esc(url)}</code></dd><dt>Tracks</dt><dd>${s.tracks.length ? s.tracks.map(esc).join(', ') : 'not known yet'}</dd><dt>Received</dt><dd>${fmtSize(s.bytes)} in ${s.frames} frames</dd><dt>Source connects</dt><dd>${s.connects}</dd><dt>Dropped for slow clients</dt><dd>${s.dropped}</dd><dt>Defined in</dt><dd>${s.adopted ? 'adopted from this page' : 'the config file'}</dd></dl>
+      <h3>Stream</h3><dl><dt>Play URL</dt><dd><code>${esc(url)}</code></dd><dt>Tracks</dt><dd>${s.tracks.length ? s.tracks.map(esc).join(', ') : 'not known yet'}</dd><dt>Received</dt><dd>${fmtSize(s.bytes)} in ${s.frames} frames</dd><dt>Source connects</dt><dd>${s.connects}</dd><dt>Dropped for slow clients</dt><dd>${s.dropped}</dd><dt>Defined in</dt><dd>${s.adopted ? (s.replaced_config ? 'adopted from this page, in place of the config-file stream of this name (removing it brings that one back)' : 'adopted from this page') : 'the config file'}</dd>${s.linked_camera ? `<dt>Same camera as</dt><dd>${esc(s.linked_camera)}, through ${esc(s.source_host)}</dd>` : ''}</dl>${linkBox(s)}
       <div class="actions"><button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>${s.adopted ? `<button class="btn danger" id="remove" data-name="${esc(s.name)}">Remove stream</button>` : ''}</div><div id="msg"></div>`;
   } else if (selected.type === 'client') {
     const g = model.clients.find(g => g.id === selected.id);
@@ -437,26 +452,29 @@ function renderDetail() {
     const c = d.camera;
     const streams = d.streams.length ? `<h3>Streams</h3><table><tr><th>Stream</th><th class="n">In</th><th class="n">Clients</th></tr>${d.streams.map(s => `<tr><td><button class="rowbtn" data-sel="stream" data-id="${esc(s.name)}">${esc(s.name)}</button><div class="dim">${esc(STATE_TEXT[s.state] || s.state)}</div></td><td class="n">${fmtRate(s.state === 'live' ? s.inRate : 0)}</td><td class="n">${s.client_list.length}</td></tr>`).join('')}</table>` : '';
     if (c) {
-      const st = d.streams.length ? ['ok', 'Adopted'] : c.rtsp === 'ok' ? ['', 'Not adopted. It answers RTSP, so it can be adopted.'] : c.rtsp === 'closed' ? ['closed', 'Cannot be adopted: nothing answers RTSP on port 554.'] : ['checking', 'Checking whether it answers RTSP'];
+      const st = d.direct ? ['ok', 'Adopted'] : d.streams.length ? ['', 'Not adopted. It comes in through a restreamer only: ' + d.streams.map(s => esc(s.name)).join(', ') + '.'] : c.rtsp === 'ok' ? ['', 'Not adopted. It answers RTSP, so it can be adopted.'] : c.rtsp === 'closed' ? ['closed', 'Cannot be adopted: nothing answers RTSP on port 554.'] : ['checking', 'Checking whether it answers RTSP'];
       html = `<h2>${esc(c.instance)}</h2><div class="sub">Thingino camera found on the network</div>
         <div class="status"><span class="dot ${st[0]}"></span>${st[1]}</div>
         <h3>Camera</h3><dl><dt>Address</dt><dd>${esc(c.ip)} · <a href="http://${esc(c.ip)}${c.web_port && c.web_port != 80 ? ':' + c.web_port : ''}/" target="_blank" rel="noopener">open its web page</a></dd><dt>Model</dt><dd>${esc(c.product || 'unknown')}</dd><dt>Firmware</dt><dd>${esc(c.version || 'unknown')}</dd><dt>Streamer</dt><dd>${esc(c.streamer || 'unknown')}</dd><dt>MAC</dt><dd>${esc(c.mac || 'unknown')}</dd></dl>${streams}`;
-      if (!d.streams.length && c.rtsp === 'ok') html += data.adopt_enabled ? adoptForm(c) : '<h3>Adopt</h3><div class="dim">Adopting is off. Set <code>data_dir</code> in the config file to turn it on.</div>';
+      if (!d.direct && c.rtsp === 'ok') html += data.adopt_enabled ? adoptForm(c) : '<h3>Adopt</h3><div class="dim">Adopting is off. Set <code>data_dir</code> in the config file to turn it on.</div>';
     } else {
       html = `<h2>${esc(d.title)}</h2><div class="sub">RTSP source set in the config file. It was not found as a Thingino camera.</div>${streams}`;
     }
   }
   // Keep a form the user is typing in; refresh everything else.
   const key = selected.type + ':' + selected.id;
-  if (formState && key === detailKey && el.querySelector('form')) { updateLive(el, html); }
+  const linkOpen = el.querySelector('#linkd[open]');
+  if (key === detailKey && ((formState && el.querySelector('form')) || linkOpen)) { updateLive(el, html); }
   else { el.innerHTML = html; detailKey = key; }
   as.hidden = false; wire(el);
 }
 function updateLive(el, html) {
   // Replace only the parts above the form (status and camera facts stay current).
   const tmp = document.createElement('div'); tmp.innerHTML = html;
-  const a = el.querySelector('.status'), b = tmp.querySelector('.status');
-  if (a && b) a.innerHTML = b.innerHTML;
+  for (const sel of ['.status', '.tiles']) {
+    const a = el.querySelector(sel), b = tmp.querySelector(sel);
+    if (a && b) a.innerHTML = b.innerHTML;
+  }
 }
 function adoptForm(c) {
   formState = formState || {};
@@ -466,7 +484,8 @@ function adoptForm(c) {
     <label>RTSP password<input type="password" name="password" autocomplete="off"></label>
     <div class="pick"><input type="checkbox" name="main" id="pm" checked><label for="pm" style="margin:0">Main <code>/ch0</code></label><input type="text" name="main_name" value="${esc(c.instance)}" aria-label="Name for the main stream">
       <input type="checkbox" name="sub" id="ps" checked><label for="ps" style="margin:0">Sub <code>/ch1</code></label><input type="text" name="sub_name" value="${esc(c.instance)}_sub" aria-label="Name for the sub stream"></div>
-    <div class="actions"><button class="btn primary" type="submit">Adopt camera</button></div><div id="msg"></div></form>`;
+    <div id="choices"></div>
+    <div class="actions"><button class="btn primary" type="submit">Check and adopt</button></div><div id="msg"></div></form>`;
 }
 function wire(el) {
   el.querySelectorAll('.rowbtn').forEach(b => b.onclick = () => select({ type: b.dataset.sel, id: b.dataset.id }));
@@ -482,23 +501,64 @@ function wire(el) {
   const form = el.querySelector('#adopt');
   if (form && !form.dataset.wired) {
     form.dataset.wired = '1';
+    const choices = form.querySelector('#choices'), btn = form.querySelector('button[type=submit]'), msg = form.querySelector('#msg');
+    let checked = null;      // result of the comparison, once it has run
+    const reset = () => { checked = null; choices.innerHTML = ''; btn.textContent = 'Check and adopt'; };
+    form.querySelectorAll('input').forEach(i => i.addEventListener('input', ev => { if (!ev.target.closest('#choices')) reset(); }));
+    const wanted = () => {
+      const f = new FormData(form), out = [];
+      if (f.get('main')) out.push({ name: f.get('main_name').trim(), path: '/ch0', label: 'Main' });
+      if (f.get('sub')) out.push({ name: f.get('sub_name').trim(), path: '/ch1', label: 'Sub' });
+      return out;
+    };
+    const call = async (url, body) => {
+      const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      return { ok: r.ok, j: await r.json().catch(() => ({})) };
+    };
+    const fail = j => { const per = j.streams ? Object.entries(j.streams).map(([n, e]) => `<div>${esc(n)}: ${esc(e)}</div>`).join('') : ''; msg.innerHTML = `<div class="err">${esc(j.error || 'The camera could not be adopted.')}${per}</div>`; };
     form.onsubmit = async ev => {
       ev.preventDefault();
-      const f = new FormData(form), streams = [], msg = form.querySelector('#msg'), btn = form.querySelector('button[type=submit]');
-      if (f.get('main')) streams.push({ name: f.get('main_name').trim(), path: '/ch0' });
-      if (f.get('sub')) streams.push({ name: f.get('sub_name').trim(), path: '/ch1' });
+      const f = new FormData(form), streams = wanted(), login = { instance: form.dataset.instance, username: f.get('username'), password: f.get('password') };
       if (!streams.length) { msg.innerHTML = '<div class="err">Choose at least one stream.</div>'; return; }
-      btn.disabled = true; btn.textContent = 'Checking the camera…'; msg.innerHTML = '';
+      btn.disabled = true; msg.innerHTML = '';
       try {
-        const r = await fetch('/api/adopt', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ instance: form.dataset.instance, username: f.get('username'), password: f.get('password'), streams }) });
-        const j = await r.json().catch(() => ({}));
+        if (!checked) {
+          btn.textContent = 'Checking the login and comparing with your streams (about 8 s)…';
+          const r = await call('/api/adopt/check', { ...login, streams: streams.map(s => ({ path: s.path })) });
+          if (!r.ok) { fail(r.j); btn.disabled = false; btn.textContent = 'Check and adopt'; return; }
+          checked = r.j;
+          if (checked.matches.length) {
+            // The camera already comes in another way: the user decides what happens.
+            choices.innerHTML = '<h3>Already coming in</h3>' + checked.matches.map((m, i) => {
+              const w = streams.find(s => s.path === m.path);
+              return `<div class="tile" style="margin-top:8px"><div><b>${esc(w.label)} <code>${esc(m.path)}</code></b> shows the same pictures as your stream <b>${esc(m.same_as)}</b> (${esc(m.source)}).</div>
+                <label style="color:var(--text)"><input type="radio" name="choice_${i}" value="keep" checked> Keep both: add the camera's stream as <code>${esc(w.name)}</code> and show <code>${esc(m.same_as)}</code> under this camera too.</label>
+                <label style="color:var(--text)"><input type="radio" name="choice_${i}" value="replace"> Replace: <code>${esc(m.same_as)}</code> pulls straight from the camera from now on. Clients keep their URL${m.from_config ? '; the config-file source is set aside and comes back if you remove this' : ''}.</label></div>`;
+            }).join('') + '<div class="dim" style="margin-top:8px">Either way the camera gets one more connection while the other route is still in use.</div>';
+            btn.disabled = false; btn.textContent = 'Adopt camera'; return;
+          }
+        }
+        btn.textContent = 'Adopting…';
+        const f2 = new FormData(form);
+        const body = streams.map(s => {
+          const i = checked.matches.findIndex(m => m.path === s.path);
+          if (i < 0) return { name: s.name, path: s.path };
+          const m = checked.matches[i];
+          return f2.get('choice_' + i) === 'replace' ? { path: s.path, replace: m.same_as } : { name: s.name, path: s.path, same_as: m.same_as };
+        });
+        const r = await call('/api/adopt', { ...login, streams: body });
         if (r.ok) { formState = null; detailKey = ''; await refresh(); return; }
-        const per = j.streams ? Object.entries(j.streams).map(([n, e]) => `<div>${esc(n)}: ${esc(e)}</div>`).join('') : '';
-        msg.innerHTML = `<div class="err">${esc(j.error || 'The camera could not be adopted.')}${per}</div>`;
+        fail(r.j);
       } catch { msg.innerHTML = '<div class="err">Could not reach umfula.</div>'; }
-      btn.disabled = false; btn.textContent = 'Adopt camera';
+      btn.disabled = false; btn.textContent = checked ? 'Adopt camera' : 'Check and adopt';
     };
   }
+  const setLink = async (stream, instance) => {
+    const r = await fetch('/api/link', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ stream, instance }) });
+    if (r.ok) { detailKey = ''; await refresh(); } else { const j = await r.json().catch(() => ({})); const m = el.querySelector('#msg'); if (m) m.innerHTML = `<div class="err">${esc(j.error || 'Could not change the link.')}</div>`; }
+  };
+  const lk = el.querySelector('#link'); if (lk) lk.onclick = () => setLink(lk.dataset.name, el.querySelector('#linksel').value);
+  const ul = el.querySelector('#unlink'); if (ul) ul.onclick = () => setLink(ul.dataset.name, null);
   el.querySelectorAll('.chart').forEach(c => {
     const svg = c.querySelector('svg'), cross = c.querySelector('.cross'), tip = c.querySelector('.tip'), two = c.dataset.two === '1';
     svg.onmousemove = ev => {
@@ -519,7 +579,7 @@ function renderList() {
   const btn = (type, id, label) => `<button class="rowbtn" data-sel="${type}" data-id="${esc(id)}">${esc(label)}</button>`;
   $('list').innerHTML = `<h3 style="margin-top:0">Streams</h3><table><tr><th>Stream</th><th>Source</th><th>State</th><th class="n">In</th><th class="n">Out</th><th class="n">Clients</th></tr>${model.streams.map(s => `<tr><td>${btn('stream', s.name, s.name)}</td><td class="dim">${esc(s.source)}</td><td><span class="status" style="margin:0"><span class="dot ${esc(s.state)}"></span>${esc(STATE_TEXT[s.state] || s.state)}</span></td><td class="n">${fmtRate(s.state === 'live' ? s.inRate : 0)}</td><td class="n">${fmtRate(s.outRate)}</td><td class="n">${s.client_list.length}</td></tr>`).join('') || '<tr><td colspan="6" class="dim">No streams.</td></tr>'}</table>
     <h3>Clients</h3><table><tr><th>Client</th><th>Program</th><th class="n">Connections</th><th class="n">Rate</th></tr>${model.clients.map(g => `<tr><td>${btn('client', g.id, g.ip)}</td><td class="dim">${esc(g.ua || 'unknown')}</td><td class="n">${g.conns.length}</td><td class="n">${fmtRate(g.rate)}</td></tr>`).join('') || '<tr><td colspan="4" class="dim">No clients are connected.</td></tr>'}</table>
-    <h3>Cameras found on the network</h3><table><tr><th>Camera</th><th>Address</th><th>Model</th><th>State</th></tr>${data.cameras.map(c => `<tr><td>${btn('device', 'cam:' + c.instance, c.instance)}</td><td>${esc(c.ip)}</td><td class="dim">${esc(c.product || '')}</td><td>${c.streams.length ? 'Adopted' : c.rtsp === 'ok' ? 'Can be adopted' : c.rtsp === 'closed' ? 'No RTSP' : 'Checking'}</td></tr>`).join('') || `<tr><td colspan="4" class="dim">${data.discovery.enabled ? 'None found yet.' : 'Discovery is off.'}</td></tr>`}</table>`;
+    <h3>Cameras found on the network</h3><table><tr><th>Camera</th><th>Address</th><th>Model</th><th>State</th></tr>${data.cameras.map(c => `<tr><td>${btn('device', 'cam:' + c.instance, c.instance)}</td><td>${esc(c.ip)}</td><td class="dim">${esc(c.product || '')}</td><td>${c.streams.length ? 'Adopted' : (c.linked || []).length ? 'Through a restreamer only' : c.rtsp === 'ok' ? 'Can be adopted' : c.rtsp === 'closed' ? 'No RTSP' : 'Checking'}</td></tr>`).join('') || `<tr><td colspan="4" class="dim">${data.discovery.enabled ? 'None found yet.' : 'Discovery is off.'}</td></tr>`}</table>`;
   wire($('list'));
 }
 function setView(list) {

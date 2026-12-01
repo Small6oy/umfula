@@ -6,7 +6,7 @@ A small RTSP restreamer written in Rust. It connects to each camera once and ser
 
 *umfula* is isiNdebele for "river": one source, many channels.
 
-> **Status: early (0.2).** It relays H.264, H.265 and common audio over RTSP, finds Thingino cameras on the network, and shows a live map of cameras and clients. It does no WebRTC, HLS, recording or transcoding yet. See [Limits](#limits) and [Roadmap](#roadmap).
+> **Status: early (0.3).** It relays H.264, H.265 and common audio over RTSP, finds Thingino cameras on the network, and shows a live map of cameras and clients. It does no WebRTC, HLS, recording or transcoding yet. See [Limits](#limits) and [Roadmap](#roadmap).
 
 ## What it does
 
@@ -102,7 +102,20 @@ Click anything for details in a floating panel:
 
 umfula browses the mDNS service `_thingino._tcp`, which [Thingino](https://thingino.com) cameras announce (the same one the firmware's "Cameras on LAN" page uses). Found cameras appear on the map with a dashed outline.
 
-A camera can be adopted when it answers RTSP on port 554. Click it, enter its RTSP user name and password, pick the main (`/ch0`) and sub (`/ch1`) streams and their names, and choose **Adopt camera**. umfula first connects with that login; if the camera refuses any chosen stream, nothing is added. Adopted streams work like configured ones, are saved in `data_dir`, and can be removed from their details panel.
+A camera can be adopted when it answers RTSP on port 554. Click it, enter its RTSP user name and password, pick the main (`/ch0`) and sub (`/ch1`) streams and their names, and choose **Check and adopt**. umfula first connects with that login; if the camera refuses any chosen stream, nothing is added. Adopted streams work like configured ones, are saved in `data_dir`, and can be removed from their details panel.
+
+### A camera that already comes in another way
+
+You may already have the same camera as a stream, through a restreamer (go2rtc, MediaMTX, an NVR) or an RTSP URL in the config file. Its address gives no hint that it is the same camera, so before adopting, umfula watches the camera and each of your existing streams side by side for about six seconds and compares the pictures. A restreamer passes the camera's encoded frames through unchanged, so shared frames mean the same camera.
+
+When it finds a match, it tells you and asks what to do:
+
+- **Keep both** (the default): the camera's stream is added under its own name, and the existing stream is shown under the camera on the map, marked with the route it takes (`via <host>`).
+- **Replace:** the existing stream's name now pulls straight from the camera. Clients keep their URL. If the stream came from the config file, that source is set aside, and comes back when you remove the adopted one.
+
+Nothing is switched without that choice, because a restream can be deliberate (for example to keep a camera with weak Wi-Fi to one connection).
+
+A restreamer that re-encodes the video cannot be recognised this way. For those, open the stream's details and use **This is one of the cameras found on the network** to link it by hand.
 
 Things to know:
 
@@ -148,7 +161,9 @@ Turn discovery off with `[discovery] enabled = false`. Remove `data_dir` to turn
 | Call | Does |
 |---|---|
 | `GET /api/streams` | Everything the status page shows. |
-| `POST /api/adopt` | Adopt a discovered camera. JSON body: `instance`, `username`, `password`, `streams: [{name, path}]`. |
+| `POST /api/adopt/check` | Check a camera's login and find existing streams that show the same camera. Same body as adopt; adds nothing. |
+| `POST /api/adopt` | Adopt a discovered camera. JSON body: `instance`, `username`, `password`, `streams: [{name, path}]`. A stream may carry `replace: "<existing name>"` or `same_as: "<existing name>"`. |
+| `POST /api/link` | Record that a stream shows a discovered camera: `{stream, instance}`; `instance: null` forgets it. |
 | `DELETE /api/streams/<name>` | Remove an adopted stream. |
 | `GET /healthz` | Answers `ok`. |
 
