@@ -21,11 +21,16 @@ pub fn load(dir: &Path) -> anyhow::Result<BTreeMap<String, StreamConfig>> {
 }
 
 /// Writes the whole set. The file holds camera passwords, so it is created
-/// readable by the owner only, and replaced in one step.
+/// readable by the owner only.
 pub fn save(dir: &Path, streams: &BTreeMap<String, StreamConfig>) -> anyhow::Result<()> {
+    write_private(dir, FILE, &serde_json::to_vec_pretty(streams)?)
+}
+
+/// Writes `dir/file` readable by the owner only, replaced in one step.
+pub fn write_private(dir: &Path, file: &str, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let tmp = dir.join(format!("{FILE}.tmp"));
+    let tmp = dir.join(format!("{file}.tmp"));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -34,9 +39,9 @@ pub fn save(dir: &Path, streams: &BTreeMap<String, StreamConfig>) -> anyhow::Res
         options.mode(0o600);
     }
     let mut f = options.open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
-    f.write_all(&serde_json::to_vec_pretty(streams)?)?;
+    f.write_all(bytes)?;
     f.sync_all()?;
-    std::fs::rename(&tmp, dir.join(FILE))?;
+    std::fs::rename(&tmp, dir.join(file))?;
     Ok(())
 }
 
