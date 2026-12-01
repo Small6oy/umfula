@@ -28,6 +28,10 @@ pub struct Saved {
     /// Names given on the page to RTSP sources: host -> label.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Names given on the page to clients that just connect: address and
+    /// program (`ip\nuser agent`) -> label.
+    #[serde(default)]
+    pub client_labels: BTreeMap<String, String>,
     /// Streams known to show a discovered camera through another route
     /// (a restreamer): stream name -> camera instance name.
     #[serde(default)]
