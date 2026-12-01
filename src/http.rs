@@ -122,9 +122,9 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
 /// rates from two polls and `uptime_ms`.
 async fn streams(State(app): State<App>) -> impl IntoResponse {
     let all = app.hub.streams();
-    let (links, replaced, origins, labels) = {
+    let (links, replaced, origins, labels, client_labels) = {
         let saved = app.saved.lock().await;
-        (saved.links.clone(), saved.replaced.clone(), saved.origins.clone(), saved.labels.clone())
+        (saved.links.clone(), saved.replaced.clone(), saved.origins.clone(), saved.labels.clone(), saved.client_labels.clone())
     };
     let found = app.discovery.list();
     let can_edit = app.data_dir.is_some();
@@ -226,6 +226,7 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
         },
         "adopt_enabled": app.data_dir.is_some(),
         "labels": labels,
+        "client_labels": client_labels,
         "streams": list,
         "cameras": cameras,
         "outputs": app.clients.outputs_json(),
@@ -839,7 +840,12 @@ async fn edit_stream(
 
 #[derive(Deserialize)]
 struct LabelRequest {
+    #[serde(default)]
     host: String,
+    /// Set to name a connected client instead of a source: its address and
+    /// program, as `ip\nuser agent`.
+    #[serde(default)]
+    client: Option<String>,
     /// The name to show for this source, or null/empty to go back to its address.
     label: Option<String>,
 }
@@ -854,10 +860,17 @@ async fn set_label(State(app): State<App>, Json(req): Json<LabelRequest>) -> Res
     if label.is_some_and(|l| l.len() > 64 || l.chars().any(char::is_control)) {
         return error(StatusCode::BAD_REQUEST, "use a name of up to 64 characters");
     }
+    if req.client.as_ref().is_some_and(|k| k.is_empty() || k.len() > 200) {
+        return error(StatusCode::BAD_REQUEST, "not a client");
+    }
     let mut saved = app.saved.lock().await;
+    let (map, key) = match &req.client {
+        Some(k) => (&mut saved.client_labels, k.clone()),
+        None => (&mut saved.labels, req.host.clone()),
+    };
     match label {
-        Some(l) => saved.labels.insert(req.host.clone(), l.to_string()),
-        None => saved.labels.remove(&req.host),
+        Some(l) => map.insert(key, l.to_string()),
+        None => map.remove(&key),
     };
     saved.streams = app.hub.adopted();
     if let Err(e) = store::save(&dir, &saved) {
