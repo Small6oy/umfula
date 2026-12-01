@@ -129,6 +129,7 @@ A restreamer that re-encodes the video cannot be recognised this way. For those,
 
 Things to know:
 
+- **Discovery costs nothing while nobody is looking.** It serves only the status page and API, so it runs while they are in use and stops a minute after the last request: no mDNS thread, no ONVIF probes, no checks of the cameras' RTSP port. The cameras found so far are kept, so the page shows them at once when it is opened again. A browser tab in the background does not count as looking: the page stops asking while it is hidden.
 - mDNS only reaches the local network segment, and in Docker it needs host networking.
 - An adopted stream stores the camera's IP address. Give cameras a fixed address, or remove and adopt again after it changes.
 - `data_dir/adopted.json` holds camera passwords in plain text, readable by the service user only.
