@@ -39,6 +39,8 @@ pub struct App {
     /// What is saved in the data folder. Holding the lock also makes changes
     /// happen one at a time, so the file always matches the hub.
     pub saved: Arc<tokio::sync::Mutex<Saved>>,
+    /// WebRTC and ONVIF routes (need data_dir, like every added client).
+    pub outputs: Option<Arc<crate::outputs::Outputs>>,
 }
 
 /// How long sources are watched side by side to see whether they are the same.
@@ -49,6 +51,7 @@ const COMPARE_MIN_SHARED: usize = 5;
 const COMPARE_MAX_STREAMS: usize = 16;
 
 pub async fn serve(listen: String, app: App) -> anyhow::Result<()> {
+    let extra = app.outputs.clone().map(crate::outputs::router).unwrap_or_default();
     let router = Router::new()
         .route("/", get(|| async { Html(INDEX) }))
         .route(
@@ -68,12 +71,13 @@ pub async fn serve(listen: String, app: App) -> anyhow::Result<()> {
         .route("/api/clients", post(add_client))
         .route("/api/clients/{id}/qr.svg", get(client_qr))
         .route("/api/clients/{id}", delete(remove_client).patch(edit_client))
-        .with_state(app);
+        .with_state(app)
+        .merge(extra);
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .with_context(|| format!("HTTP: cannot listen on {listen}"))?;
     info!("HTTP listening on {listen}");
-    axum::serve(listener, router).await?;
+    axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }
 
