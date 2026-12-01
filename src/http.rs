@@ -64,6 +64,7 @@ pub async fn serve(listen: String, app: App) -> anyhow::Result<()> {
         .route("/api/labels", post(set_label))
 
         .route("/api/clients", post(add_client))
+        .route("/api/clients/{id}/qr.svg", get(client_qr))
         .route("/api/clients/{id}", delete(remove_client).patch(edit_client))
         .with_state(app);
     let listener = tokio::net::TcpListener::bind(&listen)
@@ -531,6 +532,18 @@ async fn add_client(State(app): State<App>, Json(req): Json<AddClientRequest>) -
     match app.clients.add(&req.name, &req.stream, &req.output, address, sub) {
         Ok(c) => Json(json!({ "added": c })).into_response(),
         Err(e) => error(StatusCode::CONFLICT, e),
+    }
+}
+
+/// The HomeKit pairing QR code: the same secret as the setup code the page
+/// already shows as text.
+async fn client_qr(State(app): State<App>, Path(id): Path<String>) -> Response {
+    match app.clients.homekit_qr(&id) {
+        Some(svg) => {
+            let headers = [(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "no-store")];
+            (headers, svg).into_response()
+        }
+        None => error(StatusCode::NOT_FOUND, "no HomeKit setup code for this client"),
     }
 }
 
