@@ -119,7 +119,10 @@ async fn main() -> anyhow::Result<()> {
     let outputs = cfg
         .data_dir
         .as_ref()
-        .map(|d| outputs::Outputs::new(hub.clone(), cfg.rtsp.shown_port(), Some(d.clone())));
+        .map(|d| {
+            let http_port = cfg.http.listen.rsplit(':').next().and_then(|p| p.parse().ok());
+            outputs::Outputs::new(hub.clone(), cfg.rtsp.shown_port(), http_port, Some(d.clone()))
+        });
     let clients = std::sync::Arc::new(clients::Clients::load(
         cfg.data_dir.as_deref(),
         cfg.data_dir.as_ref().map(|d| homekit::HomeKit::new(hub.clone(), Some(d.clone()))),

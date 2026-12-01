@@ -115,6 +115,9 @@ struct KeyCache {
     bytes: usize,
     /// False until a key frame arrives, and after the cache overflowed.
     valid: bool,
+    /// RTP time of the last video key frame, and the gap before it (90 kHz).
+    last_key: Option<u32>,
+    key_interval: Option<u32>,
 }
 
 /// A camera with a very long key-frame interval is not worth this much
@@ -143,6 +146,18 @@ impl KeyCache {
         }
         self.bytes += size;
         self.items.push(item.clone());
+    }
+
+    /// Notes a video key frame's time, for the key-frame interval.
+    fn note_key(&mut self, timestamp: u32) {
+        if let Some(last) = self.last_key {
+            let gap = timestamp.wrapping_sub(last);
+            // Over a minute (or a step back) is a source restart, not an interval.
+            if gap > 0 && gap <= 60 * 90_000 {
+                self.key_interval = Some(gap);
+            }
+        }
+        self.last_key = Some(timestamp);
     }
 
     fn clear(&mut self) {
@@ -204,6 +219,12 @@ impl StreamState {
         self.info.borrow().clone()
     }
 
+    /// The time between the last two video key frames, once seen.
+    pub fn key_interval(&self) -> Option<Duration> {
+        let ticks = self.key_cache.lock().unwrap().key_interval?;
+        Some(Duration::from_micros(ticks as u64 * 1_000_000 / 90_000))
+    }
+
     pub fn clients(&self) -> usize {
         self.subscribers.load(Ordering::Relaxed)
     }
@@ -233,6 +254,9 @@ impl StreamState {
     fn publish(&self, item: Item, video: bool) {
         let item = Arc::new(item);
         let mut cache = self.key_cache.lock().unwrap();
+        if video && let Item::Frame { key: true, timestamp, .. } = &*item {
+            cache.note_key(*timestamp);
+        }
         if self.cfg.key_frame_cache {
             cache.push(&item, video);
         }

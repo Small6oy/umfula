@@ -44,6 +44,8 @@ pub const HARDWARE_SCOPE: &str = "onvif://www.onvif.org/hardware/umfula";
 pub struct Onvif {
     hub: Arc<Hub>,
     rtsp_port: u16,
+    /// umfula's HTTP port, when snapshots can be taken (GetSnapshotUri).
+    snapshot_port: Option<u16>,
     data_dir: Option<PathBuf>,
     devices: Mutex<BTreeMap<String, Device>>,
     discovery: Mutex<Option<tokio::task::AbortHandle>>,
@@ -69,10 +71,11 @@ struct Login {
 pub struct Reply(pub u16, pub String);
 
 impl Onvif {
-    pub fn new(hub: Arc<Hub>, rtsp_port: u16, data_dir: Option<PathBuf>) -> Arc<Self> {
+    pub fn new(hub: Arc<Hub>, rtsp_port: u16, snapshot_port: Option<u16>, data_dir: Option<PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             hub,
             rtsp_port,
+            snapshot_port,
             data_dir,
             devices: Mutex::new(BTreeMap::new()),
             discovery: Mutex::new(None),
@@ -400,11 +403,13 @@ impl Ctx<'_> {
             ),
             "GetServiceCapabilities" => {
                 if self.media {
-                    "<trt:GetServiceCapabilitiesResponse><trt:Capabilities SnapshotUri=\"false\" Rotation=\"false\" OSD=\"false\">\
-                     <trt:ProfileCapabilities MaximumNumberOfProfiles=\"2\"/>\
-                     <trt:StreamingCapabilities RTPMulticast=\"false\" RTP_TCP=\"true\" RTP_RTSP_TCP=\"true\"/>\
-                     </trt:Capabilities></trt:GetServiceCapabilitiesResponse>"
-                        .to_string()
+                    format!(
+                        "<trt:GetServiceCapabilitiesResponse><trt:Capabilities SnapshotUri=\"{}\" Rotation=\"false\" OSD=\"false\">\
+                         <trt:ProfileCapabilities MaximumNumberOfProfiles=\"2\"/>\
+                         <trt:StreamingCapabilities RTPMulticast=\"false\" RTP_TCP=\"true\" RTP_RTSP_TCP=\"true\"/>\
+                         </trt:Capabilities></trt:GetServiceCapabilitiesResponse>",
+                        self.this.snapshot_port.is_some()
+                    )
                 } else {
                     "<tds:GetServiceCapabilitiesResponse><tds:Capabilities><tds:Network IPFilter=\"false\" ZeroConfiguration=\"false\"/>\
                      <tds:Security UsernameToken=\"true\"/><tds:System DiscoveryBye=\"true\"/></tds:Capabilities>\
@@ -459,6 +464,18 @@ impl Ctx<'_> {
                     xml(host),
                     self.this.rtsp_port,
                     xml(&p.stream)
+                )
+            }
+            "GetSnapshotUri" => {
+                let p = self.find(arg("ProfileToken"))?;
+                let port = self.this.snapshot_port?;
+                format!(
+                    "<trt:GetSnapshotUriResponse><trt:MediaUri><tt:Uri>http://{}:{}/snapshot/{}.jpg</tt:Uri>\
+                     <tt:InvalidAfterConnect>false</tt:InvalidAfterConnect><tt:InvalidAfterReboot>false</tt:InvalidAfterReboot>\
+                     <tt:Timeout>PT0S</tt:Timeout></trt:MediaUri></trt:GetSnapshotUriResponse>",
+                    xml(self.host_only()),
+                    port,
+                    xml(&url_path(&p.stream))
                 )
             }
             "GetVideoSources" => {
@@ -617,6 +634,16 @@ fn scope_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// A stream name as one URL path segment.
+pub(super) fn url_path(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn xml(s: &str) -> String {

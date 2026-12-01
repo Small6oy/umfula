@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{NAME}} · umfula</title>
+<link rel="icon" href="/logo.svg">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 14px system-ui, sans-serif; }
+  video { width: 100%; height: 100%; object-fit: contain; background: #000 center / contain no-repeat; display: block; }
+  #bar { position: fixed; left: 0; right: 0; top: 0; display: flex; gap: 10px; align-items: center; padding: 8px 12px;
+         background: linear-gradient(#000c, #0000); transition: opacity .4s; }
+  body.quiet #bar { opacity: 0; }
+  #bar b { font-weight: 600; }
+  #state { color: #9a9a9a; flex: 1; }
+  #state.err { color: #ff8a80; }
+  button { background: #ffffff1f; color: #eee; border: 1px solid #ffffff33; border-radius: 6px; padding: 4px 10px; font: inherit; cursor: pointer; }
+  button:hover { background: #ffffff33; }
+</style>
+</head>
+<body>
+<video id="v" autoplay muted playsinline poster="{{POSTER}}"></video>
+<div id="bar"><b>{{NAME}}</b><span id="state">Loading…</span><button id="live" hidden>Go live</button><button id="sound">Sound on</button><button id="again" hidden>Try again</button></div>
+<script src="/hls.light.min.js"></script>
+<script>
+const src = '/hls/{{ID}}/index.m3u8';
+const v = document.getElementById('v'), state = document.getElementById('state');
+const sound = document.getElementById('sound'), again = document.getElementById('again'), live = document.getElementById('live');
+let hls = null, quietTimer = null;
+
+function say(text, err) { state.textContent = text; state.className = err ? 'err' : ''; }
+function wake() { document.body.classList.remove('quiet'); clearTimeout(quietTimer); quietTimer = setTimeout(() => document.body.classList.add('quiet'), 3000); }
+document.addEventListener('mousemove', wake); document.addEventListener('touchstart', wake);
+
+function behind() {
+  if (hls && hls.latency) return hls.latency;
+  const r = v.seekable; return r.length ? r.end(r.length - 1) - v.currentTime : 0;
+}
+setInterval(() => {
+  if (v.paused || v.readyState < 3) return;
+  const b = behind();
+  say(b ? 'Live · ' + b.toFixed(1) + ' s behind' : 'Live');
+  live.hidden = b < 6;
+}, 1000);
+
+function start() {
+  again.hidden = true; say('Loading…');
+  if (hls) { hls.destroy(); hls = null; }
+  if (window.Hls && Hls.isSupported()) {
+    hls = new Hls({ lowLatencyMode: true, backBufferLength: 30, liveSyncDurationCount: 1, maxLiveSyncPlaybackRate: 1.5 });
+    hls.on(Hls.Events.ERROR, (_, d) => {
+      if (!d.fatal) return;
+      say('Stopped: ' + (d.response && d.response.text ? d.response.text : d.details), true);
+      again.hidden = false;
+    });
+    hls.loadSource(src);
+    hls.attachMedia(v);
+  } else if (v.canPlayType('application/vnd.apple.mpegurl')) {
+    v.src = src;
+  } else {
+    say('This browser cannot play HLS', true);
+  }
+}
+
+v.addEventListener('playing', () => { say('Live'); wake(); });
+v.addEventListener('error', () => { say('Stopped: the stream could not be played', true); again.hidden = false; });
+sound.onclick = () => { v.muted = !v.muted; sound.textContent = v.muted ? 'Sound on' : 'Sound off'; v.play(); };
+live.onclick = () => { if (hls && hls.liveSyncPosition) v.currentTime = hls.liveSyncPosition; else if (v.seekable.length) v.currentTime = v.seekable.end(v.seekable.length - 1) - 1; };
+again.onclick = start;
+start();
+</script>
+</body>
+</html>

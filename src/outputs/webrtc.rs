@@ -29,6 +29,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info};
 
 use crate::clients::ClientConfig;
+use super::video::{self, Timeline, param_sets};
 use crate::hub::{Codec, Hub, Item, StreamInfo, Subscription, Track};
 
 /// A viewer that has not connected by then is given up.
@@ -249,82 +250,10 @@ impl Plan {
     }
 }
 
-/// SPS/PPS (and VPS) from the SDP, as NAL units.
-fn param_sets(t: &Track) -> Vec<Vec<u8>> {
-    use base64::Engine;
-    let Some(fmtp) = t.fmtp.as_deref() else { return Vec::new() };
-    let keys: &[&str] = match t.codec {
-        Codec::H264 => &["sprop-parameter-sets"],
-        _ => &["sprop-vps", "sprop-sps", "sprop-pps"],
-    };
-    let mut out = Vec::new();
-    for key in keys {
-        for part in fmtp.split(';') {
-            let Some((k, v)) = part.trim().split_once('=') else { continue };
-            if !k.trim().eq_ignore_ascii_case(key) {
-                continue;
-            }
-            for b64 in v.trim().split(',') {
-                if let Ok(nal) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-                    out.push(nal);
-                }
-            }
-        }
-    }
-    out
-}
-
-fn nal_type(codec: Codec, nal: &[u8]) -> u8 {
-    match (codec, nal.first()) {
-        (Codec::H264, Some(b)) => b & 0x1f,
-        (_, Some(b)) => (b >> 1) & 0x3f,
-        _ => 0,
-    }
-}
-
 /// A frame as Annex-B, with the parameter sets in front of a key frame
 /// that came without them.
 fn annex_b(plan: &Plan, data: &[u8], key: bool) -> Vec<u8> {
-    let nals = crate::rtp::nal_units(data);
-    let mut out = Vec::with_capacity(data.len() + 64);
-    let sps = if plan.video.codec == Codec::H264 { 7 } else { 33 };
-    if key && !nals.iter().any(|n| nal_type(plan.video.codec, n) == sps) {
-        for p in &plan.params {
-            out.extend_from_slice(&[0, 0, 0, 1]);
-            out.extend_from_slice(p);
-        }
-    }
-    for nal in nals {
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(nal);
-    }
-    out
-}
-
-/// A track's RTP time as an ever-growing count from the first frame.
-#[derive(Default)]
-struct Timeline {
-    last: Option<u32>,
-    ext: u64,
-    start: Option<Instant>,
-}
-
-impl Timeline {
-    /// The real time of a mapped frame: arrival of the first frame plus
-    /// the media time since.
-    fn wall(&mut self, t: u64, rate: u64) -> Instant {
-        *self.start.get_or_insert_with(Instant::now) + Duration::from_micros(t * 1_000_000 / rate)
-    }
-
-    fn map(&mut self, ts: u32) -> u64 {
-        if let Some(last) = self.last {
-            let step = ts.wrapping_sub(last) as i32;
-            // A step back (rare: reordered audio) keeps the time where it is.
-            self.ext = self.ext.saturating_add_signed(step.max(0) as i64);
-        }
-        self.last = Some(ts);
-        self.ext
-    }
+    video::annex_b(plan.video.codec, &plan.params, data, key)
 }
 
 /// One viewer: drives the WebRTC state machine, and once connected sends the
@@ -567,13 +496,5 @@ mod tests {
         assert_eq!(m.len(), 2);
         assert_eq!((m[0].0, m[0].1), (Mid::from("0"), MediaKind::Video));
         assert_eq!((m[1].0, m[1].1), (Mid::from("a2"), MediaKind::Audio));
-    }
-
-    #[test]
-    fn timeline_wraps() {
-        let mut t = Timeline::default();
-        assert_eq!(t.map(u32::MAX - 10), 0);
-        assert_eq!(t.map(5), 16);
-        assert_eq!(t.map(3), 16, "a step back holds");
     }
 }

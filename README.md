@@ -6,7 +6,7 @@ A small RTSP restreamer written in Rust. It connects to each camera once and ser
 
 *umfula* is isiNdebele for "river": one source, many channels.
 
-> **Status: early (0.8).** It relays H.264, H.265 and common audio over RTSP, finds Thingino cameras on the network, and shows a live map of cameras and clients. It does no WebRTC, HLS, recording or transcoding yet. See [Limits](#limits) and [Roadmap](#roadmap).
+> **Status: early (0.11).** It relays H.264, H.265 and common audio over RTSP, and on to WebRTC, HLS, ONVIF, HomeKit and Matter clients; it takes JPEG snapshots of any stream, finds Thingino cameras on the network, and shows a live map of cameras and clients. It does no recording or transcoding. See [Limits](#limits) and [Roadmap](#roadmap).
 
 ## What it does
 
@@ -146,6 +146,7 @@ Turn discovery off with `[discovery] enabled = false`, or only the ONVIF part wi
 | RTSP | Available. Gives the play URL; served by the built-in RTSP server. |
 | Apple HomeKit | Available. The stream becomes a camera in Apple Home: the page shows a setup code to enter in the Home app. Live view only for now: video passes through as the camera sends it (H.264; no sound, no re-encoding). Optionally a smaller stream of the same camera for phones and remote viewing. |
 | WebRTC (browser) | Available. A live view page (`/play/<id>`) for any browser, and a WHEP endpoint (`/whep/<id>`, RFC 9725) for WHEP players. Video as the camera sends it (H.264 everywhere; H.265 where the browser can decode it); sound only when the camera sends G.711 or Opus. |
+| HLS (browser, iPhone, TV) | Available. A player page (`/hls/<id>`) and a Low-Latency HLS playlist (`/hls/<id>/index.m3u8`) over plain HTTP, for Safari, Apple TV, VLC, hls.js or any HLS player, and for browsers that cannot get UDP through to umfula. H.264 only; sound when the camera sends AAC. |
 | ONVIF camera | Available. The stream becomes an ONVIF Profile S camera with its own port and login, found by ONVIF discovery: for NVRs that add cameras over ONVIF (UniFi Protect, Home Assistant, Synology, Blue Iris). Optionally a smaller stream as the second profile. |
 | Matter | Available. The stream becomes a Matter 1.5 camera: the page shows a QR code and a manual pairing code. Live view over WebRTC and snapshots; video passes through as the camera sends it (H.264; no sound yet). Controllers: Home Assistant 2026.11+ (with the matter.js Matter Server), SmartThings; Apple, Google and Alexa have no Matter camera support yet. |
 
@@ -153,7 +154,7 @@ Turn discovery off with `[discovery] enabled = false`, or only the ONVIF part wi
 
 Each Matter client runs its own Matter SDK camera program (`chip-camera-app`, built from `connectors/matter/`; about 9 MB), with its own Matter port from 5560 up and its state in `data_dir/clients/<id>/`. Removing the client removes the camera from every controller. It uses the SDK's test vendor ID and certificates: the controller has to accept development devices (the Matter Server's `--enable-test-net-dcl`).
 
-WebRTC and ONVIF run inside umfula, under the same rule. A WebRTC client is only a page until someone opens it; each viewer then gets one task and one UDP socket, and the stream is subscribed only once the browser has connected. Both end when the page closes. An ONVIF client opens its own HTTP port while it exists; ONVIF discovery answers (UDP 3702) only while at least one ONVIF client exists.
+WebRTC, HLS and ONVIF run inside umfula, under the same rule. A WebRTC client is only a page until someone opens it; each viewer then gets one task and one UDP socket, and the stream is subscribed only once the browser has connected. Both end when the page closes. An HLS client starts one muxer on the first request, shared by everyone watching it, and stops it 30 s after the last request. An ONVIF client opens its own HTTP port while it exists; ONVIF discovery answers (UDP 3702) only while at least one ONVIF client exists.
 
 WebRTC details:
 
@@ -163,12 +164,25 @@ WebRTC details:
 - AAC and L16 sound is left out (browsers cannot play it over WebRTC); that needs re-encoding, which is not built yet.
 - At most 8 viewers per WebRTC client.
 
+HLS details:
+
+- Segments are fragmented MP4 that start at the camera's key frames, so a segment is one group of pictures and the target duration follows the camera's key-frame interval (a camera that sends a key frame every 2 s gives 2 s segments; past 12 s a segment is cut without one). Each segment is split into parts of about half a second (LL-HLS, with blocking playlist reloads and preload hints).
+- Players that support LL-HLS (hls.js, which the page uses, and Safari) stay one to three seconds behind live; others play whole segments and run further behind. The first playlist waits for one whole segment, so a new viewer starts within one key-frame interval, sooner with the key-frame cache.
+- Video must be H.264 (H.265 HLS is not built yet). AAC sound (what Thingino cameras send) is included; other audio is left out.
+- The page shows a snapshot while the video loads, offers sound on/off, and jumps back to live when it falls behind.
+
+Snapshots:
+
+- `GET /snapshot/<stream>.jpg` returns a JPEG of the stream now; `?width=640` scales it down (the height follows), `?quality=1..100` (default 70). Any stream, no client needed. The stream's panel on the page has a **Take a snapshot** button.
+- umfula does not decode video itself: each snapshot runs `umfula-snap` once (`connectors/snap/`, Rust; only the decoding is FFmpeg's libavcodec). It decodes the frames since the last key frame from the key-frame cache and returns the newest picture, so it is current even with long key-frame intervals. About 0.1 to 0.3 s for a 640-wide picture, 0.4 s for a full 1440p one. A picture is reused for 2 s, and requests at the same time share one decode, so nothing runs between requests.
+- ONVIF clients hand these out through GetSnapshotUri.
+
 ONVIF details:
 
 - Each ONVIF client gets its own port, starting at 8600 and kept across restarts, because NVRs only ask for a camera's address and port. The services are at the standard paths (`/onvif/device_service`, `/onvif/media_service`).
 - The login (user `umfula`, a random password) is shown on the client's panel and checked with WS-UsernameToken. It is saved in `data_dir/clients/<id>/onvif.json` and deleted with the client.
 - GetStreamUri gives umfula's RTSP play URL, so the NVR then plays RTSP like any other client (and shows on the map as one).
-- Supported: device information, capabilities, services, scopes, network interfaces (a made-up but stable MAC, which some NVRs use as the camera's id), profiles, stream URIs. Not supported: snapshots, PTZ, imaging, events, Media2.
+- Supported: device information, capabilities, services, scopes, network interfaces (a made-up but stable MAC, which some NVRs use as the camera's id), profiles, stream URIs, snapshot URIs (umfula's `/snapshot/<stream>.jpg` on its HTTP port). Not supported: PTZ, imaging, events, Media2.
 - Every device has the scope `onvif://www.onvif.org/hardware/umfula`, so umfula's own ONVIF camera discovery skips it.
 
 HomeKit details:
@@ -246,17 +260,17 @@ Sources and clients can be changed from their details panel. What a form offers 
 
 - **No authentication on the server side.** Anyone who can reach the RTSP port can play every stream, and anyone who can reach the status page can adopt or remove cameras. Run it on a trusted network only.
 - **TCP only towards clients.** A client that asks for UDP gets `461 Unsupported Transport`; ffmpeg and most players then retry over TCP if allowed to.
-- **RTSP, WebRTC (LAN), ONVIF, HomeKit and Matter out.** No HLS, RTMP or SRT. WebRTC has no STUN/TURN, so it needs UDP to umfula (LAN or VPN).
+- **RTSP, WebRTC (LAN), HLS, ONVIF, HomeKit and Matter out.** No RTMP or SRT. WebRTC has no STUN/TURN, so it needs UDP to umfula (LAN or VPN); HLS works without. HLS is H.264 only.
 - **No back channel** (two-way audio) and no ONVIF metadata tracks.
 
 ## Roadmap
 
 umfula is a restreamer, not an NVR: it will not record or keep footage. Point an NVR at it for that.
 
-1. Server-side authentication.
+1. Server-side authentication: a login for RTSP (and RTSPS), to come with moving the cameras onto their own network.
 2. UDP towards clients.
 3. Re-encoding per client (sound for WebRTC and HomeKit, H.265 to H.264, size caps), running only while a client that asked for it is receiving.
-4. ONVIF snapshots (needs a decoder) and HLS for players that have neither RTSP nor WebRTC.
+4. H.265 for HLS; snapshots for HomeKit (rhkd fetching `/snapshot/`).
 
 ## How it is built
 

@@ -6,3 +6,4 @@
 /.env
 /connectors/bin/*
 !/connectors/bin/.gitkeep
+/connectors/snap/target
