@@ -1,6 +1,7 @@
 //! umfula: a small RTSP restreamer. It pulls camera streams once and serves
 //! them to any number of RTSP clients.
 
+mod clients;
 mod config;
 mod discovery;
 mod http;
@@ -108,12 +109,17 @@ async fn main() -> anyhow::Result<()> {
         info!("{} adopted stream(s) from the data folder", adopted.len());
     }
     let hub = hub::Hub::start(&cfg, &adopted);
+    let clients = std::sync::Arc::new(clients::Clients::load(cfg.data_dir.as_deref())?);
+    if !clients.list().is_empty() {
+        info!("{} added client(s) from the data folder", clients.list().len());
+    }
     let rtsp = tokio::spawn(rtsp::serve(cfg.rtsp.clone(), hub.clone()));
     let http = if cfg.http.listen.is_empty() {
         tokio::spawn(std::future::pending())
     } else {
         let app = http::App {
             hub: hub.clone(),
+            clients,
             discovery: discovery::Discovery::start(cfg.discovery.enabled),
             rtsp_port: cfg.rtsp.shown_port(),
             data_dir: cfg.data_dir.clone(),
