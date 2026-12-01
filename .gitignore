@@ -1,0 +1,5 @@
+/target
+/umfula.toml
+/deploy/
+*.mkv
+*.mp4

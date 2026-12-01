@@ -1,0 +1,23 @@
+# umfula configuration. Copy to umfula.toml and edit.
+
+[rtsp]
+listen = "0.0.0.0:8554"
+# A client that accepts no data for this long is dropped.
+write_timeout_secs = 10
+
+[http]
+# Status page and JSON API. Set to "" to turn it off.
+listen = "0.0.0.0:8555"
+
+# One table per stream. Clients play rtsp://<this host>:8554/<name>.
+[streams.front-door]
+source = "rtsp://user:password@192.0.2.10:554/ch0"
+
+[streams.front-door-sub]
+source = "rtsp://user:password@192.0.2.10:554/ch1"
+# Every setting below is optional; these are the defaults.
+on_demand = true      # connect to the camera only while someone is watching
+idle_secs = 15        # how long to stay connected after the last client left
+transport = "tcp"     # "tcp" or "udp" towards the camera
+stall_secs = 10       # reconnect when the camera sends nothing for this long
+queue_frames = 256    # per-client buffer before a slow client loses frames

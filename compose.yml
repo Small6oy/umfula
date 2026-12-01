@@ -1,0 +1,15 @@
+# docker compose up -d --build
+# Put your streams in ./umfula.toml first (see umfula.example.toml).
+services:
+  umfula:
+    build: .
+    image: umfula:local
+    container_name: umfula
+    restart: unless-stopped
+    ports:
+      - "${UMFULA_RTSP_PORT:-8554}:8554"   # RTSP
+      - "${UMFULA_HTTP_PORT:-8555}:8555"   # status page + JSON API
+    volumes:
+      - ./umfula.toml:/config/umfula.toml:ro
+    environment:
+      UMFULA_LOG: info
