@@ -240,7 +240,7 @@ impl HomeKit {
             allowed.push(sub.clone());
             rings.push_str(&format!(",sub={sub}"));
         }
-        let media = tokio::spawn(crate::media::serve(listener, self.hub.clone(), allowed, label.to_string()));
+        let media = tokio::spawn(crate::media::serve(listener, self.hub.clone(), allowed, label.to_string(), None));
         let _media = AbortOnDrop(media);
 
         let mut child = Command::new(self.bin_dir.join("rhkd"))

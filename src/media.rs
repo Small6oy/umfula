@@ -5,10 +5,14 @@
 //!
 //! - connector: `OPEN <stream>\n`, umfula answers INFO (or END);
 //! - connector: `PLAY\n` / `STOP\n` start and stop frames;
+//! - connector: `SNAP <width> <quality>\n` asks for one JPEG of the stream
+//!   now (width 0 = the camera's size, quality 1-100); umfula answers
+//!   PICTURE or NOPICTURE and the connection stays usable;
 //! - umfula: messages of a 16-byte header (type u8, flags u8, 0 u16,
 //!   length u32 BE, timestamp in µs i64 BE) and a payload.
 //!   Type 1 INFO `codec=h264 width=W height=H\n`, 2 FRAME (Annex-B access
-//!   unit, flags bit 0 = key frame), 3 END (reason text).
+//!   unit, flags bit 0 = key frame), 3 END (reason text), 4 PICTURE (a
+//!   JPEG), 5 NOPICTURE (reason text).
 //!
 //! OPEN does not hold the stream: umfula answers from what it knows, and only
 //! asks the source when it has never seen it. The stream is subscribed only
@@ -24,22 +28,26 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info};
 
 use crate::hub::{Codec, Hub, Item, StreamInfo, Subscription};
+use crate::outputs::snapshot::Snapshots;
 
 const INFO: u8 = 1;
 const FRAME: u8 = 2;
 const END: u8 = 3;
+const PICTURE: u8 = 4;
+const NOPICTURE: u8 = 5;
 
 /// Serves one connector. `allowed` are the streams it may open; `label` is
-/// how its subscriptions appear on the status page.
-pub async fn serve(listener: UnixListener, hub: Arc<Hub>, allowed: Vec<String>, label: String) {
+/// how its subscriptions appear on the status page. `snapshots` answers
+/// SNAP (None: SNAP gets NOPICTURE).
+pub async fn serve(listener: UnixListener, hub: Arc<Hub>, allowed: Vec<String>, label: String, snapshots: Option<Arc<Snapshots>>) {
     loop {
         let Ok((conn, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
-        let (hub, allowed, label) = (hub.clone(), allowed.clone(), label.clone());
+        let (hub, allowed, label, snapshots) = (hub.clone(), allowed.clone(), label.clone(), snapshots.clone());
         tokio::spawn(async move {
-            if let Err(e) = handle(conn, &hub, &allowed, &label).await {
+            if let Err(e) = handle(conn, &hub, &allowed, &label, snapshots.as_deref()).await {
                 debug!(client = %label, "media connection ended: {e}");
             }
         });
@@ -81,7 +89,7 @@ fn describe(info: &StreamInfo) -> Option<(usize, String)> {
     Some((i, format!("codec={codec} width={w} height={h}\n")))
 }
 
-async fn handle(conn: UnixStream, hub: &Hub, allowed: &[String], label: &str) -> std::io::Result<()> {
+async fn handle(conn: UnixStream, hub: &Hub, allowed: &[String], label: &str, snapshots: Option<&Snapshots>) -> std::io::Result<()> {
     let (rd, mut wr) = conn.into_split();
     let mut lines = BufReader::new(rd).lines();
     let Some(first) = lines.next_line().await? else { return Ok(()) };
@@ -138,6 +146,16 @@ async fn handle(conn: UnixStream, hub: &Hub, allowed: &[String], label: &str) ->
                         info!(client = %label, stream = %name, "connector stopped watching");
                     }
                 }
+                Some(cmd) if cmd.starts_with("SNAP") => {
+                    let (width, quality) = snap_args(cmd);
+                    match snapshots {
+                        Some(s) => match s.get(name, width, quality).await {
+                            Ok(jpeg) => send(&mut wr, PICTURE, 0, 0, &jpeg).await?,
+                            Err(e) => send(&mut wr, NOPICTURE, 0, 0, e.1.as_bytes()).await?,
+                        },
+                        None => send(&mut wr, NOPICTURE, 0, 0, b"snapshots are not available").await?,
+                    }
+                }
                 Some(_) => {}
             },
             item = next => match item {
@@ -156,6 +174,14 @@ async fn handle(conn: UnixStream, hub: &Hub, allowed: &[String], label: &str) ->
             },
         }
     }
+}
+
+/// `SNAP <width> <quality>`: width 0 (the camera's size) and quality 70 unless given.
+fn snap_args(cmd: &str) -> (u32, u8) {
+    let mut it = cmd.split_whitespace().skip(1);
+    let width = it.next().and_then(|w| w.parse().ok()).unwrap_or(0u32).min(8192);
+    let quality = it.next().and_then(|q| q.parse().ok()).unwrap_or(70u8).clamp(1, 100);
+    (width, quality)
 }
 
 /// Sends one hub item to the connector if it is a frame of the video track.
@@ -229,6 +255,14 @@ mod tests {
         assert_eq!(c.map(start.wrapping_add(9000)), t0 + 100_000, "wraps past u32::MAX");
         assert_eq!(c.map(start.wrapping_add(18000)), t0 + 200_000);
         assert_eq!(c.map(start.wrapping_add(9000)), t0 + 100_000, "a late frame maps back");
+    }
+
+    #[test]
+    fn snap_arguments() {
+        assert_eq!(snap_args("SNAP"), (0, 70));
+        assert_eq!(snap_args("SNAP 640 55"), (640, 55));
+        assert_eq!(snap_args("SNAP 99999 0"), (8192, 1));
+        assert_eq!(snap_args("SNAP x y"), (0, 70));
     }
 
     #[test]

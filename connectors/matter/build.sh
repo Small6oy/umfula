@@ -16,7 +16,7 @@ docker run --rm --cpus "${BUILD_CPUS:-3}" -v "$chip:/chip" -v matter-pw-env:/chi
 	ghcr.io/project-chip/chip-build:222 bash -c '
 	set -e
 	apt-get update -qq >/dev/null 2>&1
-	apt-get install -y -qq --no-install-recommends libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+	apt-get install -y -qq --no-install-recommends \
 		libavcodec-dev libavformat-dev libavutil-dev libcurl4-openssl-dev >/dev/null 2>&1
 	git config --global --add safe.directory "*"
 	source scripts/activate.sh >/tmp/activate.log 2>&1 || source scripts/bootstrap.sh >/tmp/activate.log 2>&1

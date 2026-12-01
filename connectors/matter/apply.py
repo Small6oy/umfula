@@ -51,7 +51,7 @@ edit("examples/camera-app/linux/include/camera-device.h", [
 
 cpp = "examples/camera-app/linux/src/camera-device.cpp"
 edit(cpp, [
-    ('#include <gst/app/gstappsink.h>', '#include <condition_variable>\n#include <gst/app/gstappsink.h>\n#include <gst/app/gstappsrc.h> // UMFULA'),
+    ('#include <gst/app/gstappsink.h>', '#include <condition_variable>\n#include <gst/app/gstappsink.h> // UMFULA'),
     # snapshots
     ('''                                          const VideoResolutionStruct & resolution, ImageSnapshot & outImageSnapshot)
 {
@@ -202,117 +202,84 @@ edit(cpp, [
 '''),
 ], marker="UMFULA-SNAPSTREAM")
 
-# The snapshot helper goes at the end of the file.
+# Snapshots (UMFULA-SNAPSOCK): umfula makes the JPEG (SNAP on the media socket, the same decoder as its /snapshot
+# page), so this program decodes nothing. Replaces the older GStreamer helper in a tree that has it; the helpers
+# appended after it are added again further down.
 p = chip / cpp
 s = p.read_text()
-if "UmfulaDecodeToJpeg" not in s:
-    if "CameraDevice::UmfulaCaptureSnapshot" in s:  # older version of the helper: replace it
-        s = s[: s.index("\n// UMFULA: a snapshot under umfula.")] + "\n"
-    s += '''
-// UMFULA: decodes one H.264 key frame (Annex-B, with SPS/PPS) and encodes it as JPEG at w x h (letterboxed).
+s = s.replace("#include <gst/app/gstappsrc.h> // UMFULA\n", "")
+if "UMFULA-SNAPSOCK" not in s:
+    for older in ("\n// UMFULA: decodes one H.264 key frame", "\n// UMFULA: a snapshot under umfula."):
+        if older in s:
+            s = s[: s.index(older)] + "\n"
+            break
+    s += """
+// UMFULA-SNAPSOCK: a snapshot under umfula. umfula decodes the newest picture of the camera's stream (sub when
+// mapped, as it is smaller) and sends a JPEG at the requested width, keeping the camera's aspect. Matter caps a
+// snapshot at about 62 KiB, so the quality goes down until it fits. Runs only when a controller asks.
 static constexpr size_t kUmfulaMaxSnapshotBytes = 60000;
-static bool UmfulaDecodeToJpeg(const std::vector<uint8_t> & key, uint16_t w, uint16_t h, int quality, std::vector<uint8_t> & out)
-{
-    std::string desc = "appsrc name=src caps=video/x-h264,stream-format=byte-stream,alignment=au ! avdec_h264 ! videoconvert ! "
-                       "videoscale add-borders=true ! video/x-raw,width=" +
-        std::to_string(w) + ",height=" + std::to_string(h) + " ! jpegenc quality=" + std::to_string(quality) +
-        " ! appsink name=sink sync=false";
-    GError * err          = nullptr;
-    GstElement * pipeline = gst_parse_launch(desc.c_str(), &err);
-    if (pipeline == nullptr)
-    {
-        ChipLogError(Camera, "umfula snapshot pipeline: %s", err ? err->message : "unknown");
-        if (err)
-            g_error_free(err);
-        return false;
-    }
-    GstElement * appsrc  = gst_bin_get_by_name(GST_BIN(pipeline), "src");
-    GstElement * appsink = gst_bin_get_by_name(GST_BIN(pipeline), "sink");
-    gst_element_set_state(pipeline, GST_STATE_PLAYING);
-    GstBuffer * buf = gst_buffer_new_allocate(nullptr, key.size(), nullptr);
-    gst_buffer_fill(buf, 0, key.data(), key.size());
-    gst_app_src_push_buffer(GST_APP_SRC(appsrc), buf); // takes the buffer
-    gst_app_src_end_of_stream(GST_APP_SRC(appsrc));
-    GstSample * sample = gst_app_sink_try_pull_sample(GST_APP_SINK(appsink), 5 * GST_SECOND);
-    bool ok            = false;
-    if (sample != nullptr)
-    {
-        GstBuffer * jpeg = gst_sample_get_buffer(sample);
-        GstMapInfo map;
-        if (jpeg != nullptr && gst_buffer_map(jpeg, &map, GST_MAP_READ))
-        {
-            out.assign(map.data, map.data + map.size);
-            gst_buffer_unmap(jpeg, &map);
-            ok = true;
-        }
-        gst_sample_unref(sample);
-    }
-    else
-    {
-        ChipLogError(Camera, "umfula snapshot: no JPEG from the decoder");
-    }
-    gst_element_set_state(pipeline, GST_STATE_NULL);
-    gst_object_unref(appsrc);
-    gst_object_unref(appsink);
-    gst_object_unref(pipeline);
-    return ok;
-}
-
-// UMFULA: a snapshot under umfula. Takes the next key frame of the camera's stream (sub when mapped, as it is
-// smaller) and decodes it to JPEG at the requested size. Runs only when a controller asks for a snapshot.
 CameraError CameraDevice::UmfulaCaptureSnapshot(const VideoResolutionStruct & resolution, ImageSnapshot & outImageSnapshot)
 {
-    std::mutex m;
-    std::condition_variable cv;
-    std::vector<uint8_t> key;
-    {
-        UmfulaVideoSource source;
-        const char * ring = UmfulaVideoSource::StreamFor("sub").empty() ? "main" : "sub";
-        if (!source.Start(ring, [&](const uint8_t * data, size_t size, int64_t, bool isKey) {
-                std::lock_guard<std::mutex> lock(m);
-                if (isKey && key.empty())
-                {
-                    key.assign(data, data + size);
-                    cv.notify_all();
-                }
-            }))
-        {
-            return CameraError::ERROR_CAPTURE_SNAPSHOT_FAILED;
-        }
-        std::unique_lock<std::mutex> lock(m);
-        cv.wait_for(lock, std::chrono::seconds(6), [&] { return !key.empty(); });
-    } // the source stops here
-    if (key.empty())
-    {
-        ChipLogError(Camera, "umfula snapshot: no key frame within 6 s");
-        return CameraError::ERROR_CAPTURE_SNAPSHOT_FAILED;
-    }
-
-    uint16_t w = resolution.width ? resolution.width : 640, h = resolution.height ? resolution.height : 360;
-    // Matter caps a snapshot at about 62 KiB; lower the JPEG quality until the picture fits.
-    CameraError result = CameraError::ERROR_CAPTURE_SNAPSHOT_FAILED;
-    for (int quality : { 85, 70, 55, 40, 25 })
+    const char * ring = UmfulaVideoSource::StreamFor("sub").empty() ? "main" : "sub";
+    uint32_t width    = resolution.width ? resolution.width : 640;
+    for (int quality : { 80, 65, 50, 35, 20 })
     {
         std::vector<uint8_t> jpeg;
-        if (!UmfulaDecodeToJpeg(key, w, h, quality, jpeg))
+        std::string why;
+        if (!UmfulaVideoSource::Snapshot(ring, width, quality, jpeg, why))
         {
-            break;
+            ChipLogError(Camera, "umfula snapshot: %s", why.c_str());
+            return CameraError::ERROR_CAPTURE_SNAPSHOT_FAILED;
         }
-        if (jpeg.size() <= kUmfulaMaxSnapshotBytes || quality == 25)
+        if (jpeg.size() <= kUmfulaMaxSnapshotBytes || quality == 20)
         {
+            uint16_t w = 0, h = 0;
+            if (!UmfulaVideoSource::JpegSize(jpeg, w, h))
+            {
+                w = static_cast<uint16_t>(width);
+                h = resolution.height;
+            }
             ChipLogProgress(Camera, "umfula snapshot: %u bytes, %ux%u, quality %d", static_cast<unsigned>(jpeg.size()), w, h,
                             quality);
             outImageSnapshot.data       = std::move(jpeg);
             outImageSnapshot.imageRes   = { w, h };
             outImageSnapshot.imageCodec = ImageCodecEnum::kJpeg;
-            result                      = CameraError::SUCCESS;
-            break;
+            return CameraError::SUCCESS;
         }
     }
-    return result;
+    return CameraError::ERROR_CAPTURE_SNAPSHOT_FAILED;
 }
-'''
+"""
     p.write_text(s)
+
+# No GStreamer (UMFULA-GSTOFF): nothing in this program uses it under umfula, so it compiles against gst-off/, a
+# stand-in for the few GStreamer declarations the stock code needs, where nothing can be created. The program does
+# not link libgstreamer and umfula's image does not carry it.
+gstoff = app / "third_party/gst-off"
+if gstoff.exists():
+    shutil.rmtree(gstoff)
+shutil.copytree(src / "gst-off", gstoff)
+edit("examples/camera-app/linux/BUILD.gn", [
+    ('''pkg_config("gstreamer") {
+  packages = [
+    "gstreamer-1.0",
+    "gstreamer-app-1.0",
+    "gstreamer-video-1.0",
+    "gobject-2.0",
+  ]
+}''', '''# UMFULA-GSTOFF: GLib only; GStreamer is the gst-off stand-in.
+pkg_config("gstreamer") {
+  packages = [ "gobject-2.0" ]
+}
+
+config("gst_off") {
+  include_dirs = [ "${chip_root}/examples/camera-app/linux/third_party/gst-off" ]
+}'''),
+    ('''  configs += [ ":gstreamer" ]''', '''  configs += [
+    ":gst_off",
+    ":gstreamer",
+  ]'''),
+], marker="UMFULA-GSTOFF")
 
 # Video only while somebody watches. The SDK starts a video stream when a controller allocates it and stops it only
 # on deallocation; Home Assistant keeps its allocation, so the camera would pull from umfula around the clock. Under

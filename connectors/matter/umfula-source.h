@@ -8,6 +8,7 @@
  *   app -> "PLAY\n" / "STOP\n"     frames start / stop
  *   umfula -> 16-byte header (u8 type, u8 flags, u16 0, u32 length BE, i64 timestamp_us BE) + payload;
  *             type 2 FRAME = Annex-B access unit (flags bit 0 = key frame), 3 END = stream gone.
+ *   app -> "SNAP <width> <quality>\n"   umfula -> 4 PICTURE (a JPEG of the stream now) or 5 NOPICTURE (reason)
  *
  * Environment: UMFULA_SOCK (socket path), UMFULA_RINGS ("main=<stream>[,sub=<stream>]").
  * A started source holds the stream open but asks for frames (PLAY) only while SetPlaying(true): the camera-app
@@ -25,6 +26,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace Camera {
 
@@ -40,6 +42,11 @@ public:
     static std::string StreamFor(const char * ring);
     // Asks umfula for a stream's codec and size without playing it.
     static bool Describe(const char * ring, std::string & codec, uint16_t & width, uint16_t & height);
+    // Asks umfula for one JPEG of a ring's stream (umfula decodes; width 0 keeps the camera's size, the aspect is
+    // kept). On failure `why` says why.
+    static bool Snapshot(const char * ring, uint32_t width, int quality, std::vector<uint8_t> & jpeg, std::string & why);
+    // The size in a JPEG's frame header.
+    static bool JpegSize(const std::vector<uint8_t> & jpeg, uint16_t & width, uint16_t & height);
 
     UmfulaVideoSource() = default;
     ~UmfulaVideoSource() { Stop(); }
