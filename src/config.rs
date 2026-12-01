@@ -51,6 +51,7 @@ impl StreamConfig {
             transport: default_transport(),
             stall_secs: default_stall(),
             queue_frames: default_queue(),
+            key_frame_cache: default_true(),
         }
     }
 }
@@ -107,6 +108,10 @@ pub struct StreamConfig {
     /// Frames buffered per client before a slow client starts losing frames.
     #[serde(default = "default_queue")]
     pub queue_frames: usize,
+    /// Keep the video since the last key frame, so a new client gets a
+    /// picture at once instead of waiting for the camera's next key frame.
+    #[serde(default = "default_true")]
+    pub key_frame_cache: bool,
 }
 
 fn default_rtsp_listen() -> String {
