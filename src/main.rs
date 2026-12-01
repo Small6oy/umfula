@@ -2,11 +2,13 @@
 //! them to any number of RTSP clients.
 
 mod config;
+mod discovery;
 mod http;
 mod hub;
 mod rtp;
 mod rtsp;
 mod sdp;
+mod store;
 
 use std::path::PathBuf;
 
@@ -98,12 +100,26 @@ async fn main() -> anyhow::Result<()> {
         path.display()
     );
 
-    let hub = hub::Hub::start(&cfg);
+    let adopted = match &cfg.data_dir {
+        Some(dir) => store::load(dir)?,
+        None => Default::default(),
+    };
+    if !adopted.is_empty() {
+        info!("{} adopted stream(s) from the data folder", adopted.len());
+    }
+    let hub = hub::Hub::start(&cfg, &adopted);
     let rtsp = tokio::spawn(rtsp::serve(cfg.rtsp.clone(), hub.clone()));
     let http = if cfg.http.listen.is_empty() {
         tokio::spawn(std::future::pending())
     } else {
-        tokio::spawn(http::serve(cfg.http.listen.clone(), hub.clone()))
+        let app = http::App {
+            hub: hub.clone(),
+            discovery: discovery::Discovery::start(cfg.discovery.enabled),
+            rtsp_port: cfg.rtsp.shown_port(),
+            data_dir: cfg.data_dir.clone(),
+            change: Default::default(),
+        };
+        tokio::spawn(http::serve(cfg.http.listen.clone(), app))
     };
 
     tokio::select! {

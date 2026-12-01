@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -14,7 +14,50 @@ pub struct Config {
     #[serde(default)]
     pub http: HttpConfig,
     #[serde(default)]
+    pub discovery: DiscoveryConfig,
+    /// A writable folder. Streams adopted from the status page are saved
+    /// here; without it, adopting is turned off.
+    #[serde(default)]
+    pub data_dir: Option<std::path::PathBuf>,
+    #[serde(default)]
     pub streams: BTreeMap<String, StreamConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryConfig {
+    /// Look for Thingino cameras on the local network (mDNS `_thingino._tcp`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl StreamConfig {
+    /// A stream with default settings.
+    pub fn with_source(source: String) -> Self {
+        Self {
+            source,
+            on_demand: default_true(),
+            idle_secs: default_idle(),
+            transport: default_transport(),
+            stall_secs: default_stall(),
+            queue_frames: default_queue(),
+        }
+    }
+}
+
+/// True for names umfula accepts for a stream.
+pub fn valid_stream_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -26,6 +69,10 @@ pub struct RtspConfig {
     /// A client that accepts no data for this long is dropped.
     #[serde(default = "default_write_timeout")]
     pub write_timeout_secs: u64,
+    /// The RTSP port clients use, when it differs from `listen` (a Docker
+    /// port mapping). Only used to show play URLs on the status page.
+    #[serde(default)]
+    pub public_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -36,7 +83,7 @@ pub struct HttpConfig {
     pub listen: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamConfig {
     /// Source RTSP URL. May hold `user:password@`; they are never logged.
@@ -88,6 +135,7 @@ impl Default for RtspConfig {
         Self {
             listen: default_rtsp_listen(),
             write_timeout_secs: default_write_timeout(),
+            public_port: None,
         }
     }
 }
@@ -97,6 +145,15 @@ impl Default for HttpConfig {
         Self {
             listen: default_http_listen(),
         }
+    }
+}
+
+impl RtspConfig {
+    /// The port to show in play URLs.
+    pub fn shown_port(&self) -> u16 {
+        self.public_port
+            .or_else(|| self.listen.rsplit(':').next()?.parse().ok())
+            .unwrap_or(8554)
     }
 }
 
@@ -110,11 +167,7 @@ impl Config {
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let cfg: Config = toml::from_str(text)?;
         for (name, s) in &cfg.streams {
-            if name.is_empty()
-                || !name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            {
+            if !valid_stream_name(name) {
                 bail!("stream name {name:?}: use letters, digits, '-', '_' and '.' only");
             }
             let url = url::Url::parse(&s.source)

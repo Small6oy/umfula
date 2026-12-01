@@ -6,16 +6,17 @@
 //! source or the other clients.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use bytes::Bytes;
 use futures::StreamExt;
 use retina::client::{
-    Credentials, InitialTimestampPolicy, PlayOptions, Session, SessionIdPolicy, SessionOptions,
-    SetupOptions, Transport,
+    Credentials, Described, InitialTimestampPolicy, PlayOptions, Session, SessionIdPolicy,
+    SessionOptions, SetupOptions, Transport,
 };
 use retina::codec::{CodecItem, FrameFormat, ParameterSetInsertion};
 use tokio::sync::{Notify, broadcast, watch};
@@ -106,20 +107,40 @@ struct Status {
     live_since: Option<Instant>,
 }
 
+/// Counters for one connected client, shown on the status page.
+pub struct ClientStats {
+    pub id: u64,
+    pub peer: SocketAddr,
+    pub user_agent: String,
+    pub connected: Instant,
+    pub playing: AtomicBool,
+    /// Bytes written to the client's socket (RTP and RTCP, with framing).
+    pub bytes: AtomicU64,
+    pub frames: AtomicU64,
+    /// Queue items this client lost by being too slow.
+    pub dropped: AtomicU64,
+}
+
 pub struct StreamState {
     pub name: String,
     pub cfg: StreamConfig,
+    /// Added from the status page (saved in the data folder), not the config file.
+    pub adopted: bool,
     /// Source address without credentials, safe to show.
     pub source_display: String,
+    /// The source's host name or address, to match it to a discovered camera.
+    pub source_host: String,
     tx: broadcast::Sender<Arc<Item>>,
     info: watch::Sender<Option<Arc<StreamInfo>>>,
     subscribers: AtomicUsize,
     wake: Notify,
     status: Mutex<Status>,
     pub frames: AtomicU64,
+    pub video_frames: AtomicU64,
     pub bytes: AtomicU64,
     pub connects: AtomicU64,
     pub dropped: AtomicU64,
+    clients: Mutex<BTreeMap<u64, Arc<ClientStats>>>,
 }
 
 /// A point-in-time view of one stream for the status API.
@@ -134,6 +155,10 @@ pub struct Snapshot {
 impl StreamState {
     pub fn clients(&self) -> usize {
         self.subscribers.load(Ordering::Relaxed)
+    }
+
+    pub fn client_list(&self) -> Vec<Arc<ClientStats>> {
+        self.clients.lock().unwrap().values().cloned().collect()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -176,6 +201,7 @@ impl StreamState {
 /// connected.
 pub struct Subscription {
     pub stream: Arc<StreamState>,
+    pub client: Arc<ClientStats>,
     pub rx: broadcast::Receiver<Arc<Item>>,
     pub info: watch::Receiver<Option<Arc<StreamInfo>>>,
 }
@@ -193,54 +219,142 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
+        self.stream.clients.lock().unwrap().remove(&self.client.id);
         self.stream.subscribers.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
+struct Entry {
+    state: Arc<StreamState>,
+    task: tokio::task::JoinHandle<()>,
+}
+
 pub struct Hub {
-    streams: BTreeMap<String, Arc<StreamState>>,
+    streams: RwLock<BTreeMap<String, Entry>>,
+    pub started: Instant,
+    next_client: AtomicU64,
+}
+
+fn spawn_stream(name: &str, cfg: &StreamConfig, adopted: bool) -> Entry {
+    let (tx, _) = broadcast::channel(cfg.queue_frames);
+    let (info, _) = watch::channel(None);
+    let state = Arc::new(StreamState {
+        name: name.to_string(),
+        cfg: cfg.clone(),
+        adopted,
+        source_display: display_url(&cfg.source),
+        source_host: url::Url::parse(&cfg.source)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default(),
+        tx,
+        info,
+        subscribers: AtomicUsize::new(0),
+        wake: Notify::new(),
+        status: Mutex::new(Status {
+            state: SourceState::Idle,
+            last_error: None,
+            live_since: None,
+        }),
+        frames: AtomicU64::new(0),
+        video_frames: AtomicU64::new(0),
+        bytes: AtomicU64::new(0),
+        connects: AtomicU64::new(0),
+        dropped: AtomicU64::new(0),
+        clients: Mutex::new(BTreeMap::new()),
+    });
+    let task = tokio::spawn(run_source(state.clone()));
+    Entry { state, task }
 }
 
 impl Hub {
-    /// Creates the hub and starts one source task per stream.
-    pub fn start(cfg: &Config) -> Arc<Self> {
+    /// Creates the hub and starts one source task per stream. `adopted` are
+    /// the streams added from the status page; a name in the config file wins.
+    pub fn start(cfg: &Config, adopted: &BTreeMap<String, StreamConfig>) -> Arc<Self> {
         let mut streams = BTreeMap::new();
         for (name, sc) in &cfg.streams {
-            let (tx, _) = broadcast::channel(sc.queue_frames);
-            let (info, _) = watch::channel(None);
-            let st = Arc::new(StreamState {
-                name: name.clone(),
-                cfg: sc.clone(),
-                source_display: display_url(&sc.source),
-                tx,
-                info,
-                subscribers: AtomicUsize::new(0),
-                wake: Notify::new(),
-                status: Mutex::new(Status {
-                    state: SourceState::Idle,
-                    last_error: None,
-                    live_since: None,
-                }),
-                frames: AtomicU64::new(0),
-                bytes: AtomicU64::new(0),
-                connects: AtomicU64::new(0),
-                dropped: AtomicU64::new(0),
-            });
-            tokio::spawn(run_source(st.clone()));
-            streams.insert(name.clone(), st);
+            streams.insert(name.clone(), spawn_stream(name, sc, false));
         }
-        Arc::new(Self { streams })
+        for (name, sc) in adopted {
+            if streams.contains_key(name) {
+                warn!(stream = %name, "adopted stream ignored: the config file defines this name");
+                continue;
+            }
+            streams.insert(name.clone(), spawn_stream(name, sc, true));
+        }
+        Arc::new(Self {
+            streams: RwLock::new(streams),
+            started: Instant::now(),
+            next_client: AtomicU64::new(1),
+        })
     }
 
-    pub fn streams(&self) -> impl Iterator<Item = &Arc<StreamState>> {
-        self.streams.values()
+    pub fn streams(&self) -> Vec<Arc<StreamState>> {
+        self.streams.read().unwrap().values().map(|e| e.state.clone()).collect()
     }
 
-    pub fn subscribe(&self, name: &str) -> Option<Subscription> {
-        let st = self.streams.get(name)?.clone();
+    pub fn contains(&self, name: &str) -> bool {
+        self.streams.read().unwrap().contains_key(name)
+    }
+
+    /// The adopted streams, as they are saved.
+    pub fn adopted(&self) -> BTreeMap<String, StreamConfig> {
+        self.streams
+            .read()
+            .unwrap()
+            .values()
+            .filter(|e| e.state.adopted)
+            .map(|e| (e.state.name.clone(), e.state.cfg.clone()))
+            .collect()
+    }
+
+    /// Adds an adopted stream while running.
+    pub fn add(&self, name: &str, cfg: &StreamConfig) -> Result<(), String> {
+        let mut streams = self.streams.write().unwrap();
+        if streams.contains_key(name) {
+            return Err(format!("a stream named {name} already exists"));
+        }
+        streams.insert(name.to_string(), spawn_stream(name, cfg, true));
+        info!(stream = %name, "stream adopted");
+        Ok(())
+    }
+
+    /// Removes an adopted stream and disconnects its clients.
+    pub fn remove(&self, name: &str) -> Result<(), String> {
+        let mut streams = self.streams.write().unwrap();
+        match streams.get(name) {
+            None => return Err(format!("no stream named {name}")),
+            Some(e) if !e.state.adopted => {
+                return Err(format!("{name} is defined in the config file; remove it there"));
+            }
+            Some(_) => {}
+        }
+        let entry = streams.remove(name).expect("checked above");
+        entry.task.abort();
+        // Clients watch the track description; a change ends them.
+        entry.state.info.send_replace(None);
+        info!(stream = %name, "stream removed");
+        Ok(())
+    }
+
+    pub fn subscribe(&self, name: &str, peer: SocketAddr, user_agent: &str) -> Option<Subscription> {
+        let st = self.streams.read().unwrap().get(name)?.state.clone();
+        let client = Arc::new(ClientStats {
+            id: self.next_client.fetch_add(1, Ordering::Relaxed),
+            peer,
+            // Shown on the status page: keep it short and printable.
+            user_agent: user_agent.chars().filter(|c| !c.is_control()).take(80).collect(),
+            connected: Instant::now(),
+            playing: AtomicBool::new(false),
+            bytes: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+        });
+        st.clients.lock().unwrap().insert(client.id, client.clone());
         st.subscribers.fetch_add(1, Ordering::Relaxed);
         st.wake.notify_one();
         Some(Subscription {
+            client,
             rx: st.tx.subscribe(),
             info: st.info.subscribe(),
             stream: st,
@@ -350,10 +464,13 @@ fn classify(media: &str, encoding: &str) -> Option<Codec> {
     }
 }
 
-/// One connection to the source. Returns `Ok` when it was closed because no
-/// client is watching, `Err` when the source failed.
-async fn run_session(st: &Arc<StreamState>, clocks: &mut Vec<TrackClock>) -> anyhow::Result<()> {
-    let mut url = url::Url::parse(&st.cfg.source)?;
+/// Connects to a source and reads what it offers: the session, the tracks
+/// umfula can relay, and for each source stream its track index.
+async fn open_source(
+    name: &str,
+    cfg: &StreamConfig,
+) -> anyhow::Result<(Session<Described>, Vec<Track>, Vec<Option<usize>>)> {
+    let mut url = url::Url::parse(&cfg.source)?;
     let creds = (!url.username().is_empty()).then(|| Credentials {
         username: percent_decode(url.username()),
         password: percent_decode(url.password().unwrap_or("")),
@@ -366,8 +483,8 @@ async fn run_session(st: &Arc<StreamState>, clocks: &mut Vec<TrackClock>) -> any
         // go2rtc answers each SETUP with a new session id.
         .session_id(SessionIdPolicy::UseFirst)
         .user_agent(format!("umfula/{}", env!("CARGO_PKG_VERSION")));
-    let connect = Duration::from_secs(st.cfg.stall_secs.max(5));
-    let mut session = tokio::time::timeout(connect, Session::describe(url, options))
+    let connect = Duration::from_secs(cfg.stall_secs.max(5));
+    let session = tokio::time::timeout(connect, Session::describe(url, options))
         .await
         .map_err(|_| anyhow!("timed out connecting"))?
         .context("DESCRIBE failed")?;
@@ -377,7 +494,7 @@ async fn run_session(st: &Arc<StreamState>, clocks: &mut Vec<TrackClock>) -> any
     let mut track_of_stream: Vec<Option<usize>> = Vec::new();
     for (i, s) in session.streams().iter().enumerate() {
         let Some(codec) = classify(s.media(), s.encoding_name()) else {
-            debug!(stream = %st.name, "skipping {} {}", s.media(), s.encoding_name());
+            debug!(stream = %name, "skipping {} {}", s.media(), s.encoding_name());
             track_of_stream.push(None);
             continue;
         };
@@ -388,7 +505,7 @@ async fn run_session(st: &Arc<StreamState>, clocks: &mut Vec<TrackClock>) -> any
             .or_else(|| descs.iter().find(|d| d.payload_type == pt && d.media == s.media()));
         let fmtp = sdp::out_fmtp(codec, desc.and_then(|d| d.fmtp.as_deref()));
         if codec == Codec::Aac && fmtp.is_none() {
-            debug!(stream = %st.name, "skipping AAC track without a config");
+            debug!(stream = %name, "skipping AAC track without a config");
             track_of_stream.push(None);
             continue;
         }
@@ -405,6 +522,31 @@ async fn run_session(st: &Arc<StreamState>, clocks: &mut Vec<TrackClock>) -> any
     if tracks.is_empty() {
         bail!("source offers no track umfula can relay");
     }
+    Ok((session, tracks, track_of_stream))
+}
+
+/// Checks that a source answers and has something to relay, without playing
+/// it. Returns the track labels. The first line of the error is safe to show.
+pub async fn probe(cfg: &StreamConfig) -> Result<Vec<String>, String> {
+    match open_source("probe", cfg).await {
+        Ok((_, tracks, _)) => Ok(tracks.iter().map(Track::label).collect()),
+        Err(e) => {
+            let msg = format!("{e:#}").lines().next().unwrap_or("failed").to_string();
+            Err(if msg.contains(" 401 ") {
+                "the camera rejected the user name or password".to_string()
+            } else if msg.contains(" 404 ") {
+                "the camera has no stream at this path".to_string()
+            } else {
+                msg
+            })
+        }
+    }
+}
+
+/// One connection to the source. Returns `Ok` when it was closed because no
+/// client is watching, `Err` when the source failed.
+async fn run_session(st: &Arc<StreamState>, clocks: &mut Vec<TrackClock>) -> anyhow::Result<()> {
+    let (mut session, tracks, track_of_stream) = open_source(&st.name, &st.cfg).await?;
 
     let transport = match st.cfg.transport.as_str() {
         "udp" => Transport::Udp(Default::default()),
@@ -490,8 +632,11 @@ async fn run_session(st: &Arc<StreamState>, clocks: &mut Vec<TrackClock>) -> any
                     }
                     _ => continue,
                 };
-                if let Item::Frame { data, .. } = &out {
+                if let Item::Frame { data, track, .. } = &out {
                     st.frames.fetch_add(1, Ordering::Relaxed);
+                    if info.tracks[*track].is_video() {
+                        st.video_frames.fetch_add(1, Ordering::Relaxed);
+                    }
                     st.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 }
                 // An error only means nobody is listening right now.
