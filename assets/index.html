@@ -57,6 +57,11 @@
 
   aside { position: absolute; top: 52px; right: 14px; width: 390px; max-width: calc(100% - 28px); max-height: calc(100% - 66px); overflow: auto; background: var(--raised); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); padding: 16px; }
   aside[hidden] { display: none; }
+  /* The panel opens on the side of the map its subject is on; umfula opens in the middle. */
+  @media (min-width: 641px) {
+    aside[data-side="left"] { right: auto; left: 14px; }
+    aside[data-side="mid"] { right: auto; left: 50%; transform: translateX(-50%); }
+  }
   @media (max-width: 640px) { aside { top: auto; bottom: 0; right: 0; left: 0; width: auto; max-width: none; max-height: 72%; border-radius: 14px 14px 0 0; } }
   aside h2 { font-size: 16px; margin: 0 34px 2px 0; overflow-wrap: anywhere; }
   aside .sub { color: var(--text-2); font-size: 12.5px; overflow-wrap: anywhere; }
@@ -626,6 +631,8 @@ function renderDetail() {
   const linkOpen = el.querySelector('details.keep[open]');
   if (key === detailKey && ((formState && el.querySelector('form')) || linkOpen)) { updateLive(el, html); }
   else { el.innerHTML = html; detailKey = key; }
+  // Sources, cameras and streams sit left of umfula, clients right of it.
+  as.dataset.side = selected.type === 'hub' ? 'mid' : selected.type === 'client' || selected.type === 'add' ? 'right' : 'left';
   as.hidden = false; wire(el);
 }
 function updateLive(el, html) {
