@@ -47,7 +47,17 @@
   canvas { display: block; }
   /* Add buttons sit over the map, above the column titles, and scroll with it. */
   #colbar { position: absolute; top: 12px; left: 0; display: flex; justify-content: space-between; padding: 0 20px; box-sizing: border-box; pointer-events: none; }
-  #colbar .btn { pointer-events: auto; }
+  .addbtn { pointer-events: auto; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; color: var(--text); border-radius: 999px; padding: 4px 14px 4px 5px; border: 1px dashed color-mix(in srgb, var(--flow) 60%, var(--line)); background: color-mix(in srgb, var(--flow) 9%, var(--raised)); transition: background .15s, border-color .15s, color .15s; }
+  .addbtn i { position: relative; width: 22px; height: 22px; border-radius: 50%; background: var(--flow); flex: none; transition: transform .18s, background .15s; }
+  .addbtn i::before, .addbtn i::after { content: ''; position: absolute; left: 50%; top: 50%; width: 10px; height: 2px; margin: -1px 0 0 -5px; border-radius: 1px; background: #fff; }
+  .addbtn i::after { transform: rotate(90deg); }
+  .addbtn:hover { border-style: solid; border-color: var(--flow); background: color-mix(in srgb, var(--flow) 18%, var(--raised)); }
+  .addbtn:focus-visible { outline: 2px solid var(--flow); outline-offset: 2px; }
+  /* Open: filled, and the plus turns into a cross (click again closes the panel). */
+  .addbtn.on { background: var(--flow); border: 1px solid var(--flow); color: #fff; }
+  .addbtn.on i { background: #fff; transform: rotate(45deg); }
+  .addbtn.on i::before, .addbtn.on i::after { background: var(--flow); }
+  @media (prefers-reduced-motion: reduce) { .addbtn, .addbtn i { transition: none; } }
   #colbar[hidden] { display: none; }
   .actions.listadd { margin: 0 0 6px; }
   /* `hidden` must win over the display rules above, or both views show at once. */
@@ -99,9 +109,17 @@
   .pick input[type=text] { margin: 0; }
   .actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
   form select { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); margin-top: 2px; font: inherit; color: inherit; }
-  .outs { display: grid; gap: 6px; margin-top: 4px; }
-  .out { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; align-items: start; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; margin: 0; cursor: pointer; color: var(--text); }
-  .out input { margin: 3px 0 0; grid-row: span 2; }
+  .outs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .out { position: relative; display: block; border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; margin: 0; cursor: pointer; color: var(--text); min-width: 0; }
+  .out input { position: absolute; opacity: 0; pointer-events: none; }
+  .out b, .out span { display: block; }
+  .out:hover { border-color: var(--muted); }
+  .out:has(input:checked) { background: color-mix(in srgb, var(--flow) 9%, var(--raised)); }
+  .out:has(input:focus-visible) { outline: 2px solid var(--flow); outline-offset: 2px; }
+  .step { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; margin: 16px 0 6px; }
+  .step i { font-style: normal; width: 20px; height: 20px; border-radius: 50%; background: var(--sunken); border: 1px solid var(--line); color: var(--text-2); font-size: 11.5px; display: grid; place-items: center; flex: none; }
+  #outinfo { margin-top: 8px; background: var(--sunken); border-radius: 10px; padding: 8px 10px; font-size: 12.5px; }
+  #outinfo details { margin-top: 4px; }
   .out b { font-weight: 600; } .out span { color: var(--text-2); font-size: 12.5px; }
   .out:has(input:checked) { border-color: var(--flow); box-shadow: inset 0 0 0 1px var(--flow); }
   .out.off { cursor: default; opacity: .6; }
@@ -116,7 +134,7 @@
   <button class="btn" id="viewbtn" type="button">List view</button>
 </header>
 <main id="main">
-  <div id="scroll"><div id="colbar"><button class="btn" id="addsrcbtn" type="button">Add source</button><button class="btn primary" id="addbtn" type="button">Add client</button></div><canvas id="cv" aria-label="Map of cameras, umfula and clients. Use List view for a text version."></canvas><div id="list" hidden></div></div>
+  <div id="scroll"><div id="colbar"><button class="addbtn" id="addsrcbtn" type="button" aria-expanded="false" title="Add a camera or another server by its RTSP URL"><i aria-hidden="true"></i>Add source</button><button class="addbtn" id="addbtn" type="button" aria-expanded="false" title="Give a client a way to receive a stream"><i aria-hidden="true"></i>Add client</button></div><canvas id="cv" aria-label="Map of cameras, umfula and clients. Use List view for a text version."></canvas><div id="list" hidden></div></div>
   <div id="note"></div>
   <aside id="aside" hidden aria-live="polite"><button id="close" type="button" aria-label="Close details">×</button><div id="detail"></div></aside>
 </main>
@@ -557,23 +575,43 @@ function addedSection(a, connected) {
     ${a.output === 'rtsp' ? `<dt>Play URL</dt><dd><code>${esc(url)}</code></dd>` : ''}${a.output === 'rtsp' || a.output === 'onvif' ? `<dt>Address</dt><dd>${a.address ? esc(a.address) + (connected ? ' · connected' : ' · not connected now') : 'not given, so the page cannot tell when it is connected'}</dd>` : ''}<dt>Added</dt><dd>${new Date(a.created * 1000).toLocaleString()}</dd></dl>
     <div class="actions">${a.output === 'rtsp' ? `<button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>` : ''}<button class="btn" id="editclientbtn">Edit</button><button class="btn danger" id="rmclient" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove client</button></div><div id="msg"></div>${a.output === 'homekit' ? homekitSection(a) : a.output === 'matter' ? matterSection(a) : a.output === 'webrtc' ? webrtcSection(a) : a.output === 'hls' ? hlsSection(a) : a.output === 'onvif' ? onvifSection(a) : ''}`;
 }
+// Short names for the output tiles, and what the owner gets once the client is added.
+const OUT_UI = {
+  rtsp: { title: 'RTSP', tag: 'NVRs and players', eg: 'Frigate', next: 'You get a play URL to paste into the client.' },
+  homekit: { title: 'Apple HomeKit', tag: 'Apple Home', eg: 'Front door', next: 'You get a setup code to pair it in Apple Home.' },
+  webrtc: { title: 'WebRTC', tag: 'Live view in a browser', eg: 'Kitchen tablet', next: 'You get a live view page and a WHEP URL.' },
+  hls: { title: 'HLS', tag: 'Browser, iPhone, TV', eg: 'Living room TV', next: 'You get a player page and an .m3u8 URL.' },
+  onvif: { title: 'ONVIF camera', tag: 'NVRs that add ONVIF cameras', eg: 'Front door', next: 'You get the address and login to add in the NVR.' },
+  matter: { title: 'Matter', tag: 'Home Assistant, SmartThings', eg: 'Front door', next: 'You get a QR code to add it to the controller.' },
+};
+const outUi = o => OUT_UI[o.id] || { title: o.label, tag: '', eg: 'Frigate', next: '' };
 function addForm(stream) {
   formState = formState || {};
   if (!data.clients_enabled) return `<h2>Add client</h2><div class="dim" style="margin-top:8px">Adding clients is off. Set <code>data_dir</code> in the config file to turn it on.</div>`;
   if (!data.streams.length) return `<h2>Add client</h2><div class="dim" style="margin-top:8px">There are no streams yet. Adopt a camera or add a stream to the config file first.</div>`;
   const first = data.outputs.find(o => o.available);
-  return `<h2>Add client</h2><div class="sub">Choose a stream and how the client will receive it.</div><form id="addclient">
-    <label>Stream<select name="stream">${data.streams.map(s => `<option value="${esc(s.name)}"${s.name === stream ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
-    <label>Output</label><div class="outs">${data.outputs.map(o => `<label class="out${o.available ? '' : ' off'}"><input type="radio" name="output" value="${esc(o.id)}"${o === first ? ' checked' : ''}${o.available ? '' : ' disabled'}><b>${esc(o.label)}${o.available ? '' : '<span class="badge">coming</span>'}</b><span>${esc(o.summary)} ${esc(o.note)}</span></label>`).join('')}</div>
-    <label>Name<input type="text" name="name" placeholder="e.g. Frigate" autocomplete="off" maxlength="64" required></label>
+  const streams = sel => data.streams.map(s => `<option value="${esc(s.name)}"${s.name === sel ? ' selected' : ''}>${esc(s.name)}</option>`).join('');
+  return `<h2>Add client</h2><div class="sub">Something that will receive one of the streams.</div><form id="addclient">
+    <div class="step"><i>1</i>How will it connect?</div>
+    <div class="outs" role="radiogroup" aria-label="Output">${data.outputs.map(o => `<label class="out${o.available ? '' : ' off'}"><input type="radio" name="output" value="${esc(o.id)}"${o === first ? ' checked' : ''}${o.available ? '' : ' disabled'}><b>${esc(outUi(o).title)}${o.available ? '' : '<span class="badge">coming</span>'}</b><span>${esc(outUi(o).tag)}</span></label>`).join('')}</div>
+    <div id="outinfo"></div>
+    <div class="step"><i>2</i>Which stream?</div>
+    <select name="stream" aria-label="Stream">${streams(stream)}</select>
+    <div data-for="homekit matter onvif" hidden><label>Smaller stream for live view (optional)<select name="sub"><option value="">None: always the stream above</option>${streams((stream || '') + '_sub')}</select></label>
+    <div class="dim" style="font-size:12px;margin-top:4px" id="subhint"></div></div>
+    <div class="step"><i>3</i>Name it</div>
+    <input type="text" name="name" aria-label="Name" autocomplete="off" maxlength="64" required>
+    <div class="dim" style="font-size:12px;margin-top:4px" id="namehint"></div>
     <div data-for="rtsp onvif"><label>Client IP address (optional)<input type="text" name="address" placeholder="e.g. 192.168.1.5" autocomplete="off"></label>
     <div class="dim" style="font-size:12px;margin-top:4px">With an address, the map shows when this client is connected.</div></div>
-    <div data-for="homekit matter onvif" hidden><label>Smaller stream for live view (optional)<select name="sub"><option value="">None: always the stream above</option>${data.streams.map(s => `<option value="${esc(s.name)}"${s.name === (stream || '') + '_sub' ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
-    <div class="dim" style="font-size:12px;margin-top:4px">Used when the controller asks for a smaller picture (phones, away from home). The name is what Apple Home or the Matter controller will call the camera. For ONVIF it becomes the second (sub) profile.</div></div>
-    <div class="actions"><button class="btn primary" type="submit">Add client</button></div><div id="msg"></div></form>`;
+    <div class="actions"><button class="btn primary" type="submit">Add client</button></div><div class="dim" style="font-size:12px;margin-top:6px" id="nexthint"></div><div id="msg"></div></form>`;
 }
 function renderDetail() {
   const el = $('detail'), as = $('aside');
+  for (const [id, type] of [['addbtn', 'add'], ['addsrcbtn', 'addsource']]) {
+    const on = !!selected && selected.type === type;
+    $(id).classList.toggle('on', on); $(id).setAttribute('aria-expanded', on);
+  }
   if (!selected || !model) { as.hidden = true; return; }
   let html = '';
   if (selected.type === 'addsource') {
@@ -736,7 +774,19 @@ function wire(el) {
   const af = el.querySelector('#addclient');
   if (af && !af.dataset.wired) {
     af.dataset.wired = '1';
-    const showFor = () => { const o = new FormData(af).get('output'); af.querySelectorAll('[data-for]').forEach(d => d.hidden = !d.dataset.for.split(' ').includes(o)); };
+    const showFor = () => {
+      const o = new FormData(af).get('output'), out = data.outputs.find(x => x.id === o);
+      af.querySelectorAll('[data-for]').forEach(d => d.hidden = !d.dataset.for.split(' ').includes(o));
+      if (!out) return;
+      // Only the chosen output is described; the rest stay one line each.
+      const ui = outUi(out);
+      af.querySelector('#outinfo').innerHTML = `${esc(out.summary)}${out.note ? `<details><summary>What it runs and what it can do</summary><div class="dim" style="margin-top:4px">${esc(out.note)}</div></details>` : ''}`;
+      af.elements.name.placeholder = 'e.g. ' + ui.eg;
+      af.querySelector('#namehint').textContent = o === 'homekit' ? 'Apple Home shows the camera under this name.' : o === 'matter' ? 'The Matter controller shows the camera under this name.' : o === 'onvif' ? 'The NVR finds the camera under this name.' : 'Shown on the map.';
+      af.querySelector('#subhint').textContent = o === 'onvif' ? 'Offered to the NVR as the second (sub) profile.' : 'Used when the controller asks for a smaller picture (phones, away from home).';
+      af.querySelector('button[type=submit]').textContent = 'Add ' + ui.title + ' client';
+      af.querySelector('#nexthint').textContent = ui.next;
+    };
     af.querySelectorAll('input[name=output]').forEach(r => r.onchange = showFor); showFor();
     // Suggest the camera's sub stream (<name>_sub) for HomeKit live view.
     const pickSub = () => { const sub = af.elements.sub, want = af.elements.stream.value + '_sub'; if (sub && [...sub.options].some(o => o.value === want)) sub.value = want; };
@@ -866,8 +916,9 @@ function setView(list) {
   if (listView) renderList(); else draw();
 }
 $('viewbtn').onclick = () => setView(!listView);
-$('addbtn').onclick = () => select({ type: 'add', id: selected && selected.type === 'stream' ? selected.id : '' });
-$('addsrcbtn').onclick = () => select({ type: 'addsource', id: '' });
+// Each button opens its form; a second click closes it again.
+$('addbtn').onclick = () => select(selected && selected.type === 'add' ? null : { type: 'add', id: selected && selected.type === 'stream' ? selected.id : '' });
+$('addsrcbtn').onclick = () => select(selected && selected.type === 'addsource' ? null : { type: 'addsource', id: '' });
 // A phone is too narrow for the map; start with the list there.
 if (innerWidth < 640) setView(true);
 
