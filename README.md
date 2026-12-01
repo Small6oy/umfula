@@ -6,7 +6,7 @@ A small RTSP restreamer written in Rust. It connects to each camera once and ser
 
 *umfula* is isiNdebele for "river": one source, many channels.
 
-> **Status: early (0.3).** It relays H.264, H.265 and common audio over RTSP, finds Thingino cameras on the network, and shows a live map of cameras and clients. It does no WebRTC, HLS, recording or transcoding yet. See [Limits](#limits) and [Roadmap](#roadmap).
+> **Status: early (0.4).** It relays H.264, H.265 and common audio over RTSP, finds Thingino cameras on the network, and shows a live map of cameras and clients. It does no WebRTC, HLS, recording or transcoding yet. See [Limits](#limits) and [Roadmap](#roadmap).
 
 ## What it does
 
@@ -126,6 +126,18 @@ Things to know:
 
 Turn discovery off with `[discovery] enabled = false`. Remove `data_dir` to turn adopting off.
 
+## Clients
+
+**Add client** (top right, or from a stream's details panel) records who receives a stream and how: pick the stream, the output and a name, and optionally the client's IP address. With an address, the map shows the client by name and whether it is connected; without one it stays a dashed node. Added clients are saved in `data_dir/clients.json`. A stream with added clients cannot be removed until they are.
+
+| Output | State |
+|---|---|
+| RTSP | Available. Gives the play URL; served by the built-in RTSP server. |
+| Apple HomeKit | Coming next: the stream as an Apple Home camera, built from [rhkd](https://github.com/Small6oy/thingino-homekit). |
+| Matter | After HomeKit: a Matter 1.5 camera on the Matter SDK camera app. |
+
+**An output costs nothing until a client uses it.** RTSP starts nothing extra. HomeKit and Matter will run as child processes, one per added client, started when it is added and stopped when it is removed. With no such client there is no process, no open port and no stream subscription.
+
 ## Status API
 
 `GET /api/streams` returns one entry per stream:
@@ -156,7 +168,7 @@ Turn discovery off with `[discovery] enabled = false`. Remove `data_dir` to turn
 }
 ```
 
-`state` is `idle`, `connecting`, `live` or `retrying`. Counters are totals since start; work out rates from two calls and the top-level `uptime_ms`. The reply also has a `cameras` list (discovered cameras with `instance`, `ip`, `product`, `version`, `streamer`, `rtsp` and the `streams` that use them).
+`state` is `idle`, `connecting`, `live` or `retrying`. Counters are totals since start; work out rates from two calls and the top-level `uptime_ms`. The reply also has a `cameras` list (discovered cameras with `instance`, `ip`, `product`, `version`, `streamer`, `rtsp` and the `streams` that use them), the `outputs` that can be chosen and the added `clients`.
 
 | Call | Does |
 |---|---|
@@ -165,6 +177,8 @@ Turn discovery off with `[discovery] enabled = false`. Remove `data_dir` to turn
 | `POST /api/adopt` | Adopt a discovered camera. JSON body: `instance`, `username`, `password`, `streams: [{name, path}]`. A stream may carry `replace: "<existing name>"` or `same_as: "<existing name>"`. |
 | `POST /api/link` | Record that a stream shows a discovered camera: `{stream, instance}`; `instance: null` forgets it. |
 | `DELETE /api/streams/<name>` | Remove an adopted stream. |
+| `POST /api/clients` | Add a client. JSON body: `name`, `stream`, `output` (`rtsp`), optional `address`. |
+| `DELETE /api/clients/<id>` | Remove an added client. |
 | `GET /healthz` | Answers `ok`. |
 
 ## Limits
@@ -182,6 +196,7 @@ Turn discovery off with `[discovery] enabled = false`. Remove `data_dir` to turn
 3. UDP towards clients.
 4. Recording to fragmented MP4.
 5. Browser live view (WebRTC or MSE).
+6. HomeKit output, then Matter output (see Clients).
 
 ## How it is built
 
