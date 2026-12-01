@@ -218,6 +218,7 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
         "rtsp_port": app.rtsp_port,
         "discovery": {
             "enabled": app.discovery.enabled,
+            "running": app.discovery.running(),
             "error": app.discovery.error(),
             "onvif": app.discovery.onvif_enabled,
             "onvif_error": app.discovery.onvif_error(),

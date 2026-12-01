@@ -214,6 +214,7 @@ const UM = (() => {
       busy = false;
     }
     poll(); setTimeout(poll, 1000); setInterval(poll, 2000);
+    document.addEventListener('visibilitychange', poll);
     let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => model && render(model), 120); });
     darkMq.addEventListener('change', poll);
   }

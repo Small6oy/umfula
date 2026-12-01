@@ -10,13 +10,15 @@
 //! Both only reach the local network segment, so in Docker this needs host
 //! networking.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 use crate::onvif;
@@ -29,6 +31,13 @@ const PROBE_START: [u64; 3] = [0, 3, 15];
 const PROBE_EVERY: Duration = Duration::from_secs(60);
 /// An ONVIF device that has not answered for this long is dropped.
 const ONVIF_FORGET: Duration = Duration::from_secs(300);
+/// Discovery only serves the status page and API, so it runs only while they
+/// are in use: it stops this long after the last request that looked at the
+/// cameras, and starts again with the next one.
+const WATCH_IDLE: Duration = Duration::from_secs(60);
+/// After discovery starts again, a camera that mDNS has not announced again
+/// within this long is taken as gone.
+const RESUME_GRACE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct Camera {
@@ -64,6 +73,12 @@ pub struct Discovery {
     cameras: Mutex<BTreeMap<String, Camera>>,
     error: Mutex<Option<String>>,
     onvif_error: Mutex<Option<String>>,
+    /// When the status page or API last looked at the cameras.
+    last_use: Mutex<Option<Instant>>,
+    wake: Notify,
+    running: AtomicBool,
+    /// Cameras mDNS announced since discovery last started.
+    fresh: Mutex<HashSet<String>>,
 }
 
 impl Discovery {
@@ -74,23 +89,47 @@ impl Discovery {
             cameras: Mutex::new(BTreeMap::new()),
             error: Mutex::new(None),
             onvif_error: Mutex::new(None),
+            last_use: Mutex::new(None),
+            wake: Notify::new(),
+            running: AtomicBool::new(false),
+            fresh: Mutex::new(HashSet::new()),
         });
         if enabled {
-            tokio::spawn(browse(this.clone()));
-            tokio::spawn(recheck(this.clone()));
-            if this.onvif_enabled {
-                tokio::spawn(onvif_probe(this.clone()));
-            }
+            tokio::spawn(supervise(this.clone()));
         }
         this
     }
 
+    /// The cameras found, for the status page and API. Asking keeps
+    /// discovery running; while it is stopped this is the last known list.
     pub fn list(&self) -> Vec<Camera> {
-        self.cameras.lock().unwrap().values().cloned().collect()
+        self.touch();
+        self.snapshot()
     }
 
     pub fn get(&self, instance: &str) -> Option<Camera> {
+        self.touch();
         self.cameras.lock().unwrap().get(instance).cloned()
+    }
+
+    /// True while discovery is looking for cameras.
+    pub fn running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    fn snapshot(&self) -> Vec<Camera> {
+        self.cameras.lock().unwrap().values().cloned().collect()
+    }
+
+    fn touch(&self) {
+        *self.last_use.lock().unwrap() = Some(Instant::now());
+        if !self.running() {
+            self.wake.notify_one();
+        }
+    }
+
+    fn in_use(&self) -> bool {
+        self.last_use.lock().unwrap().is_some_and(|t| t.elapsed() < WATCH_IDLE)
     }
 
     pub fn error(&self) -> Option<String> {
@@ -125,6 +164,7 @@ impl Discovery {
             }
             seen_before = seen_before || old.mdns;
         }
+        self.fresh.lock().unwrap().insert(camera.instance.clone());
         cams.insert(camera.instance.clone(), camera);
         !seen_before
     }
@@ -228,8 +268,63 @@ fn onvif_instance(name: &str, ip: IpAddr) -> String {
     }
 }
 
+/// Runs the discovery tasks while the status page or API is in use, and
+/// stops them (and the mDNS thread) when nobody has asked for a while.
+async fn supervise(this: Arc<Discovery>) {
+    loop {
+        loop {
+            let woken = this.wake.notified();
+            if this.in_use() {
+                break;
+            }
+            woken.await;
+        }
+        info!("camera discovery started: the status page is in use");
+        this.fresh.lock().unwrap().clear();
+        this.running.store(true, Ordering::Relaxed);
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(browse(this.clone()));
+        tasks.spawn(recheck(this.clone()));
+        tasks.spawn(forget_unannounced(this.clone()));
+        if this.onvif_enabled {
+            tasks.spawn(onvif_probe(this.clone()));
+        }
+        while this.in_use() {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        // Dropping the tasks ends them; `StopDaemon` ends the mDNS thread.
+        drop(tasks);
+        this.running.store(false, Ordering::Relaxed);
+        info!("camera discovery stopped: nobody is using the status page");
+    }
+}
+
+/// Ends the mDNS daemon's thread when the browse task ends.
+struct StopDaemon(ServiceDaemon);
+
+impl Drop for StopDaemon {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown();
+    }
+}
+
+/// The list survives a stop, so the page has cameras at once when it is
+/// opened again. This drops the ones that went away in the meantime.
+async fn forget_unannounced(this: Arc<Discovery>) {
+    tokio::time::sleep(RESUME_GRACE).await;
+    let stale: Vec<String> = {
+        let fresh = this.fresh.lock().unwrap();
+        this.snapshot().into_iter().filter(|c| c.mdns && !fresh.contains(&c.instance)).map(|c| c.instance).collect()
+    };
+    for instance in stale {
+        if this.mdns_gone(&instance) {
+            info!(camera = %instance, "camera gone");
+        }
+    }
+}
+
 async fn browse(this: Arc<Discovery>) {
-    let events = ServiceDaemon::new().and_then(|d| d.browse(SERVICE).map(|rx| (d, rx)));
+    let events = ServiceDaemon::new().and_then(|d| d.browse(SERVICE).map(|rx| (StopDaemon(d), rx)));
     let (_daemon, events) = match events {
         Ok(v) => v,
         Err(e) => {
@@ -238,7 +333,7 @@ async fn browse(this: Arc<Discovery>) {
             return;
         }
     };
-    info!("looking for Thingino cameras ({SERVICE})");
+    debug!("looking for Thingino cameras ({SERVICE})");
     while let Ok(event) = events.recv_async().await {
         match event {
             ServiceEvent::ServiceResolved(svc) => {
@@ -303,7 +398,7 @@ async fn onvif_probe(this: Arc<Discovery>) {
         }
     };
     let group: SocketAddr = onvif::MULTICAST.parse().expect("valid address");
-    info!("looking for ONVIF cameras (WS-Discovery)");
+    debug!("looking for ONVIF cameras (WS-Discovery)");
     let started = tokio::time::Instant::now();
     let mut round = 0usize;
     let mut buf = vec![0u8; 65536];
@@ -315,8 +410,11 @@ async fn onvif_probe(this: Arc<Discovery>) {
         tokio::select! {
             _ = tokio::time::sleep_until(next) => {
                 round += 1;
-                this.onvif_expire();
-                let known: Vec<IpAddr> = this.list().iter().filter(|c| c.onvif.is_some()).map(|c| c.ip).collect();
+                // Not in the first rounds: after a stop every device looks old.
+                if round > PROBE_START.len() {
+                    this.onvif_expire();
+                }
+                let known: Vec<IpAddr> = this.snapshot().iter().filter(|c| c.onvif.is_some()).map(|c| c.ip).collect();
                 let mut targets = vec![group, group];
                 targets.extend(known.into_iter().map(|ip| SocketAddr::new(ip, group.port())));
                 let mut failed = None;
@@ -351,7 +449,7 @@ async fn recheck(this: Arc<Discovery>) {
     let mut tick = tokio::time::interval(Duration::from_secs(60));
     loop {
         tick.tick().await;
-        for cam in this.list() {
+        for cam in this.snapshot() {
             check_one(this.clone(), cam.instance, cam.ip).await;
         }
     }

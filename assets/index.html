@@ -851,7 +851,9 @@ async function refresh() {
     renderDetail(); if (listView) renderList(); else draw();
   } catch (e) { $('note').textContent = 'Cannot reach umfula. Retrying.'; }
 }
-readCss(); refresh(); setInterval(refresh, 2000); requestAnimationFrame(loop);
+// A tab nobody is looking at asks for nothing, so umfula can stop the work it only does for this page.
+readCss(); refresh(); setInterval(() => { if (!document.hidden) refresh(); }, 2000); requestAnimationFrame(loop);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 </script>
 </body>
 </html>
