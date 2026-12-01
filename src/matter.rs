@@ -352,10 +352,12 @@ fn free_port(used: &[u16]) -> Option<u16> {
 /// Whether a line of the camera program's output is worth showing as the
 /// client's last error. The SDK prints no log level, so this goes by words;
 /// lines that only report normal work are left out even though they quote a
-/// CHIP error, e.g. a report chunk that is full ("does not fit in packet ...
-/// No memory": the attribute goes into the next packet).
+/// CHIP error: a report chunk that is full ("does not fit in packet ...
+/// No memory": the attribute goes into the next packet), and Bluetooth
+/// commissioning switching itself off at start (there is no Bluetooth in the
+/// container; umfula commissions over the network only).
 fn is_error_line(line: &str) -> bool {
-    const ROUTINE: &[&str] = &["does not fit in packet"];
+    const ROUTINE: &[&str] = &["does not fit in packet", "Disabling CHIPoBLE service"];
     (line.contains("ERROR") || line.contains("Error") || line.contains("chipDie")) && !ROUTINE.iter().any(|r| line.contains(r))
 }
 
@@ -435,6 +437,14 @@ mod tests {
         assert!(!is_error_line(
             "[1796168010.854] [14:14] [DMG] Next attribute value does not fit in packet, roll back on clusterId: 0x0000_0557, \
              attributeId: 0x0000_FFF9, err = src/system/TLVPacketBufferBackingStore.cpp:91: CHIP Error 0x0000000B: No memory"
+        ));
+        assert!(!is_error_line(
+            "[1796168426.455] [14:14] [DL] Disabling CHIPoBLE service due to error: \
+             src/platform/Linux/bluez/BluezObjectManager.cpp:178: CHIP Error 0x000000AC: Internal error"
+        ));
+        assert!(is_error_line(
+            "[1796168427.583] [13:13] [DMG] <RE> Error sending out report data with \
+             src/transport/SessionManager.cpp:209: CHIP Error 0x00000004: Message too long!"
         ));
         assert!(is_error_line("[1.0] [1:1] [IN] Error: CHIP Error 0x00000003: Incorrect state"));
         assert!(is_error_line("chipDie"));
