@@ -44,12 +44,17 @@
   main { position: relative; flex: 1; min-height: 0; }
   #scroll { position: absolute; inset: 0; overflow: auto; scrollbar-gutter: stable; }
   canvas { display: block; }
+  /* Add buttons sit over the map, above the column titles, and scroll with it. */
+  #colbar { position: absolute; top: 12px; left: 0; display: flex; justify-content: space-between; padding: 0 20px; box-sizing: border-box; pointer-events: none; }
+  #colbar .btn { pointer-events: auto; }
+  #colbar[hidden] { display: none; }
+  .actions.listadd { margin: 0 0 6px; }
   /* `hidden` must win over the display rules above, or both views show at once. */
   [hidden] { display: none !important; }
   #list { padding: 16px; max-width: 1000px; }
   #note { position: absolute; left: 16px; bottom: 12px; color: var(--muted); font-size: 12.5px; background: var(--surface); padding: 2px 6px; border-radius: 6px; }
 
-  aside { position: absolute; top: 14px; right: 14px; width: 390px; max-width: calc(100% - 28px); max-height: calc(100% - 28px); overflow: auto; background: var(--raised); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); padding: 16px; }
+  aside { position: absolute; top: 52px; right: 14px; width: 390px; max-width: calc(100% - 28px); max-height: calc(100% - 66px); overflow: auto; background: var(--raised); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); padding: 16px; }
   aside[hidden] { display: none; }
   @media (max-width: 640px) { aside { top: auto; bottom: 0; right: 0; left: 0; width: auto; max-width: none; max-height: 72%; border-radius: 14px 14px 0 0; } }
   aside h2 { font-size: 16px; margin: 0 34px 2px 0; overflow-wrap: anywhere; }
@@ -102,12 +107,10 @@
   <img src="/logo.svg" alt="">
   <h1>umfula</h1><span class="ver" id="ver"></span>
   <div class="totals" id="totals"></div>
-  <button class="btn" id="addsrcbtn" type="button">Add source</button>
-  <button class="btn primary" id="addbtn" type="button">Add client</button>
   <button class="btn" id="viewbtn" type="button">List view</button>
 </header>
 <main id="main">
-  <div id="scroll"><canvas id="cv" aria-label="Map of cameras, umfula and clients. Use List view for a text version."></canvas><div id="list" hidden></div></div>
+  <div id="scroll"><div id="colbar"><button class="btn" id="addsrcbtn" type="button">Add source</button><button class="btn primary" id="addbtn" type="button">Add client</button></div><canvas id="cv" aria-label="Map of cameras, umfula and clients. Use List view for a text version."></canvas><div id="list" hidden></div></div>
   <div id="note"></div>
   <aside id="aside" hidden aria-live="polite"><button id="close" type="button" aria-label="Close details">×</button><div id="detail"></div></aside>
 </main>
@@ -220,7 +223,8 @@ function fit(text, max) {
 function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
 function dotColor(state) { return state === 'live' || state === 'ok' ? css.good : state === 'retrying' || state === 'connecting' || state === 'checking' ? css.warning : state === 'closed' ? css.critical : css.muted; }
 
-const HEAD = 46, ROW = 30, GAP = 16, TOP = 44, PAD = 20, CL_H = 52;
+// TITLE_Y: the column titles, under the Add source / Add client buttons.
+const HEAD = 46, ROW = 30, GAP = 16, TITLE_Y = 62, TOP = 84, PAD = 20, CL_H = 52;
 function layout() {
   // Whole pixels, and a little short of the container, so the canvas itself
   // never causes a scrollbar (which would change the size measured here).
@@ -277,14 +281,15 @@ function draw(now = performance.now()) {
     W = lay.cw; H = lay.ch;
     cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
     cv.style.width = W + 'px'; cv.style.height = H + 'px';
+    $('colbar').style.width = W + 'px';
   }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, W, H);
   ctx.textBaseline = 'middle';
   // column titles
   ctx.font = '600 11.5px system-ui, sans-serif'; ctx.fillStyle = css.muted;
-  ctx.textAlign = 'left'; ctx.fillText('CAMERAS AND SOURCES', PAD, 22);
-  ctx.textAlign = 'right'; ctx.fillText('CLIENTS', W - PAD, 22);
+  ctx.textAlign = 'left'; ctx.fillText('CAMERAS AND SOURCES', PAD, TITLE_Y);
+  ctx.textAlign = 'right'; ctx.fillText('CLIENTS', W - PAD, TITLE_Y);
   ctx.textAlign = 'left';
   const focus = selKeys(hover) || selKeys(selected);
   // links
@@ -773,15 +778,16 @@ function wire(el) {
 // ---- list view (text version of the map)
 function renderList() {
   const btn = (type, id, label) => `<button class="rowbtn" data-sel="${type}" data-id="${esc(id)}">${esc(label)}</button>`;
-  $('list').innerHTML = `<h3 style="margin-top:0">Streams</h3><table><tr><th>Stream</th><th>Source</th><th>State</th><th class="n">In</th><th class="n">Out</th><th class="n">Clients</th></tr>${model.streams.map(s => `<tr><td>${btn('stream', s.name, s.name)}</td><td class="dim">${esc(s.source)}</td><td><span class="status" style="margin:0"><span class="dot ${esc(s.state)}"></span>${esc(STATE_TEXT[s.state] || s.state)}</span></td><td class="n">${fmtRate(s.state === 'live' ? s.inRate : 0)}</td><td class="n">${fmtRate(s.outRate)}</td><td class="n">${s.client_list.length}</td></tr>`).join('') || '<tr><td colspan="6" class="dim">No streams.</td></tr>'}</table>
-    <h3>Clients</h3><table><tr><th>Client</th><th>Program</th><th class="n">Connections</th><th class="n">Rate</th></tr>${model.clients.map(g => `<tr><td>${btn('client', g.id, g.added ? g.added.name : g.ip)}${g.added ? `<div class="dim">${esc(outLabel(g.added.output))} · ${esc(g.added.stream)}</div>` : ''}</td><td class="dim">${esc(g.conns.length ? (g.added ? g.ip + ' · ' : '') + (g.ua || 'unknown') : 'not connected')}</td><td class="n">${g.conns.length}</td><td class="n">${g.conns.length ? fmtRate(g.rate) : '–'}</td></tr>`).join('') || '<tr><td colspan="4" class="dim">No clients yet.</td></tr>'}</table>
+  $('list').innerHTML = `<div class="actions listadd"><button class="btn" type="button" data-add="addsource">Add source</button></div><h3 style="margin-top:0">Streams</h3><table><tr><th>Stream</th><th>Source</th><th>State</th><th class="n">In</th><th class="n">Out</th><th class="n">Clients</th></tr>${model.streams.map(s => `<tr><td>${btn('stream', s.name, s.name)}</td><td class="dim">${esc(s.source)}</td><td><span class="status" style="margin:0"><span class="dot ${esc(s.state)}"></span>${esc(STATE_TEXT[s.state] || s.state)}</span></td><td class="n">${fmtRate(s.state === 'live' ? s.inRate : 0)}</td><td class="n">${fmtRate(s.outRate)}</td><td class="n">${s.client_list.length}</td></tr>`).join('') || '<tr><td colspan="6" class="dim">No streams.</td></tr>'}</table>
+    <div class="actions listadd" style="margin-top:18px"><button class="btn primary" type="button" data-add="add">Add client</button></div><h3 style="margin-top:0">Clients</h3><table><tr><th>Client</th><th>Program</th><th class="n">Connections</th><th class="n">Rate</th></tr>${model.clients.map(g => `<tr><td>${btn('client', g.id, g.added ? g.added.name : g.ip)}${g.added ? `<div class="dim">${esc(outLabel(g.added.output))} · ${esc(g.added.stream)}</div>` : ''}</td><td class="dim">${esc(g.conns.length ? (g.added ? g.ip + ' · ' : '') + (g.ua || 'unknown') : 'not connected')}</td><td class="n">${g.conns.length}</td><td class="n">${g.conns.length ? fmtRate(g.rate) : '–'}</td></tr>`).join('') || '<tr><td colspan="4" class="dim">No clients yet.</td></tr>'}</table>
     <h3>Cameras found on the network</h3><table><tr><th>Camera</th><th>Address</th><th>Model</th><th>State</th></tr>${data.cameras.map(c => `<tr><td>${btn('device', 'cam:' + c.instance, c.instance)}</td><td>${esc(c.ip)}</td><td class="dim">${esc(c.product || '')}</td><td>${c.streams.length ? 'Adopted' : (c.linked || []).length ? 'Through a restreamer only' : adoptable(c) ? 'Can be adopted' : c.rtsp === 'closed' ? 'No RTSP' : 'Checking'}</td></tr>`).join('') || `<tr><td colspan="4" class="dim">${data.discovery.enabled ? 'None found yet.' : 'Discovery is off.'}</td></tr>`}</table>`;
+  $('list').querySelectorAll('[data-add]').forEach(b => b.onclick = () => (b.dataset.add === 'add' ? $('addbtn') : $('addsrcbtn')).click());
   wire($('list'));
 }
 function setView(list) {
   listView = list;
   $('viewbtn').textContent = listView ? 'Map view' : 'List view';
-  cv.hidden = listView; $('list').hidden = !listView;
+  cv.hidden = listView; $('colbar').hidden = listView; $('list').hidden = !listView;
   if (!model) return;
   if (listView) renderList(); else draw();
 }
