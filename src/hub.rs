@@ -172,6 +172,10 @@ pub struct ClientStats {
     pub id: u64,
     pub peer: SocketAddr,
     pub user_agent: String,
+    /// The added client this connection said it is (`?client=<id>` in its
+    /// play URL), so the page knows whose connection it is without being
+    /// told the client's address.
+    pub tag: std::sync::OnceLock<String>,
     pub connected: Instant,
     pub playing: AtomicBool,
     /// Bytes written to the client's socket (RTP and RTCP, with framing).
@@ -478,6 +482,7 @@ impl Hub {
             peer,
             // Shown on the status page: keep it short and printable.
             user_agent: user_agent.chars().filter(|c| !c.is_control()).take(80).collect(),
+            tag: std::sync::OnceLock::new(),
             connected: Instant::now(),
             playing: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
