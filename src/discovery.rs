@@ -1,51 +1,86 @@
-//! Finds Thingino cameras on the local network.
+//! Finds cameras on the local network.
 //!
-//! Thingino cameras announce the mDNS service `_thingino._tcp` (the same one
-//! the firmware's own "Cameras on LAN" page browses), with the model, firmware
-//! version and streamer in the TXT record. mDNS only reaches the local network
-//! segment, so in Docker this needs host networking.
+//! Two ways, merged by IP address:
+//! - mDNS `_thingino._tcp`: Thingino cameras (the same service the firmware's
+//!   own "Cameras on LAN" page browses), with the model, firmware version and
+//!   streamer in the TXT record.
+//! - ONVIF WS-Discovery: most other IP cameras, and Thingino too. See
+//!   [`crate::onvif`].
+//!
+//! Both only reach the local network segment, so in Docker this needs host
+//! networking.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
+
+use crate::onvif;
 
 const SERVICE: &str = "_thingino._tcp.local.";
 pub const RTSP_PORT: u16 = 554;
 
+/// Seconds after start at which ONVIF probes go out, then every `PROBE_EVERY`.
+const PROBE_START: [u64; 3] = [0, 3, 15];
+const PROBE_EVERY: Duration = Duration::from_secs(60);
+/// An ONVIF device that has not answered for this long is dropped.
+const ONVIF_FORGET: Duration = Duration::from_secs(300);
+
 #[derive(Debug, Clone)]
 pub struct Camera {
-    /// The mDNS instance name, normally the camera's hostname.
+    /// The mDNS instance name (normally the camera's hostname), or for a
+    /// camera found by ONVIF only, a name made from its ONVIF name or address.
     pub instance: String,
     pub host: String,
     pub ip: IpAddr,
-    /// The port the camera announces: its web interface.
+    /// The port of the camera's web interface.
     pub web_port: u16,
     pub txt: BTreeMap<String, String>,
     /// Whether something answers RTSP on port 554. `None` until checked.
     pub rtsp: Option<bool>,
+    /// Found through mDNS (a Thingino camera).
+    pub mdns: bool,
+    /// Found through ONVIF WS-Discovery.
+    pub onvif: Option<OnvifSeen>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OnvifSeen {
+    pub endpoint: String,
+    /// Device service address, always pointing at `Camera::ip`.
+    pub xaddr: String,
+    pub name: String,
+    pub hardware: String,
+    pub last_seen: Instant,
 }
 
 pub struct Discovery {
     pub enabled: bool,
+    pub onvif_enabled: bool,
     cameras: Mutex<BTreeMap<String, Camera>>,
     error: Mutex<Option<String>>,
+    onvif_error: Mutex<Option<String>>,
 }
 
 impl Discovery {
-    pub fn start(enabled: bool) -> Arc<Self> {
+    pub fn start(enabled: bool, onvif_enabled: bool) -> Arc<Self> {
         let this = Arc::new(Self {
             enabled,
+            onvif_enabled: enabled && onvif_enabled,
             cameras: Mutex::new(BTreeMap::new()),
             error: Mutex::new(None),
+            onvif_error: Mutex::new(None),
         });
         if enabled {
             tokio::spawn(browse(this.clone()));
             tokio::spawn(recheck(this.clone()));
+            if this.onvif_enabled {
+                tokio::spawn(onvif_probe(this.clone()));
+            }
         }
         this
     }
@@ -60,6 +95,136 @@ impl Discovery {
 
     pub fn error(&self) -> Option<String> {
         self.error.lock().unwrap().clone()
+    }
+
+    pub fn onvif_error(&self) -> Option<String> {
+        self.onvif_error.lock().unwrap().clone()
+    }
+
+    /// Records an mDNS answer. Returns true for a camera not seen before.
+    fn mdns_found(&self, mut camera: Camera) -> bool {
+        let mut cams = self.cameras.lock().unwrap();
+        // A camera ONVIF found first moves under its mDNS name.
+        let onvif_key = cams
+            .iter()
+            .find(|(k, c)| **k != camera.instance && !c.mdns && c.ip == camera.ip)
+            .map(|(k, _)| k.clone());
+        let mut seen_before = false;
+        if let Some(k) = onvif_key
+            && let Some(old) = cams.remove(&k)
+        {
+            camera.onvif = old.onvif;
+            camera.rtsp = old.rtsp;
+            seen_before = true;
+        }
+        if let Some(old) = cams.get(&camera.instance) {
+            camera.onvif = camera.onvif.take().or_else(|| old.onvif.clone());
+            // Keep the last check result across re-announcements.
+            if old.ip == camera.ip {
+                camera.rtsp = camera.rtsp.or(old.rtsp);
+            }
+            seen_before = seen_before || old.mdns;
+        }
+        cams.insert(camera.instance.clone(), camera);
+        !seen_before
+    }
+
+    /// Records an mDNS removal. A camera ONVIF still sees stays.
+    fn mdns_gone(&self, instance: &str) -> bool {
+        let mut cams = self.cameras.lock().unwrap();
+        match cams.get_mut(instance) {
+            Some(c) if c.onvif.is_some() => {
+                c.mdns = false;
+                false
+            }
+            Some(_) => cams.remove(instance).is_some(),
+            None => false,
+        }
+    }
+
+    /// Records an ONVIF answer from `ip`. Returns the instance name when the
+    /// camera is new.
+    fn onvif_found(&self, ip: IpAddr, m: &onvif::ProbeMatch) -> Option<String> {
+        // Use the address the answer came from; a device cannot point umfula
+        // (and the login it is given) at another host.
+        let xaddr = m
+            .xaddrs
+            .iter()
+            .filter_map(|a| url::Url::parse(a).ok())
+            .find(|u| u.scheme() == "http")
+            .map(|mut u| {
+                let _ = u.set_ip_host(ip);
+                u.to_string()
+            })
+            .unwrap_or_else(|| format!("http://{ip}/onvif/device_service"));
+        let seen = OnvifSeen {
+            endpoint: m.endpoint.clone(),
+            xaddr,
+            name: m.name.clone(),
+            hardware: m.hardware.clone(),
+            last_seen: Instant::now(),
+        };
+        let mut cams = self.cameras.lock().unwrap();
+        if let Some(c) = cams.values_mut().find(|c| c.ip == ip) {
+            c.onvif = Some(seen);
+            return None;
+        }
+        let mut instance = onvif_instance(&m.name, ip);
+        if cams.contains_key(&instance) {
+            instance = onvif_instance("", ip);
+        }
+        let web_port = url::Url::parse(&seen.xaddr).ok().and_then(|u| u.port()).unwrap_or(80);
+        cams.insert(
+            instance.clone(),
+            Camera {
+                instance: instance.clone(),
+                host: ip.to_string(),
+                ip,
+                web_port,
+                txt: BTreeMap::new(),
+                rtsp: None,
+                mdns: false,
+                onvif: Some(seen),
+            },
+        );
+        Some(instance)
+    }
+
+    /// Forgets ONVIF devices that stopped answering.
+    fn onvif_expire(&self) {
+        let mut cams = self.cameras.lock().unwrap();
+        let old = |c: &Camera| c.onvif.as_ref().is_some_and(|o| o.last_seen.elapsed() > ONVIF_FORGET);
+        cams.retain(|k, c| {
+            if old(c) && !c.mdns {
+                info!(camera = %k, "ONVIF camera gone");
+                return false;
+            }
+            true
+        });
+        for c in cams.values_mut() {
+            if old(c) {
+                c.onvif = None;
+            }
+        }
+    }
+}
+
+/// A name for a camera ONVIF found and mDNS did not: its ONVIF name made safe
+/// to use as a stream name, or one made from its address.
+fn onvif_instance(name: &str, ip: IpAddr) -> String {
+    let clean: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if !clean.is_empty() && clean.len() <= 48 {
+        clean
+    } else {
+        format!("onvif-{}", ip.to_string().replace([':', '.'], "-"))
     }
 }
 
@@ -96,26 +261,17 @@ async fn browse(this: Arc<Discovery>) {
                     web_port: svc.port,
                     txt,
                     rtsp: None,
+                    mdns: true,
+                    onvif: None,
                 };
-                let is_new = {
-                    let mut cams = this.cameras.lock().unwrap();
-                    let old = cams.insert(instance.clone(), camera);
-                    // Keep the last check result across re-announcements.
-                    if let Some(old) = &old
-                        && old.ip == ip
-                    {
-                        cams.get_mut(&instance).expect("just inserted").rtsp = old.rtsp;
-                    }
-                    old.is_none()
-                };
-                if is_new {
+                if this.mdns_found(camera) {
                     info!(camera = %instance, %ip, "camera found");
                     tokio::spawn(check_one(this.clone(), instance, ip));
                 }
             }
             ServiceEvent::ServiceRemoved(_, fullname) => {
                 let instance = instance_name(&fullname);
-                if this.cameras.lock().unwrap().remove(&instance).is_some() {
+                if this.mdns_gone(&instance) {
                     info!(camera = %instance, "camera gone");
                 }
             }
@@ -130,6 +286,64 @@ fn instance_name(fullname: &str) -> String {
         .unwrap_or(fullname)
         .trim_end_matches('.')
         .to_string()
+}
+
+/// Sends ONVIF probes now and then and records the answers.
+///
+/// Each round goes to the multicast group twice and straight to every ONVIF
+/// device already known: over Wi-Fi a multicast probe or its answer is often
+/// lost, and a camera that is known should not drop off for that.
+async fn onvif_probe(this: Arc<Discovery>) {
+    let sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("ONVIF discovery is off: {e}");
+            *this.onvif_error.lock().unwrap() = Some(e.to_string());
+            return;
+        }
+    };
+    let group: SocketAddr = onvif::MULTICAST.parse().expect("valid address");
+    info!("looking for ONVIF cameras (WS-Discovery)");
+    let started = tokio::time::Instant::now();
+    let mut round = 0usize;
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let next = match PROBE_START.get(round) {
+            Some(s) => started + Duration::from_secs(*s),
+            None => started + Duration::from_secs(PROBE_START[PROBE_START.len() - 1]) + PROBE_EVERY * (round - PROBE_START.len() + 1) as u32,
+        };
+        tokio::select! {
+            _ = tokio::time::sleep_until(next) => {
+                round += 1;
+                this.onvif_expire();
+                let known: Vec<IpAddr> = this.list().iter().filter(|c| c.onvif.is_some()).map(|c| c.ip).collect();
+                let mut targets = vec![group, group];
+                targets.extend(known.into_iter().map(|ip| SocketAddr::new(ip, group.port())));
+                let mut failed = None;
+                for t in targets {
+                    // Each probe has its own message id, as the standard asks.
+                    if let Err(e) = sock.send_to(onvif::probe_message().as_bytes(), t).await {
+                        failed = Some(format!("{t}: {e}"));
+                    }
+                }
+                if let Some(e) = &failed {
+                    debug!("ONVIF probe not sent to {e}");
+                }
+                *this.onvif_error.lock().unwrap() = failed.filter(|e| e.starts_with(&group.to_string()));
+            }
+            got = sock.recv_from(&mut buf) => {
+                let Ok((n, from)) = got else { continue };
+                let text = String::from_utf8_lossy(&buf[..n]);
+                // umfula's own ONVIF output (and other umfula instances) are not cameras.
+                for m in onvif::parse_probe_matches(&text).iter().filter(|m| m.hardware != "umfula") {
+                    if let Some(instance) = this.onvif_found(from.ip(), m) {
+                        info!(camera = %instance, ip = %from.ip(), "ONVIF camera found");
+                        tokio::spawn(check_one(this.clone(), instance, from.ip()));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Re-checks every camera's RTSP port once a minute.
@@ -176,5 +390,59 @@ mod tests {
     fn instance_names() {
         assert_eq!(instance_name("ing-wyze-cam4-450f._thingino._tcp.local."), "ing-wyze-cam4-450f");
         assert_eq!(instance_name("odd"), "odd");
+    }
+
+    #[test]
+    fn onvif_instance_names() {
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        assert_eq!(onvif_instance("Front Door (2)", ip), "Front-Door-2");
+        assert_eq!(onvif_instance("", ip), "onvif-192-0-2-7");
+        assert_eq!(onvif_instance("  ", ip), "onvif-192-0-2-7");
+    }
+
+    fn mdns_cam(instance: &str, ip: &str) -> Camera {
+        Camera {
+            instance: instance.into(),
+            host: format!("{instance}.local"),
+            ip: ip.parse().unwrap(),
+            web_port: 80,
+            txt: BTreeMap::new(),
+            rtsp: None,
+            mdns: true,
+            onvif: None,
+        }
+    }
+
+    fn probe(xaddr: &str) -> onvif::ProbeMatch {
+        onvif::ProbeMatch {
+            endpoint: "urn:uuid:1".into(),
+            xaddrs: vec![xaddr.into()],
+            name: String::new(),
+            hardware: String::new(),
+        }
+    }
+
+    #[test]
+    fn mdns_and_onvif_merge_by_address() {
+        let d = Discovery::start(false, false);
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        // ONVIF first: a new camera named after its address. The device
+        // address always points at where the answer came from.
+        assert_eq!(d.onvif_found(ip, &probe("http://10.9.9.9:8080/onvif/device_service")).as_deref(), Some("onvif-192-0-2-10"));
+        assert_eq!(d.get("onvif-192-0-2-10").unwrap().onvif.unwrap().xaddr, "http://192.0.2.10:8080/onvif/device_service");
+        // mDNS then names it; nothing new, and the ONVIF part is kept.
+        assert!(!d.mdns_found(mdns_cam("cam-a", "192.0.2.10")));
+        assert_eq!(d.list().len(), 1);
+        assert!(d.get("cam-a").unwrap().onvif.is_some());
+        // Seen again by ONVIF: same camera.
+        assert_eq!(d.onvif_found(ip, &probe("http://192.0.2.10/onvif/device_service")), None);
+        // mDNS loses it, ONVIF still has it.
+        assert!(!d.mdns_gone("cam-a"));
+        assert!(!d.get("cam-a").unwrap().mdns);
+        // mDNS only: found, then gone.
+        assert!(d.mdns_found(mdns_cam("cam-b", "192.0.2.11")));
+        assert!(!d.mdns_found(mdns_cam("cam-b", "192.0.2.11")));
+        assert!(d.mdns_gone("cam-b"));
+        assert_eq!(d.list().len(), 1);
     }
 }

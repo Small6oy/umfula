@@ -5,9 +5,12 @@
 data_dir = "/data"
 
 [discovery]
-# Look for Thingino cameras on the local network (mDNS). In Docker this only
-# works with host networking: use compose.host.yml.
+# Look for cameras on the local network: Thingino cameras over mDNS, and
+# ONVIF cameras over WS-Discovery. In Docker this only works with host
+# networking: use compose.host.yml.
 enabled = true
+# Also look for ONVIF cameras.
+onvif = true
 
 [rtsp]
 listen = "0.0.0.0:8554"

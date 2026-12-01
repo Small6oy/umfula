@@ -100,9 +100,16 @@ Click anything for details in a floating panel:
 
 ## Camera discovery and adopting
 
-umfula browses the mDNS service `_thingino._tcp`, which [Thingino](https://thingino.com) cameras announce (the same one the firmware's "Cameras on LAN" page uses). Found cameras appear on the map with a dashed outline.
+umfula finds cameras two ways, and shows a camera found both ways once (matched by address):
 
-A camera can be adopted when it answers RTSP on port 554. Click it, enter its RTSP user name and password, pick the main (`/ch0`) and sub (`/ch1`) streams and their names, and choose **Check and adopt**. umfula first connects with that login; if the camera refuses any chosen stream, nothing is added. Adopted streams work like configured ones, are saved in `data_dir`, and can be removed from their details panel.
+- **Thingino:** it browses the mDNS service `_thingino._tcp`, which [Thingino](https://thingino.com) cameras announce (the same one the firmware's "Cameras on LAN" page uses).
+- **ONVIF:** it sends a WS-Discovery probe for ONVIF video devices to 239.255.255.250:3702 at start, after 3 s and 15 s, then once a minute, twice to the group and once straight to every ONVIF camera it already knows (over Wi-Fi a probe or its answer is often lost). A camera that has not answered for 5 minutes is dropped. umfula's own ONVIF output (hardware scope `umfula`) is skipped.
+
+Found cameras appear on the map with a dashed outline. Cameras that already feed a stream are shown as adopted.
+
+A Thingino camera can be adopted when it answers RTSP on port 554. Click it, enter its RTSP user name and password, pick the main (`/ch0`) and sub (`/ch1`) streams and their names, and choose **Check and adopt**.
+
+For an ONVIF camera, enter its login and choose **Find streams**: umfula logs in to the camera's ONVIF service (WS-Security password digest; the camera's clock is read first, so a camera with the wrong time still works), lists its media profiles with codec and size, and asks the RTSP address of each. Pick the streams and names, then **Check and adopt** as above. umfula always connects to the address the camera was found at, using only the port and path ONVIF gives, and it does not keep the login unless a stream is adopted. Not supported yet: cameras whose ONVIF service is HTTPS only, or that accept only HTTP digest login for ONVIF. umfula first connects with that login; if the camera refuses any chosen stream, nothing is added. Adopted streams work like configured ones, are saved in `data_dir`, and can be removed from their details panel.
 
 ### A camera that already comes in another way
 
@@ -124,7 +131,7 @@ Things to know:
 - `data_dir/adopted.json` holds camera passwords in plain text, readable by the service user only.
 - Streams in the config file cannot be changed from the page.
 
-Turn discovery off with `[discovery] enabled = false`. Remove `data_dir` to turn adopting off.
+Turn discovery off with `[discovery] enabled = false`, or only the ONVIF part with `onvif = false`. Remove `data_dir` to turn adopting off.
 
 ## Clients
 
