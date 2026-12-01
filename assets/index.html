@@ -650,6 +650,9 @@ function wire(el) {
     af.dataset.wired = '1';
     const showFor = () => { const o = new FormData(af).get('output'); af.querySelectorAll('[data-for]').forEach(d => d.hidden = d.dataset.for !== o); };
     af.querySelectorAll('input[name=output]').forEach(r => r.onchange = showFor); showFor();
+    // Suggest the camera's sub stream (<name>_sub) for HomeKit live view.
+    const pickSub = () => { const sub = af.elements.sub, want = af.elements.stream.value + '_sub'; if (sub && [...sub.options].some(o => o.value === want)) sub.value = want; };
+    af.elements.stream.onchange = pickSub; pickSub();
     af.onsubmit = async ev => {
       ev.preventDefault();
       const f = new FormData(af), msg = af.querySelector('#msg'), btn = af.querySelector('button[type=submit]');
