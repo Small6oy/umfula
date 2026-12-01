@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
+use crate::clients::{self, Clients};
 use crate::config::{StreamConfig, valid_stream_name};
 use crate::discovery::{Camera, Discovery, RTSP_PORT};
 use crate::hub::{self, Hub};
@@ -27,6 +28,7 @@ const LOGO: &str = include_str!("../assets/logo.svg");
 #[derive(Clone)]
 pub struct App {
     pub hub: Arc<Hub>,
+    pub clients: Arc<Clients>,
     pub discovery: Arc<Discovery>,
     pub rtsp_port: u16,
     pub data_dir: Option<PathBuf>,
@@ -58,6 +60,8 @@ pub async fn serve(listen: String, app: App) -> anyhow::Result<()> {
         .route("/api/adopt/check", post(adopt_check))
         .route("/api/link", post(link))
         .route("/api/streams/{name}", delete(remove))
+        .route("/api/clients", post(add_client))
+        .route("/api/clients/{id}", delete(remove_client))
         .with_state(app);
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
@@ -160,6 +164,9 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
         "adopt_enabled": app.data_dir.is_some(),
         "streams": list,
         "cameras": cameras,
+        "outputs": clients::outputs_json(),
+        "clients_enabled": app.clients.enabled(),
+        "clients": app.clients.list(),
     }))
 }
 
@@ -385,6 +392,13 @@ async fn remove(State(app): State<App>, Path(name): Path<String>) -> Response {
         return error(StatusCode::CONFLICT, "adopting is off: set data_dir in the config file");
     };
     let mut saved = app.saved.lock().await;
+    let users = app.clients.on_stream(&name);
+    if !users.is_empty() {
+        return error(
+            StatusCode::CONFLICT,
+            format!("remove the clients added for it first: {}", users.join(", ")),
+        );
+    }
     let restored = match app.config_streams.get(&name) {
         Some(original) if saved.replaced.contains(&name) => {
             app.hub.set(&name, original, false);
@@ -439,4 +453,34 @@ async fn link(State(app): State<App>, Json(req): Json<LinkRequest>) -> Response 
         return error(StatusCode::INTERNAL_SERVER_ERROR, format!("not saved: {e:#}"));
     }
     Json(json!({ "stream": req.stream, "linked_camera": req.instance })).into_response()
+}
+
+#[derive(Deserialize)]
+struct AddClientRequest {
+    name: String,
+    stream: String,
+    output: String,
+    #[serde(default)]
+    address: Option<String>,
+}
+
+/// Adds a client: a stream plus the output it is served through.
+async fn add_client(State(app): State<App>, Json(req): Json<AddClientRequest>) -> Response {
+    let _guard = app.saved.lock().await;
+    if !app.hub.contains(&req.stream) {
+        return error(StatusCode::NOT_FOUND, format!("no stream named {}", req.stream));
+    }
+    let address = req.address.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+    match app.clients.add(&req.name, &req.stream, &req.output, address) {
+        Ok(c) => Json(json!({ "added": c })).into_response(),
+        Err(e) => error(StatusCode::CONFLICT, e),
+    }
+}
+
+async fn remove_client(State(app): State<App>, Path(id): Path<String>) -> Response {
+    let _guard = app.saved.lock().await;
+    match app.clients.remove(&id) {
+        Ok(c) => Json(json!({ "removed": c.id })).into_response(),
+        Err(e) => error(StatusCode::CONFLICT, e),
+    }
 }

@@ -88,6 +88,14 @@
   .pick { display: grid; grid-template-columns: auto auto 1fr; gap: 6px 8px; align-items: center; margin-top: 8px; font-size: 13px; }
   .pick input[type=text] { margin: 0; }
   .actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  form select { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); margin-top: 2px; font: inherit; color: inherit; }
+  .outs { display: grid; gap: 6px; margin-top: 4px; }
+  .out { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; align-items: start; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; margin: 0; cursor: pointer; color: var(--text); }
+  .out input { margin: 3px 0 0; grid-row: span 2; }
+  .out b { font-weight: 600; } .out span { color: var(--text-2); font-size: 12.5px; }
+  .out:has(input:checked) { border-color: var(--flow); box-shadow: inset 0 0 0 1px var(--flow); }
+  .out.off { cursor: default; opacity: .6; }
+  .badge { display: inline-block; font-size: 11px; font-weight: 600; border-radius: 999px; padding: 1px 8px; background: var(--sunken); color: var(--text-2); border: 1px solid var(--line); margin-left: 6px; vertical-align: 1px; }
 </style>
 </head>
 <body>
@@ -95,6 +103,7 @@
   <img src="/logo.svg" alt="">
   <h1>umfula</h1><span class="ver" id="ver"></span>
   <div class="totals" id="totals"></div>
+  <button class="btn primary" id="addbtn" type="button">Add client</button>
   <button class="btn" id="viewbtn" type="button">List view</button>
 </header>
 <main id="main">
@@ -172,7 +181,15 @@ function build(d) {
     if (!groups.has(k)) groups.set(k, { id: 'cl:' + k, ip: c.ip, ua: c.user_agent, conns: [] });
     groups.get(k).conns.push(c);
   }
-  const clients = [...groups.values()].sort((a, b) => a.ip.localeCompare(b.ip, undefined, { numeric: true }) || a.ua.localeCompare(b.ua));
+  // Clients added on this page: matched to a live connection by address and
+  // stream, otherwise shown as a waiting (dashed) node.
+  const added = [];
+  for (const a of d.clients || []) {
+    const g = a.address && [...groups.values()].find(g => !g.added && g.ip === a.address && g.conns.some(c => c.stream === a.stream));
+    if (g) { g.added = a; g.id = 'ac:' + a.id; }
+    else added.push({ id: 'ac:' + a.id, ip: a.address || '', ua: '', conns: [], added: a });
+  }
+  const clients = [...groups.values(), ...added].sort((a, b) => !!b.added - !!a.added || (a.added?.name || a.ip).localeCompare(b.added?.name || b.ip, undefined, { numeric: true }) || a.ua.localeCompare(b.ua));
   for (const g of clients) {
     const rs = g.conns.map(c => c.rate);
     g.rate = rs.every(r => r == null) ? null : rs.reduce((a, r) => a + (r || 0), 0);
@@ -234,6 +251,7 @@ function layout() {
   for (const n of cls) {
     const per = new Map();
     for (const c of n.g.conns) per.set(c.stream, (per.get(c.stream) || 0) + (c.rate || 0));
+    if (!per.size && n.g.added) per.set(n.g.added.stream, 0);
     let i = 0;
     for (const [stream, r] of per) {
       const off = (i++ - (per.size - 1) / 2) * 7;
@@ -340,17 +358,19 @@ function draw(now = performance.now()) {
   for (const n of lay.cls) {
     const g = n.g;
     rr(n.x, n.y, n.w, n.h, 12); ctx.fillStyle = css.raised; ctx.fill();
-    ctx.lineWidth = isSel('client', g.id) ? 2 : 1; ctx.strokeStyle = isSel('client', g.id) ? css.flow : isHov('client', g.id) ? css.muted : css.line; ctx.stroke();
+    ctx.lineWidth = isSel('client', g.id) ? 2 : 1; ctx.strokeStyle = isSel('client', g.id) ? css.flow : isHov('client', g.id) ? css.muted : css.line;
+    ctx.setLineDash(g.added && !g.conns.length ? [5, 4] : []); ctx.stroke(); ctx.setLineDash([]);
     clientIcon(n.x + 14, n.y + 16, css['text-2']);
     ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = css['text-2']; ctx.textAlign = 'right';
-    const rt = fmtRate(g.rate); ctx.fillText(rt, n.x + n.w - 12, n.y + 18);
+    const rt = g.conns.length ? fmtRate(g.rate) : outLabel(g.added.output); ctx.fillText(rt, n.x + n.w - 12, n.y + 18);
     const rw = ctx.measureText(rt).width; ctx.textAlign = 'left';
     ctx.font = '600 13.5px system-ui, sans-serif'; ctx.fillStyle = css.text;
-    ctx.fillText(fit(g.ip, n.w - 60 - rw), n.x + 46, n.y + 18);
+    ctx.fillText(fit(g.added ? g.added.name : g.ip, n.w - 60 - rw), n.x + 46, n.y + 18);
     ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = css['text-2'];
-    ctx.fillText(fit((g.ua || 'unknown client') + (g.conns.length > 1 ? ' · ' + g.conns.length + ' connections' : ''), n.w - 58), n.x + 46, n.y + 35);
+    const sub = g.added && !g.conns.length ? g.added.stream + ' · ' + (g.added.address ? 'not connected' : 'no address given') : (g.added ? g.ip + ' · ' : '') + (g.ua || 'unknown client') + (g.conns.length > 1 ? ' · ' + g.conns.length + ' connections' : '');
+    ctx.fillText(fit(sub, n.w - 58), n.x + 46, n.y + 35);
   }
-  if (!lay.cls.length) { ctx.font = '13px system-ui, sans-serif'; ctx.fillStyle = css['text-2']; ctx.textAlign = 'right'; ctx.fillText('No clients are connected.', W - PAD, TOP + 20); ctx.textAlign = 'left'; }
+  if (!lay.cls.length) { ctx.font = '13px system-ui, sans-serif'; ctx.fillStyle = css['text-2']; ctx.textAlign = 'right'; ctx.fillText('No clients yet. Use Add client.', W - PAD, TOP + 20); ctx.textAlign = 'left'; }
 }
 function cameraIcon(x, y, color, kind) {
   ctx.strokeStyle = color; ctx.lineWidth = 1.6; ctx.lineJoin = 'round';
@@ -415,12 +435,35 @@ function linkBox(s) {
   if (!data.cameras.length) return '';
   return `<details id="linkd"><summary>This is one of the cameras found on the network</summary><div class="dim" style="margin-top:6px">Use this when the stream comes through a restreamer, so the map shows it under its camera.</div><div class="actions"><select id="linksel" class="btn">${data.cameras.map(c => `<option value="${esc(c.instance)}">${esc(c.instance)}</option>`).join('')}</select><button class="btn" id="link" data-name="${esc(s.name)}">Link</button></div></details>`;
 }
+const outLabel = id => (data.outputs.find(o => o.id === id) || { label: id }).label;
+const playUrl = name => `rtsp://${location.hostname}:${data.rtsp_port}/${name}`;
+function addedSection(a, connected) {
+  const url = playUrl(a.stream);
+  return `<h3>Added client</h3><dl><dt>Name</dt><dd>${esc(a.name)}</dd><dt>Output</dt><dd>${esc(outLabel(a.output))}</dd><dt>Stream</dt><dd><button class="rowbtn" data-sel="stream" data-id="${esc(a.stream)}">${esc(a.stream)}</button></dd>
+    ${a.output === 'rtsp' ? `<dt>Play URL</dt><dd><code>${esc(url)}</code></dd>` : ''}<dt>Address</dt><dd>${a.address ? esc(a.address) + (connected ? ' · connected' : ' · not connected now') : 'not given, so the page cannot tell when it is connected'}</dd><dt>Added</dt><dd>${new Date(a.created * 1000).toLocaleString()}</dd></dl>
+    <div class="actions">${a.output === 'rtsp' ? `<button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>` : ''}<button class="btn danger" id="rmclient" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove client</button></div><div id="msg"></div>`;
+}
+function addForm(stream) {
+  formState = formState || {};
+  if (!data.clients_enabled) return `<h2>Add client</h2><div class="dim" style="margin-top:8px">Adding clients is off. Set <code>data_dir</code> in the config file to turn it on.</div>`;
+  if (!data.streams.length) return `<h2>Add client</h2><div class="dim" style="margin-top:8px">There are no streams yet. Adopt a camera or add a stream to the config file first.</div>`;
+  const first = data.outputs.find(o => o.available);
+  return `<h2>Add client</h2><div class="sub">Choose a stream and how the client will receive it.</div><form id="addclient">
+    <label>Stream<select name="stream">${data.streams.map(s => `<option value="${esc(s.name)}"${s.name === stream ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
+    <label>Output</label><div class="outs">${data.outputs.map(o => `<label class="out${o.available ? '' : ' off'}"><input type="radio" name="output" value="${esc(o.id)}"${o === first ? ' checked' : ''}${o.available ? '' : ' disabled'}><b>${esc(o.label)}${o.available ? '' : '<span class="badge">coming</span>'}</b><span>${esc(o.summary)} ${esc(o.note)}</span></label>`).join('')}</div>
+    <label>Name<input type="text" name="name" placeholder="e.g. Frigate" autocomplete="off" maxlength="64" required></label>
+    <label>Client IP address (optional)<input type="text" name="address" placeholder="e.g. 192.168.1.5" autocomplete="off"></label>
+    <div class="dim" style="font-size:12px;margin-top:4px">With an address, the map shows when this client is connected.</div>
+    <div class="actions"><button class="btn primary" type="submit">Add client</button></div><div id="msg"></div></form>`;
+}
 function renderDetail() {
   const el = $('detail'), as = $('aside');
   $('main').classList.toggle('with-aside', !!selected && !!model);
   if (!selected || !model) { as.hidden = true; return; }
   let html = '';
-  if (selected.type === 'stream') {
+  if (selected.type === 'add') {
+    html = addForm(selected.id);
+  } else if (selected.type === 'stream') {
     const s = model.byName.get(selected.id);
     if (!s) { select(null); return; }
     const url = `rtsp://${location.hostname}:${data.rtsp_port}/${s.name}`;
@@ -431,15 +474,17 @@ function renderDetail() {
       <h3>In and out, last 2 minutes</h3>${chart('s:' + s.name, true, 'In', 'Out')}
       <h3>Clients</h3>${s.client_list.length ? `<table><tr><th>Client</th><th class="n">Rate</th><th class="n">Sent</th><th class="n">Dropped</th></tr>${clientRows(s.client_list, false)}</table>` : '<div class="dim">Nobody is watching this stream.</div>'}
       <h3>Stream</h3><dl><dt>Play URL</dt><dd><code>${esc(url)}</code></dd><dt>Tracks</dt><dd>${s.tracks.length ? s.tracks.map(esc).join(', ') : 'not known yet'}</dd><dt>Received</dt><dd>${fmtSize(s.bytes)} in ${s.frames} frames</dd><dt>Source connects</dt><dd>${s.connects}</dd><dt>Dropped for slow clients</dt><dd>${s.dropped}</dd><dt>Defined in</dt><dd>${s.adopted ? (s.replaced_config ? 'adopted from this page, in place of the config-file stream of this name (removing it brings that one back)' : 'adopted from this page') : 'the config file'}</dd>${s.linked_camera ? `<dt>Same camera as</dt><dd>${esc(s.linked_camera)}, through ${esc(s.source_host)}</dd>` : ''}</dl>${linkBox(s)}
-      <div class="actions"><button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>${s.adopted ? `<button class="btn danger" id="remove" data-name="${esc(s.name)}">Remove stream</button>` : ''}</div><div id="msg"></div>`;
+      <h3>Added clients</h3>${(data.clients || []).filter(a => a.stream === s.name).map(a => `<div><button class="rowbtn" data-sel="client" data-id="${esc(model.clients.find(g => g.added && g.added.id === a.id)?.id || 'ac:' + a.id)}">${esc(a.name)}</button> <span class="dim">${esc(outLabel(a.output))}</span></div>`).join('') || '<div class="dim">None.</div>'}
+      <div class="actions"><button class="btn primary" id="addfor" data-stream="${esc(s.name)}">Add a client for this stream</button><button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>${s.adopted ? `<button class="btn danger" id="remove" data-name="${esc(s.name)}">Remove stream</button>` : ''}</div><div id="msg"></div>`;
   } else if (selected.type === 'client') {
     const g = model.clients.find(g => g.id === selected.id);
     if (!g) { select(null); return; }
     const sent = g.conns.reduce((a, c) => a + c.bytes, 0), dropped = g.conns.reduce((a, c) => a + c.dropped, 0);
-    html = `<h2>${esc(g.ip)}</h2><div class="sub">${esc(g.ua || 'unknown client')}</div>
+    if (g.added && !g.conns.length) html = `<h2>${esc(g.added.name)}</h2><div class="sub">${esc(outLabel(g.added.output))} client of ${esc(g.added.stream)}</div><div class="status"><span class="dot"></span>${g.added.address ? 'Not connected' : 'Connection state unknown'}</div>${addedSection(g.added, false)}`;
+    else html = `<h2>${esc(g.added ? g.added.name : g.ip)}</h2><div class="sub">${g.added ? esc(g.ip) + ' · ' : ''}${esc(g.ua || 'unknown client')}</div>
       <div class="tiles">${tile('Receiving', fmtRate(g.rate))}${tile('Connections', g.conns.length)}${tile('Sent in total', fmtSize(sent))}${tile('Frames dropped', dropped)}</div>
       <h3>Rate, last 2 minutes</h3>${chart(g.id, false, 'Rate')}
-      <h3>Streams</h3><table><tr><th>Stream</th><th class="n">Rate</th><th class="n">Sent</th><th class="n">Dropped</th></tr>${clientRows(g.conns, true)}</table>`;
+      <h3>Streams</h3><table><tr><th>Stream</th><th class="n">Rate</th><th class="n">Sent</th><th class="n">Dropped</th></tr>${clientRows(g.conns, true)}</table>${g.added ? addedSection(g.added, true) : ''}`;
   } else if (selected.type === 'hub') {
     html = `<h2>umfula</h2><div class="sub">Version ${esc(data.version)} · running for ${fmtDur(Math.floor(data.uptime_ms / 1000))}</div>
       <div class="tiles">${tile('Coming in', fmtRate(model.hub.inRate))}${tile('Going out', fmtRate(model.hub.outRate))}${tile('Streams live', model.hub.live + ' <small>of ' + model.streams.length + '</small>')}${tile('Clients', model.hub.clients)}</div>
@@ -498,6 +543,32 @@ function wire(el) {
     const r = await fetch('/api/streams/' + encodeURIComponent(rm.dataset.name), { method: 'DELETE' });
     if (r.ok) { select(null); refresh(); } else { const j = await r.json().catch(() => ({})); el.querySelector('#msg').innerHTML = `<div class="err">${esc(j.error || 'Could not remove the stream.')}</div>`; rm.disabled = false; }
   };
+  const addfor = el.querySelector('#addfor');
+  if (addfor) addfor.onclick = () => select({ type: 'add', id: addfor.dataset.stream });
+  const rmc = el.querySelector('#rmclient');
+  if (rmc) rmc.onclick = async () => {
+    if (rmc.dataset.sure !== '1') { rmc.dataset.sure = '1'; rmc.textContent = 'Click again to remove ' + rmc.dataset.name; return; }
+    rmc.disabled = true;
+    const r = await fetch('/api/clients/' + encodeURIComponent(rmc.dataset.id), { method: 'DELETE' });
+    if (r.ok) { select(null); refresh(); } else { const j = await r.json().catch(() => ({})); el.querySelector('#msg').innerHTML = `<div class="err">${esc(j.error || 'Could not remove the client.')}</div>`; rmc.disabled = false; }
+  };
+  const af = el.querySelector('#addclient');
+  if (af && !af.dataset.wired) {
+    af.dataset.wired = '1';
+    af.onsubmit = async ev => {
+      ev.preventDefault();
+      const f = new FormData(af), msg = af.querySelector('#msg'), btn = af.querySelector('button[type=submit]');
+      if (!f.get('output')) { msg.innerHTML = '<div class="err">Choose an output.</div>'; return; }
+      btn.disabled = true; msg.innerHTML = '';
+      try {
+        const r = await fetch('/api/clients', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: f.get('name'), stream: f.get('stream'), output: f.get('output'), address: f.get('address') }) });
+        const j = await r.json().catch(() => ({}));
+        if (r.ok) { formState = null; await refresh(); select({ type: 'client', id: model.clients.find(g => g.added && g.added.id === j.added.id)?.id || 'ac:' + j.added.id }); return; }
+        msg.innerHTML = `<div class="err">${esc(j.error || 'The client could not be added.')}</div>`;
+      } catch { msg.innerHTML = '<div class="err">Could not reach umfula.</div>'; }
+      btn.disabled = false;
+    };
+  }
   const form = el.querySelector('#adopt');
   if (form && !form.dataset.wired) {
     form.dataset.wired = '1';
@@ -578,7 +649,7 @@ function wire(el) {
 function renderList() {
   const btn = (type, id, label) => `<button class="rowbtn" data-sel="${type}" data-id="${esc(id)}">${esc(label)}</button>`;
   $('list').innerHTML = `<h3 style="margin-top:0">Streams</h3><table><tr><th>Stream</th><th>Source</th><th>State</th><th class="n">In</th><th class="n">Out</th><th class="n">Clients</th></tr>${model.streams.map(s => `<tr><td>${btn('stream', s.name, s.name)}</td><td class="dim">${esc(s.source)}</td><td><span class="status" style="margin:0"><span class="dot ${esc(s.state)}"></span>${esc(STATE_TEXT[s.state] || s.state)}</span></td><td class="n">${fmtRate(s.state === 'live' ? s.inRate : 0)}</td><td class="n">${fmtRate(s.outRate)}</td><td class="n">${s.client_list.length}</td></tr>`).join('') || '<tr><td colspan="6" class="dim">No streams.</td></tr>'}</table>
-    <h3>Clients</h3><table><tr><th>Client</th><th>Program</th><th class="n">Connections</th><th class="n">Rate</th></tr>${model.clients.map(g => `<tr><td>${btn('client', g.id, g.ip)}</td><td class="dim">${esc(g.ua || 'unknown')}</td><td class="n">${g.conns.length}</td><td class="n">${fmtRate(g.rate)}</td></tr>`).join('') || '<tr><td colspan="4" class="dim">No clients are connected.</td></tr>'}</table>
+    <h3>Clients</h3><table><tr><th>Client</th><th>Program</th><th class="n">Connections</th><th class="n">Rate</th></tr>${model.clients.map(g => `<tr><td>${btn('client', g.id, g.added ? g.added.name : g.ip)}${g.added ? `<div class="dim">${esc(outLabel(g.added.output))} · ${esc(g.added.stream)}</div>` : ''}</td><td class="dim">${esc(g.conns.length ? (g.added ? g.ip + ' · ' : '') + (g.ua || 'unknown') : 'not connected')}</td><td class="n">${g.conns.length}</td><td class="n">${g.conns.length ? fmtRate(g.rate) : '–'}</td></tr>`).join('') || '<tr><td colspan="4" class="dim">No clients yet.</td></tr>'}</table>
     <h3>Cameras found on the network</h3><table><tr><th>Camera</th><th>Address</th><th>Model</th><th>State</th></tr>${data.cameras.map(c => `<tr><td>${btn('device', 'cam:' + c.instance, c.instance)}</td><td>${esc(c.ip)}</td><td class="dim">${esc(c.product || '')}</td><td>${c.streams.length ? 'Adopted' : (c.linked || []).length ? 'Through a restreamer only' : c.rtsp === 'ok' ? 'Can be adopted' : c.rtsp === 'closed' ? 'No RTSP' : 'Checking'}</td></tr>`).join('') || `<tr><td colspan="4" class="dim">${data.discovery.enabled ? 'None found yet.' : 'Discovery is off.'}</td></tr>`}</table>`;
   wire($('list'));
 }
@@ -590,6 +661,7 @@ function setView(list) {
   if (listView) renderList(); else draw();
 }
 $('viewbtn').onclick = () => setView(!listView);
+$('addbtn').onclick = () => select({ type: 'add', id: selected && selected.type === 'stream' ? selected.id : '' });
 // A phone is too narrow for the map; start with the list there.
 if (innerWidth < 640) setView(true);
 
@@ -606,7 +678,7 @@ async function refresh() {
     $('note').textContent = !data.discovery.enabled ? '' : data.discovery.error ? 'Camera discovery failed: ' + data.discovery.error : free ? free + (free === 1 ? ' camera' : ' cameras') + ' on the network can be adopted. Click one to start.' : '';
     if (firstLoad) {
       firstLoad = false;
-      const m = location.hash.match(/^#(stream|device|client|hub)=(.*)$/);
+      const m = location.hash.match(/^#(stream|device|client|hub|add)=(.*)$/);
       if (m) selected = { type: m[1], id: decodeURIComponent(m[2]) };
     }
     renderDetail(); if (listView) renderList(); else draw();
