@@ -244,7 +244,7 @@ let css = {}, hits = [], links = [], W = 0, H = 0;
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 function readCss() {
   const g = getComputedStyle(document.documentElement);
-  for (const k of ['surface', 'raised', 'sunken', 'text', 'text-2', 'muted', 'line', 'flow', 'good', 'warning', 'critical']) css[k] = g.getPropertyValue('--' + k).trim();
+  for (const k of ['surface', 'raised', 'sunken', 'text', 'text-2', 'muted', 'line', 'flow', 'in', 'out', 'good', 'warning', 'critical']) css[k] = g.getPropertyValue('--' + k).trim();
 }
 function fit(text, max) {
   text = String(text);
@@ -304,6 +304,25 @@ function selKeys(sel) {
   if (sel.type === 'device' || sel.type === 'client') return [sel.id];
   return null;
 }
+// A column heading: name, a count in a pill, a short note, and a rule under
+// it with an accent in the column's colour (blue coming in, orange going out).
+function colTitle(text, count, note, x, w, right, accent) {
+  const dir = right ? -1 : 1, edge = right ? x + w : x;
+  ctx.textAlign = right ? 'right' : 'left';
+  ctx.font = '600 14px system-ui, sans-serif'; ctx.fillStyle = css.text;
+  ctx.fillText(text, edge, TITLE_Y);
+  let at = edge + dir * (ctx.measureText(text).width + 8);
+  ctx.font = '600 11.5px system-ui, sans-serif';
+  const pw = Math.max(22, ctx.measureText(count).width + 14);
+  rr(right ? at - pw : at, TITLE_Y - 9, pw, 18, 9); ctx.fillStyle = css.sunken; ctx.fill(); ctx.strokeStyle = css.line; ctx.lineWidth = 1; ctx.stroke();
+  ctx.textAlign = 'center'; ctx.fillStyle = css['text-2']; ctx.fillText(count, (right ? at - pw : at) + pw / 2, TITLE_Y + 0.5);
+  at += dir * (pw + 8);
+  ctx.textAlign = right ? 'right' : 'left'; ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = css.muted;
+  const room = right ? at - x : x + w - at;
+  if (ctx.measureText(note).width <= room) ctx.fillText(note, at, TITLE_Y + 0.5);
+  ctx.fillStyle = css.line; ctx.fillRect(x, TITLE_Y + 14, w, 1);
+  ctx.fillStyle = accent; rr(right ? x + w - 36 : x, TITLE_Y + 13, 36, 3, 1.5); ctx.fill();
+}
 let lay = null;
 function draw(now = performance.now()) {
   if (!model || listView) return;
@@ -319,9 +338,9 @@ function draw(now = performance.now()) {
   ctx.clearRect(0, 0, W, H);
   ctx.textBaseline = 'middle';
   // column titles
-  ctx.font = '600 11.5px system-ui, sans-serif'; ctx.fillStyle = css.muted;
-  ctx.textAlign = 'left'; ctx.fillText('CAMERAS AND SOURCES', PAD, TITLE_Y);
-  ctx.textAlign = 'right'; ctx.fillText('CLIENTS', W - PAD, TITLE_Y);
+  const conns = model.hub.clients;
+  colTitle('Cameras and sources', model.devices.length, model.hub.live + ' of ' + model.streams.length + ' streams live', PAD, lay.leftW, false, css.in);
+  colTitle('Clients', model.clients.length, conns + (conns === 1 ? ' connection' : ' connections'), W - PAD - lay.rightW, lay.rightW, true, css.out);
   ctx.textAlign = 'left';
   const focus = selKeys(hover) || selKeys(selected);
   // links
