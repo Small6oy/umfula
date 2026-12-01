@@ -112,7 +112,7 @@ impl Packetizer {
 
 /// Splits a frame of 4-byte length-prefixed NAL units. Stops at the first
 /// malformed length instead of reading past the end.
-pub(crate) fn nal_units(frame: &[u8]) -> Vec<&[u8]> {
+pub fn nal_units(frame: &[u8]) -> Vec<&[u8]> {
     let mut nals = Vec::new();
     let mut rest = frame;
     while rest.len() >= 4 {
