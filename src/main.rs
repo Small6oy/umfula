@@ -108,7 +108,8 @@ async fn main() -> anyhow::Result<()> {
     if !saved.streams.is_empty() {
         info!("{} adopted stream(s) from the data folder", saved.streams.len());
     }
-    let hub = hub::Hub::start(&cfg, &saved.streams, &saved.replaced);
+    let set_aside = saved.replaced.keys().cloned().collect();
+    let hub = hub::Hub::start(&cfg, &saved.streams, &set_aside);
     let clients = std::sync::Arc::new(clients::Clients::load(cfg.data_dir.as_deref())?);
     if !clients.list().is_empty() {
         info!("{} added client(s) from the data folder", clients.list().len());

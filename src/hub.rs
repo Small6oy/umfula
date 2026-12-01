@@ -269,17 +269,17 @@ fn spawn_stream(name: &str, cfg: &StreamConfig, adopted: bool) -> Entry {
 
 impl Hub {
     /// Creates the hub and starts one source task per stream. `adopted` are
-    /// the streams added from the status page. A name in the config file wins,
-    /// unless the adoption was made to replace it (`replaced`).
+    /// the streams managed from the status page. A name in the config file
+    /// wins, unless that config stream was set aside on the page (`set_aside`).
     pub fn start(
         cfg: &Config,
         adopted: &BTreeMap<String, StreamConfig>,
-        replaced: &BTreeSet<String>,
+        set_aside: &BTreeSet<String>,
     ) -> Arc<Self> {
         let mut streams = BTreeMap::new();
         for (name, sc) in &cfg.streams {
-            if replaced.contains(name) && adopted.contains_key(name) {
-                info!(stream = %name, "config stream replaced by an adopted camera");
+            if set_aside.contains(name) {
+                info!(stream = %name, "config stream set aside: the status page manages it");
                 continue;
             }
             streams.insert(name.clone(), spawn_stream(name, sc, false));
@@ -338,6 +338,22 @@ impl Hub {
         }
         streams.insert(name.to_string(), spawn_stream(name, cfg, adopted));
         info!(stream = %name, "stream source changed");
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<StreamState>> {
+        Some(self.streams.read().unwrap().get(name)?.state.clone())
+    }
+
+    /// Drops a stream of any kind and disconnects its clients. Used when a
+    /// stream is renamed or a config stream is set aside.
+    pub fn drop_stream(&self, name: &str) -> bool {
+        let Some(entry) = self.streams.write().unwrap().remove(name) else {
+            return false;
+        };
+        entry.task.abort();
+        entry.state.info.send_replace(None);
+        info!(stream = %name, "stream dropped");
+        true
     }
 
     /// Removes an adopted stream and disconnects its clients.

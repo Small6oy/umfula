@@ -59,9 +59,12 @@ pub async fn serve(listen: String, app: App) -> anyhow::Result<()> {
         .route("/api/adopt", post(adopt))
         .route("/api/adopt/check", post(adopt_check))
         .route("/api/link", post(link))
-        .route("/api/streams/{name}", delete(remove))
+        .route("/api/streams/{name}", delete(remove).patch(edit_stream))
+        .route("/api/sources", post(add_source))
+        .route("/api/labels", post(set_label))
+
         .route("/api/clients", post(add_client))
-        .route("/api/clients/{id}", delete(remove_client))
+        .route("/api/clients/{id}", delete(remove_client).patch(edit_client))
         .with_state(app);
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
@@ -69,6 +72,21 @@ pub async fn serve(listen: String, app: App) -> anyhow::Result<()> {
     info!("HTTP listening on {listen}");
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+/// The discovered camera a stream comes straight from, if any: recorded when
+/// it was adopted, or recognised by its address.
+fn camera_of(
+    s: &hub::StreamState,
+    origins: &BTreeMap<String, String>,
+    found: &[Camera],
+) -> Option<String> {
+    origins.get(&s.name).cloned().or_else(|| {
+        found
+            .iter()
+            .find(|c| c.ip.to_string() == s.source_host || c.host == s.source_host)
+            .map(|c| c.instance.clone())
+    })
 }
 
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -79,10 +97,12 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
 /// rates from two polls and `uptime_ms`.
 async fn streams(State(app): State<App>) -> impl IntoResponse {
     let all = app.hub.streams();
-    let (links, replaced) = {
+    let (links, replaced, origins, labels) = {
         let saved = app.saved.lock().await;
-        (saved.links.clone(), saved.replaced.clone())
+        (saved.links.clone(), saved.replaced.clone(), saved.origins.clone(), saved.labels.clone())
     };
+    let found = app.discovery.list();
+    let can_edit = app.data_dir.is_some();
     let list: Vec<Value> = all
         .iter()
         .map(|s| {
@@ -109,7 +129,18 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
                 "source": s.source_display,
                 "source_host": s.source_host,
                 "adopted": s.adopted,
-                "replaced_config": replaced.contains(&s.name),
+                "replaced_config": replaced.values().any(|page| page == &s.name),
+                // What kind of source this is decides what the page lets you change.
+                "kind": if camera_of(s, &origins, &found).is_some() { "camera" } else { "rtsp" },
+                "camera": camera_of(s, &origins, &found),
+                "username": url::Url::parse(&s.cfg.source).ok().map(|u| u.username().to_string()).filter(|u| !u.is_empty()),
+                "editable": {
+                    "name": can_edit,
+                    "login": can_edit,
+                    "on_demand": can_edit,
+                    // A camera's address and path come from discovery.
+                    "url": can_edit && camera_of(s, &origins, &found).is_none(),
+                },
                 "linked_camera": links.get(&s.name),
                 "on_demand": s.cfg.on_demand,
                 "state": snap.state.as_str(),
@@ -126,9 +157,7 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
             })
         })
         .collect();
-    let cameras: Vec<Value> = app
-        .discovery
-        .list()
+    let cameras: Vec<Value> = found
         .iter()
         .map(|c| {
             let ip = c.ip.to_string();
@@ -162,6 +191,7 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
         "rtsp_port": app.rtsp_port,
         "discovery": { "enabled": app.discovery.enabled, "error": app.discovery.error() },
         "adopt_enabled": app.data_dir.is_some(),
+        "labels": labels,
         "streams": list,
         "cameras": cameras,
         "outputs": clients::outputs_json(),
@@ -356,7 +386,7 @@ async fn adopt(State(app): State<App>, Json(req): Json<AdoptRequest>) -> Respons
         if wanted.replace.is_some() {
             app.hub.set(name, cfg, true);
             if app.config_streams.contains_key(name) {
-                saved.replaced.insert(name.clone());
+                saved.replaced.insert(name.clone(), name.clone());
             }
             saved.links.remove(name);
         } else if let Err(e) = app.hub.add(name, cfg) {
@@ -367,6 +397,7 @@ async fn adopt(State(app): State<App>, Json(req): Json<AdoptRequest>) -> Respons
         {
             saved.links.insert(other.clone(), camera.instance.clone());
         }
+        saved.origins.insert(name.clone(), camera.instance.clone());
         added.push(json!({
             "name": name,
             "replaced": wanted.replace.is_some(),
@@ -392,26 +423,43 @@ async fn remove(State(app): State<App>, Path(name): Path<String>) -> Response {
         return error(StatusCode::CONFLICT, "adopting is off: set data_dir in the config file");
     };
     let mut saved = app.saved.lock().await;
+    // A page stream that stands in for a config-file stream: removing it
+    // brings the config-file one back, under its own name.
+    let stood_in_for = saved
+        .replaced
+        .iter()
+        .find(|(_, page)| *page == &name)
+        .map(|(config, _)| config.clone());
+    // Added clients keep working when a config stream comes back (they are
+    // moved to its name); a plain removal would leave them with nothing.
+    let comes_back = stood_in_for.as_ref().is_some_and(|c| app.config_streams.contains_key(c));
     let users = app.clients.on_stream(&name);
-    if !users.is_empty() {
+    if !comes_back && !users.is_empty() {
         return error(
             StatusCode::CONFLICT,
             format!("remove the clients added for it first: {}", users.join(", ")),
         );
     }
-    let restored = match app.config_streams.get(&name) {
-        Some(original) if saved.replaced.contains(&name) => {
-            app.hub.set(&name, original, false);
-            saved.replaced.remove(&name);
+    let restored = match stood_in_for.as_ref().and_then(|c| Some((c, app.config_streams.get(c)?))) {
+        Some((config_name, original)) => {
+            app.hub.drop_stream(&name);
+            app.hub.set(config_name, original, false);
+            if config_name != &name
+                && let Err(e) = app.clients.rename_stream(&name, config_name)
+            {
+                warn!("clients not moved to {config_name}: {e}");
+            }
+            saved.replaced.remove(config_name);
             true
         }
-        _ => {
+        None => {
             if let Err(e) = app.hub.remove(&name) {
                 return error(StatusCode::CONFLICT, e);
             }
             false
         }
     };
+    saved.origins.remove(&name);
     saved.links.remove(&name);
     saved.streams = app.hub.adopted();
     if let Err(e) = store::save(&dir, &saved) {
@@ -481,6 +529,243 @@ async fn remove_client(State(app): State<App>, Path(id): Path<String>) -> Respon
     let _guard = app.saved.lock().await;
     match app.clients.remove(&id) {
         Ok(c) => Json(json!({ "removed": c.id })).into_response(),
+        Err(e) => error(StatusCode::CONFLICT, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SourceRequest {
+    name: String,
+    url: String,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    on_demand: Option<bool>,
+}
+
+/// Parses an RTSP URL typed on the page and applies a separate login to it.
+fn rtsp_url(text: &str, username: Option<&str>, password: Option<&str>) -> Result<url::Url, String> {
+    let mut url = url::Url::parse(text.trim()).map_err(|_| "that is not a URL".to_string())?;
+    if url.scheme() != "rtsp" || url.host_str().is_none() {
+        return Err("the URL must start with rtsp:// and name a host".into());
+    }
+    if let Some(user) = username {
+        url.set_username(user).map_err(|_| "cannot use that user name".to_string())?;
+        if user.is_empty() {
+            let _ = url.set_password(None);
+        }
+    }
+    if let Some(pw) = password.filter(|p| !p.is_empty()) {
+        url.set_password(Some(pw)).map_err(|_| "cannot use that password".to_string())?;
+    }
+    Ok(url)
+}
+
+/// Adds an RTSP source by URL, after checking that it answers.
+async fn add_source(State(app): State<App>, Json(req): Json<SourceRequest>) -> Response {
+    let Some(dir) = app.data_dir.clone() else {
+        return error(StatusCode::CONFLICT, "adding sources is off: set data_dir in the config file");
+    };
+    let name = req.name.trim();
+    if !valid_stream_name(name) {
+        return error(StatusCode::BAD_REQUEST, "name: use letters, digits, '-', '_' and '.' only");
+    }
+    let url = match rtsp_url(&req.url, req.username.as_deref(), req.password.as_deref()) {
+        Ok(u) => u,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    let mut saved = app.saved.lock().await;
+    if app.hub.contains(name) {
+        return error(StatusCode::CONFLICT, format!("a stream named {name} already exists"));
+    }
+    let mut cfg = StreamConfig::with_source(url.into());
+    cfg.on_demand = req.on_demand.unwrap_or(true);
+    if let Err(e) = hub::probe(&cfg).await {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, format!("the source did not answer: {e}"));
+    }
+    if let Err(e) = app.hub.add(name, &cfg) {
+        return error(StatusCode::CONFLICT, e);
+    }
+    saved.streams = app.hub.adopted();
+    if let Err(e) = store::save(&dir, &saved) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, format!("added, but not saved: {e:#}"));
+    }
+    Json(json!({ "added": name })).into_response()
+}
+
+#[derive(Deserialize)]
+struct EditStreamRequest {
+    #[serde(default)]
+    name: Option<String>,
+    /// Only for RTSP sources; a camera's address comes from discovery.
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    /// Empty or missing keeps the current password.
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    on_demand: Option<bool>,
+}
+
+/// Changes a stream. What may change depends on its kind: the name, login and
+/// on-demand setting always; the URL only for an RTSP source. A stream from
+/// the config file is not rewritten there: the changed copy is saved in the
+/// data folder and the config-file one is set aside until this one is removed.
+async fn edit_stream(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    Json(req): Json<EditStreamRequest>,
+) -> Response {
+    let Some(dir) = app.data_dir.clone() else {
+        return error(StatusCode::CONFLICT, "editing is off: set data_dir in the config file");
+    };
+    let mut saved = app.saved.lock().await;
+    let Some(stream) = app.hub.get(&name) else {
+        return error(StatusCode::NOT_FOUND, format!("no stream named {name}"));
+    };
+    let is_camera = camera_of(&stream, &saved.origins, &app.discovery.list()).is_some();
+    let Ok(current) = url::Url::parse(&stream.cfg.source) else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "the current source is not a URL");
+    };
+    let base = match &req.url {
+        Some(_) if is_camera => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "this stream comes from a discovered camera: its address is not editable",
+            );
+        }
+        Some(text) => {
+            // A new URL keeps the current login unless it brings its own.
+            let mut u = match rtsp_url(text, None, None) {
+                Ok(u) => u,
+                Err(e) => return error(StatusCode::BAD_REQUEST, e),
+            };
+            if u.username().is_empty() && !current.username().is_empty() {
+                let _ = u.set_username(current.username());
+                let _ = u.set_password(current.password());
+            }
+            u
+        }
+        None => current,
+    };
+    let url = match rtsp_url(base.as_str(), req.username.as_deref(), req.password.as_deref()) {
+        Ok(u) => u,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    let mut cfg = stream.cfg.clone();
+    cfg.source = url.into();
+    if let Some(on_demand) = req.on_demand {
+        cfg.on_demand = on_demand;
+    }
+    let new_name = req.name.as_deref().map(str::trim).unwrap_or(&name).to_string();
+    if !valid_stream_name(&new_name) {
+        return error(StatusCode::BAD_REQUEST, "name: use letters, digits, '-', '_' and '.' only");
+    }
+    let renamed = new_name != name;
+    if renamed && app.hub.contains(&new_name) {
+        return error(StatusCode::CONFLICT, format!("a stream named {new_name} already exists"));
+    }
+    let source_changed = cfg.source != stream.cfg.source;
+    if !renamed && !source_changed && cfg.on_demand == stream.cfg.on_demand {
+        return Json(json!({ "name": name, "changed": false })).into_response();
+    }
+    if source_changed && let Err(e) = hub::probe(&cfg).await {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("the source did not answer with these settings, so nothing was changed: {e}"),
+        );
+    }
+
+    // Apply: the stream becomes (or stays) page-managed under its new name.
+    if !stream.adopted {
+        saved.replaced.insert(name.clone(), new_name.clone());
+    } else if renamed {
+        for page in saved.replaced.values_mut().filter(|p| **p == name) {
+            *page = new_name.clone();
+        }
+    }
+    if renamed {
+        app.hub.drop_stream(&name);
+        let state = &mut *saved;
+        for map in [&mut state.links, &mut state.origins] {
+            if let Some(v) = map.remove(&name) {
+                map.insert(new_name.clone(), v);
+            }
+        }
+        if let Err(e) = app.clients.rename_stream(&name, &new_name) {
+            warn!("clients not moved to {new_name}: {e}");
+        }
+    }
+    app.hub.set(&new_name, &cfg, true);
+    saved.streams = app.hub.adopted();
+    if let Err(e) = store::save(&dir, &saved) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, format!("changed, but not saved: {e:#}"));
+    }
+    Json(json!({ "name": new_name, "changed": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct LabelRequest {
+    host: String,
+    /// The name to show for this source, or null/empty to go back to its address.
+    label: Option<String>,
+}
+
+/// Names an RTSP source on the map. Cameras found on the network keep the
+/// name they announce.
+async fn set_label(State(app): State<App>, Json(req): Json<LabelRequest>) -> Response {
+    let Some(dir) = app.data_dir.clone() else {
+        return error(StatusCode::CONFLICT, "editing is off: set data_dir in the config file");
+    };
+    let label = req.label.as_deref().map(str::trim).filter(|l| !l.is_empty());
+    if label.is_some_and(|l| l.len() > 64 || l.chars().any(char::is_control)) {
+        return error(StatusCode::BAD_REQUEST, "use a name of up to 64 characters");
+    }
+    let mut saved = app.saved.lock().await;
+    match label {
+        Some(l) => saved.labels.insert(req.host.clone(), l.to_string()),
+        None => saved.labels.remove(&req.host),
+    };
+    saved.streams = app.hub.adopted();
+    if let Err(e) = store::save(&dir, &saved) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, format!("not saved: {e:#}"));
+    }
+    Json(json!({ "host": req.host, "label": label })).into_response()
+}
+
+#[derive(Deserialize)]
+struct EditClientRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    stream: Option<String>,
+    /// Present and empty clears the address.
+    #[serde(default)]
+    address: Option<String>,
+}
+
+/// Changes an added client's name, stream or address. Its output type is
+/// fixed: remove it and add it again to change that.
+async fn edit_client(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(req): Json<EditClientRequest>,
+) -> Response {
+    let _guard = app.saved.lock().await;
+    if let Some(stream) = &req.stream
+        && !app.hub.contains(stream)
+    {
+        return error(StatusCode::NOT_FOUND, format!("no stream named {stream}"));
+    }
+    let address = req
+        .address
+        .map(|a| Some(a.trim().to_string()).filter(|a| !a.is_empty()));
+    match app.clients.update(&id, req.name.as_deref(), req.stream.as_deref(), address) {
+        Ok(c) => Json(json!({ "client": c })).into_response(),
         Err(e) => error(StatusCode::CONFLICT, e),
     }
 }
