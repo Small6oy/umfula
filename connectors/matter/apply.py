@@ -158,6 +158,20 @@ edit(cpp, [
 '''),
 ])
 
+# mDNS: the SDK listens on every interface that is up. On a container host that is dozens of Docker bridges and veth
+# pairs, each costing a socket, until the app runs out of them (CHIP_ERROR_ENDPOINT_POOL_FULL) and cannot even accept
+# the TCP connection a snapshot needs. Skip container plumbing.
+edit("src/lib/dnssd/minimal_mdns/AddressPolicy_DefaultImpl.cpp", [
+    ('''    // skip IEEE 802.15.4 / Thread interfaces''', '''    // UMFULA: skip container plumbing (Docker bridges, veth pairs, libvirt); see connectors/matter/apply.py.
+    if (strncmp(name, "veth", 4) == 0 || strncmp(name, "docker", 6) == 0 || strncmp(name, "br-", 3) == 0 ||
+        strncmp(name, "virbr", 5) == 0)
+    {
+        return false;
+    }
+
+    // skip IEEE 802.15.4 / Thread interfaces'''),
+])
+
 # Snapshot streams: under umfula there is no capture pipeline to keep running; snapshots are taken on request.
 edit(cpp, [
     ('''        ChipLogError(Camera, "Snapshot streamID : %u not found", streamID);
@@ -191,8 +205,59 @@ edit(cpp, [
 # The snapshot helper goes at the end of the file.
 p = chip / cpp
 s = p.read_text()
-if "CameraDevice::UmfulaCaptureSnapshot" not in s:
+if "UmfulaDecodeToJpeg" not in s:
+    if "CameraDevice::UmfulaCaptureSnapshot" in s:  # older version of the helper: replace it
+        s = s[: s.index("\n// UMFULA: a snapshot under umfula.")] + "\n"
     s += '''
+// UMFULA: decodes one H.264 key frame (Annex-B, with SPS/PPS) and encodes it as JPEG at w x h (letterboxed).
+static constexpr size_t kUmfulaMaxSnapshotBytes = 60000;
+static bool UmfulaDecodeToJpeg(const std::vector<uint8_t> & key, uint16_t w, uint16_t h, int quality, std::vector<uint8_t> & out)
+{
+    std::string desc = "appsrc name=src caps=video/x-h264,stream-format=byte-stream,alignment=au ! avdec_h264 ! videoconvert ! "
+                       "videoscale add-borders=true ! video/x-raw,width=" +
+        std::to_string(w) + ",height=" + std::to_string(h) + " ! jpegenc quality=" + std::to_string(quality) +
+        " ! appsink name=sink sync=false";
+    GError * err          = nullptr;
+    GstElement * pipeline = gst_parse_launch(desc.c_str(), &err);
+    if (pipeline == nullptr)
+    {
+        ChipLogError(Camera, "umfula snapshot pipeline: %s", err ? err->message : "unknown");
+        if (err)
+            g_error_free(err);
+        return false;
+    }
+    GstElement * appsrc  = gst_bin_get_by_name(GST_BIN(pipeline), "src");
+    GstElement * appsink = gst_bin_get_by_name(GST_BIN(pipeline), "sink");
+    gst_element_set_state(pipeline, GST_STATE_PLAYING);
+    GstBuffer * buf = gst_buffer_new_allocate(nullptr, key.size(), nullptr);
+    gst_buffer_fill(buf, 0, key.data(), key.size());
+    gst_app_src_push_buffer(GST_APP_SRC(appsrc), buf); // takes the buffer
+    gst_app_src_end_of_stream(GST_APP_SRC(appsrc));
+    GstSample * sample = gst_app_sink_try_pull_sample(GST_APP_SINK(appsink), 5 * GST_SECOND);
+    bool ok            = false;
+    if (sample != nullptr)
+    {
+        GstBuffer * jpeg = gst_sample_get_buffer(sample);
+        GstMapInfo map;
+        if (jpeg != nullptr && gst_buffer_map(jpeg, &map, GST_MAP_READ))
+        {
+            out.assign(map.data, map.data + map.size);
+            gst_buffer_unmap(jpeg, &map);
+            ok = true;
+        }
+        gst_sample_unref(sample);
+    }
+    else
+    {
+        ChipLogError(Camera, "umfula snapshot: no JPEG from the decoder");
+    }
+    gst_element_set_state(pipeline, GST_STATE_NULL);
+    gst_object_unref(appsrc);
+    gst_object_unref(appsink);
+    gst_object_unref(pipeline);
+    return ok;
+}
+
 // UMFULA: a snapshot under umfula. Takes the next key frame of the camera's stream (sub when mapped, as it is
 // smaller) and decodes it to JPEG at the requested size. Runs only when a controller asks for a snapshot.
 CameraError CameraDevice::UmfulaCaptureSnapshot(const VideoResolutionStruct & resolution, ImageSnapshot & outImageSnapshot)
@@ -224,50 +289,26 @@ CameraError CameraDevice::UmfulaCaptureSnapshot(const VideoResolutionStruct & re
     }
 
     uint16_t w = resolution.width ? resolution.width : 640, h = resolution.height ? resolution.height : 360;
-    std::string desc = "appsrc name=src caps=video/x-h264,stream-format=byte-stream,alignment=au ! "
-                       "avdec_h264 ! videoconvert ! videoscale ! video/x-raw,width=" +
-        std::to_string(w) + ",height=" + std::to_string(h) + " ! jpegenc quality=85 ! appsink name=sink sync=false";
-    GError * err          = nullptr;
-    GstElement * pipeline = gst_parse_launch(desc.c_str(), &err);
-    if (pipeline == nullptr)
-    {
-        ChipLogError(Camera, "umfula snapshot pipeline: %s", err ? err->message : "unknown");
-        if (err)
-            g_error_free(err);
-        return CameraError::ERROR_CAPTURE_SNAPSHOT_FAILED;
-    }
-    GstElement * appsrc  = gst_bin_get_by_name(GST_BIN(pipeline), "src");
-    GstElement * appsink = gst_bin_get_by_name(GST_BIN(pipeline), "sink");
-    gst_element_set_state(pipeline, GST_STATE_PLAYING);
-    GstBuffer * buf = gst_buffer_new_allocate(nullptr, key.size(), nullptr);
-    gst_buffer_fill(buf, 0, key.data(), key.size());
-    gst_app_src_push_buffer(GST_APP_SRC(appsrc), buf); // takes the buffer
-    gst_app_src_end_of_stream(GST_APP_SRC(appsrc));
-    GstSample * sample = gst_app_sink_try_pull_sample(GST_APP_SINK(appsink), 5 * GST_SECOND);
+    // Matter caps a snapshot at about 62 KiB; lower the JPEG quality until the picture fits.
     CameraError result = CameraError::ERROR_CAPTURE_SNAPSHOT_FAILED;
-    if (sample != nullptr)
+    for (int quality : { 85, 70, 55, 40, 25 })
     {
-        GstBuffer * out = gst_sample_get_buffer(sample);
-        GstMapInfo map;
-        if (out != nullptr && gst_buffer_map(out, &map, GST_MAP_READ))
+        std::vector<uint8_t> jpeg;
+        if (!UmfulaDecodeToJpeg(key, w, h, quality, jpeg))
         {
-            outImageSnapshot.data.assign(map.data, map.data + map.size);
+            break;
+        }
+        if (jpeg.size() <= kUmfulaMaxSnapshotBytes || quality == 25)
+        {
+            ChipLogProgress(Camera, "umfula snapshot: %u bytes, %ux%u, quality %d", static_cast<unsigned>(jpeg.size()), w, h,
+                            quality);
+            outImageSnapshot.data       = std::move(jpeg);
             outImageSnapshot.imageRes   = { w, h };
             outImageSnapshot.imageCodec = ImageCodecEnum::kJpeg;
-            gst_buffer_unmap(out, &map);
-            result = CameraError::SUCCESS;
-            ChipLogProgress(Camera, "umfula snapshot: %u bytes, %ux%u", static_cast<unsigned>(map.size), w, h);
+            result                      = CameraError::SUCCESS;
+            break;
         }
-        gst_sample_unref(sample);
     }
-    else
-    {
-        ChipLogError(Camera, "umfula snapshot: no JPEG from the decoder");
-    }
-    gst_element_set_state(pipeline, GST_STATE_NULL);
-    gst_object_unref(appsrc);
-    gst_object_unref(appsink);
-    gst_object_unref(pipeline);
     return result;
 }
 '''

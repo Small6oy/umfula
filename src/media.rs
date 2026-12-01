@@ -122,12 +122,16 @@ async fn handle(conn: UnixStream, hub: &Hub, allowed: &[String], label: &str) ->
                 None => return Ok(()),
                 Some("PLAY") if sub.is_none() => {
                     sub = hub.subscribe(name, nowhere(), label);
-                    if sub.is_none() {
+                    let Some(s) = sub.as_mut() else {
                         return send(&mut wr, END, 0, 0, b"stream removed").await;
-                    }
+                    };
                     info!(client = %label, stream = %name, "connector started watching");
                     need_key = true;
                     clock = Clock::default();
+                    // Start from the cached key frame (and what followed it), so the picture comes at once.
+                    for item in s.start_live() {
+                        forward(&mut wr, &item, track, &mut need_key, &mut clock, &mut out, &sub).await?;
+                    }
                 }
                 Some("STOP") => {
                     if sub.take().is_some() {
@@ -138,22 +142,7 @@ async fn handle(conn: UnixStream, hub: &Hub, allowed: &[String], label: &str) ->
             },
             item = next => match item {
                 Some(Ok(item)) => {
-                    let Item::Frame { track: t, timestamp, key, data } = &*item else { continue };
-                    if *t != track || (need_key && !key) {
-                        continue;
-                    }
-                    need_key = false;
-                    out.clear();
-                    for nal in crate::rtp::nal_units(data) {
-                        out.extend_from_slice(&[0, 0, 0, 1]);
-                        out.extend_from_slice(nal);
-                    }
-                    if let Some(c) = &sub {
-                        c.client.frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        c.client.bytes.fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                        c.client.playing.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    send(&mut wr, FRAME, *key as u8, clock.map(*timestamp), &out).await?;
+                    forward(&mut wr, &item, track, &mut need_key, &mut clock, &mut out, &sub).await?;
                 }
                 Some(Err(RecvError::Lagged(n))) => {
                     if let Some(c) = &sub {
@@ -167,6 +156,35 @@ async fn handle(conn: UnixStream, hub: &Hub, allowed: &[String], label: &str) ->
             },
         }
     }
+}
+
+/// Sends one hub item to the connector if it is a frame of the video track.
+/// Before the first key frame, frames are skipped.
+async fn forward(
+    wr: &mut (impl AsyncWriteExt + Unpin),
+    item: &Item,
+    track: usize,
+    need_key: &mut bool,
+    clock: &mut Clock,
+    out: &mut Vec<u8>,
+    sub: &Option<Subscription>,
+) -> std::io::Result<()> {
+    let Item::Frame { track: t, timestamp, key, data } = item else { return Ok(()) };
+    if *t != track || (*need_key && !key) {
+        return Ok(());
+    }
+    *need_key = false;
+    out.clear();
+    for nal in crate::rtp::nal_units(data) {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    if let Some(c) = sub {
+        c.client.frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        c.client.bytes.fetch_add(out.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        c.client.playing.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    send(wr, FRAME, *key as u8, clock.map(*timestamp), out).await
 }
 
 /// Maps 90 kHz RTP time to µs on CLOCK_MONOTONIC_RAW, the clock rhkd uses
