@@ -182,6 +182,8 @@ void UmfulaVideoSource::SetPlaying(bool play)
         return;
     if (SendLine(mFd, play ? "PLAY\n" : "STOP\n"))
     {
+        if (play)
+            mReanchor = true;
         mPlaying = play;
         ChipLogProgress(Camera, "umfula: %s %s", play ? "playing" : "paused (nobody watching)", mStream.c_str());
     }
@@ -203,9 +205,12 @@ void UmfulaVideoSource::Run(Sink sink)
 {
     std::vector<uint8_t> body;
     // umfula stamps frames on CLOCK_MONOTONIC_RAW; map them onto steady_clock milliseconds, which the
-    // camera-app's own pipeline uses, keeping the frame spacing.
+    // camera-app's own pipeline uses. On PLAY umfula first sends its cache (everything since the last key frame,
+    // up to a few seconds old), then live frames. The offset follows the freshest frame seen since PLAY
+    // (smallest arrival delay): the cached key frame is stamped with its arrival time, so the pre-roll buffer
+    // does not drop it as older than the viewer, the cache plays out quickly and live frames keep the camera's
+    // spacing. Stamps never exceed arrival time and never go backwards.
     int64_t offsetMs = 0;
-    bool first       = true;
     while (!mStop)
     {
         uint8_t type = 0, flags = 0;
@@ -220,12 +225,10 @@ void UmfulaVideoSource::Run(Sink sink)
         }
         if (type != kFrame)
             continue;
-        if (first)
-        {
-            auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch());
-            offsetMs = now.count() - tsUs / 1000;
-            first    = false;
-        }
+        int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        int64_t candidate = now - tsUs / 1000;
+        if (mReanchor.exchange(false) || candidate < offsetMs)
+            offsetMs = candidate;
         sink(body.data(), body.size(), offsetMs + tsUs / 1000, (flags & 1) != 0);
     }
 }

@@ -424,4 +424,22 @@ void DefaultMediaController::RegisterTransportImpl(Transport * transport, const 
 }"""),
 ], marker="UMFULA-DEMAND")
 
+# A commissioned camera keeps TCP connections to its controller. After a restart those closing connections still
+# hold the port, and the SDK binds its TCP listener without SO_REUSEADDR, so Server init failed with EADDRINUSE and
+# the app aborted, 1-4 times per restart. Set SO_REUSEADDR (not SO_REUSEPORT) on every TCP bind, as servers do.
+edit("src/inet/TCPEndPointImplSockets.cpp", [
+    ("""    CHIP_ERROR res = GetSocket(addrType);
+
+    if (res == CHIP_NO_ERROR && reuseAddr)""",
+     """    CHIP_ERROR res = GetSocket(addrType);
+
+    if (res == CHIP_NO_ERROR && !reuseAddr) // UMFULA-TCPREUSE: restart without waiting for old connections to close
+    {
+        int one = 1;
+        setsockopt(mSocket, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    }
+
+    if (res == CHIP_NO_ERROR && reuseAddr)"""),
+], marker="UMFULA-TCPREUSE")
+
 print("applied")

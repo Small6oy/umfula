@@ -60,6 +60,7 @@ private:
     std::atomic<bool> mStop{ false };
     std::mutex mSendMutex;
     bool mPlaying = false;
+    std::atomic<bool> mReanchor{ true }; // next frame starts a new timestamp mapping (set on PLAY)
     std::string mStream;
 };
 
