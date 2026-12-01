@@ -4,8 +4,11 @@
 mod clients;
 mod config;
 mod discovery;
+mod h264;
+mod homekit;
 mod http;
 mod hub;
+mod media;
 mod rtp;
 mod rtsp;
 mod sdp;
@@ -110,7 +113,10 @@ async fn main() -> anyhow::Result<()> {
     }
     let set_aside = saved.replaced.keys().cloned().collect();
     let hub = hub::Hub::start(&cfg, &saved.streams, &set_aside);
-    let clients = std::sync::Arc::new(clients::Clients::load(cfg.data_dir.as_deref())?);
+    let clients = std::sync::Arc::new(clients::Clients::load(
+        cfg.data_dir.as_deref(),
+        cfg.data_dir.as_ref().map(|d| homekit::HomeKit::new(hub.clone(), Some(d.clone()))),
+    )?);
     if !clients.list().is_empty() {
         info!("{} added client(s) from the data folder", clients.list().len());
     }

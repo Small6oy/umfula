@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use crate::clients::{self, Clients};
+use crate::clients::Clients;
 use crate::config::{StreamConfig, valid_stream_name};
 use crate::discovery::{Camera, Discovery, RTSP_PORT};
 use crate::hub::{self, Hub};
@@ -194,9 +194,9 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
         "labels": labels,
         "streams": list,
         "cameras": cameras,
-        "outputs": clients::outputs_json(),
+        "outputs": app.clients.outputs_json(),
         "clients_enabled": app.clients.enabled(),
-        "clients": app.clients.list(),
+        "clients": app.clients.list_json(),
     }))
 }
 
@@ -510,6 +510,9 @@ struct AddClientRequest {
     output: String,
     #[serde(default)]
     address: Option<String>,
+    /// HomeKit: a smaller stream for live view.
+    #[serde(default)]
+    sub: Option<String>,
 }
 
 /// Adds a client: a stream plus the output it is served through.
@@ -519,7 +522,13 @@ async fn add_client(State(app): State<App>, Json(req): Json<AddClientRequest>) -
         return error(StatusCode::NOT_FOUND, format!("no stream named {}", req.stream));
     }
     let address = req.address.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
-    match app.clients.add(&req.name, &req.stream, &req.output, address) {
+    let sub = req.sub.filter(|s| !s.is_empty());
+    if let Some(s) = &sub
+        && !app.hub.contains(s)
+    {
+        return error(StatusCode::NOT_FOUND, format!("no stream named {s}"));
+    }
+    match app.clients.add(&req.name, &req.stream, &req.output, address, sub) {
         Ok(c) => Json(json!({ "added": c })).into_response(),
         Err(e) => error(StatusCode::CONFLICT, e),
     }

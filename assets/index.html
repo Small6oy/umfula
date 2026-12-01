@@ -186,7 +186,7 @@ function build(d) {
   // stream, otherwise shown as a waiting (dashed) node.
   const added = [];
   for (const a of d.clients || []) {
-    const g = a.address && [...groups.values()].find(g => !g.added && g.ip === a.address && g.conns.some(c => c.stream === a.stream));
+    const g = [...groups.values()].find(g => !g.added && (a.output === 'homekit' ? g.ua === 'HomeKit: ' + a.name : a.address && g.ip === a.address && g.conns.some(c => c.stream === a.stream)));
     if (g) { g.added = a; g.id = 'ac:' + a.id; }
     else added.push({ id: 'ac:' + a.id, ip: a.address || '', ua: '', conns: [], added: a });
   }
@@ -368,7 +368,7 @@ function draw(now = performance.now()) {
     ctx.font = '600 13.5px system-ui, sans-serif'; ctx.fillStyle = css.text;
     ctx.fillText(fit(g.added ? g.added.name : g.ip, n.w - 60 - rw), n.x + 46, n.y + 18);
     ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = css['text-2'];
-    const sub = g.added && !g.conns.length ? g.added.stream + ' · ' + (g.added.address ? 'not connected' : 'no address given') : (g.added ? g.ip + ' · ' : '') + (g.ua || 'unknown client') + (g.conns.length > 1 ? ' · ' + g.conns.length + ' connections' : '');
+    const sub = g.added && !g.conns.length ? g.added.stream + ' · ' + (g.added.homekit ? hkState(g.added.homekit) : g.added.address ? 'not connected' : 'no address given') : (g.added ? g.ip + ' · ' : '') + (g.ua || 'unknown client') + (g.conns.length > 1 ? ' · ' + g.conns.length + ' connections' : '');
     ctx.fillText(fit(sub, n.w - 58), n.x + 46, n.y + 35);
   }
   if (!lay.cls.length) { ctx.font = '13px system-ui, sans-serif'; ctx.fillStyle = css['text-2']; ctx.textAlign = 'right'; ctx.fillText('No clients yet. Use Add client.', W - PAD, TOP + 20); ctx.textAlign = 'left'; }
@@ -476,12 +476,24 @@ function linkBox(s) {
 }
 const outLabel = id => (data.outputs.find(o => o.id === id) || { label: id }).label;
 const playUrl = name => `rtsp://${location.hostname}:${data.rtsp_port}/${name}`;
+function hkState(h) {
+  return !h.running ? 'not running' + (h.last_error ? ': ' + h.last_error : '') : h.paired ? 'paired, not watched now' : 'waiting to be paired';
+}
+function homekitSection(a) {
+  const h = a.homekit || {};
+  const code = h.setup_code ? `<div style="font:600 26px ui-monospace,Menlo,monospace;letter-spacing:.06em;margin:6px 0 2px">${esc(h.setup_code)}</div>` : '';
+  return `<h3>Apple Home</h3><div class="status"><span class="dot ${h.running ? (h.paired ? 'live' : 'checking') : 'closed'}"></span>${esc(h.running ? (h.paired ? 'Paired' : 'Waiting to be paired') : 'Not running')}</div>
+    ${!h.paired && h.setup_code ? `<div class="dim" style="margin-top:6px">In the Home app: Add Accessory, More options, choose <b>${esc(a.name)}</b>, then enter this setup code.</div>${code}` : ''}
+    <dl style="margin-top:8px">${a.sub ? `<dt>Live view, small</dt><dd><button class="rowbtn" data-sel="stream" data-id="${esc(a.sub)}">${esc(a.sub)}</button></dd>` : ''}<dt>Process</dt><dd>${h.running ? 'rhkd, pid ' + esc(h.pid) + (h.port ? ', HomeKit port ' + esc(h.port) : '') : 'stopped'}${h.restarts ? ' · restarted ' + esc(h.restarts) + '×' : ''}</dd>
+    ${h.last_error ? `<dt>Last error</dt><dd class="err" style="margin:0">${esc(h.last_error)}</dd>` : ''}${h.paired && h.setup_code ? `<dt>Setup code</dt><dd><code>${esc(h.setup_code)}</code></dd>` : ''}</dl>
+    <div class="dim" style="font-size:12px;margin-top:6px">Video is passed through as the camera sends it (H.264 only, no sound yet). Removing this client also removes its pairing.</div>`;
+}
 function addedSection(a, connected) {
   if (editing === 'client') return editClientForm(a);
   const url = playUrl(a.stream);
   return `<h3>Added client</h3><dl><dt>Name</dt><dd>${esc(a.name)}</dd><dt>Output</dt><dd>${esc(outLabel(a.output))}</dd><dt>Stream</dt><dd><button class="rowbtn" data-sel="stream" data-id="${esc(a.stream)}">${esc(a.stream)}</button></dd>
-    ${a.output === 'rtsp' ? `<dt>Play URL</dt><dd><code>${esc(url)}</code></dd>` : ''}<dt>Address</dt><dd>${a.address ? esc(a.address) + (connected ? ' · connected' : ' · not connected now') : 'not given, so the page cannot tell when it is connected'}</dd><dt>Added</dt><dd>${new Date(a.created * 1000).toLocaleString()}</dd></dl>
-    <div class="actions">${a.output === 'rtsp' ? `<button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>` : ''}<button class="btn" id="editclientbtn">Edit</button><button class="btn danger" id="rmclient" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove client</button></div><div id="msg"></div>`;
+    ${a.output === 'rtsp' ? `<dt>Play URL</dt><dd><code>${esc(url)}</code></dd><dt>Address</dt><dd>${a.address ? esc(a.address) + (connected ? ' · connected' : ' · not connected now') : 'not given, so the page cannot tell when it is connected'}</dd>` : ''}<dt>Added</dt><dd>${new Date(a.created * 1000).toLocaleString()}</dd></dl>
+    <div class="actions">${a.output === 'rtsp' ? `<button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>` : ''}<button class="btn" id="editclientbtn">Edit</button><button class="btn danger" id="rmclient" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove client</button></div><div id="msg"></div>${a.output === 'homekit' ? homekitSection(a) : ''}`;
 }
 function addForm(stream) {
   formState = formState || {};
@@ -492,8 +504,10 @@ function addForm(stream) {
     <label>Stream<select name="stream">${data.streams.map(s => `<option value="${esc(s.name)}"${s.name === stream ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
     <label>Output</label><div class="outs">${data.outputs.map(o => `<label class="out${o.available ? '' : ' off'}"><input type="radio" name="output" value="${esc(o.id)}"${o === first ? ' checked' : ''}${o.available ? '' : ' disabled'}><b>${esc(o.label)}${o.available ? '' : '<span class="badge">coming</span>'}</b><span>${esc(o.summary)} ${esc(o.note)}</span></label>`).join('')}</div>
     <label>Name<input type="text" name="name" placeholder="e.g. Frigate" autocomplete="off" maxlength="64" required></label>
-    <label>Client IP address (optional)<input type="text" name="address" placeholder="e.g. 192.168.1.5" autocomplete="off"></label>
-    <div class="dim" style="font-size:12px;margin-top:4px">With an address, the map shows when this client is connected.</div>
+    <div data-for="rtsp"><label>Client IP address (optional)<input type="text" name="address" placeholder="e.g. 192.168.1.5" autocomplete="off"></label>
+    <div class="dim" style="font-size:12px;margin-top:4px">With an address, the map shows when this client is connected.</div></div>
+    <div data-for="homekit" hidden><label>Smaller stream for live view (optional)<select name="sub"><option value="">None: always the stream above</option>${data.streams.map(s => `<option value="${esc(s.name)}"${s.name === (stream || '') + '_sub' ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
+    <div class="dim" style="font-size:12px;margin-top:4px">Home asks for a smaller picture on phones and away from home; this stream is used then. The name is what Apple Home will call the camera.</div></div>
     <div class="actions"><button class="btn primary" type="submit">Add client</button></div><div id="msg"></div></form>`;
 }
 function renderDetail() {
@@ -522,7 +536,7 @@ function renderDetail() {
     const g = model.clients.find(g => g.id === selected.id);
     if (!g) { select(null); return; }
     const sent = g.conns.reduce((a, c) => a + c.bytes, 0), dropped = g.conns.reduce((a, c) => a + c.dropped, 0);
-    if (g.added && !g.conns.length) html = `<h2>${esc(g.added.name)}</h2><div class="sub">${esc(outLabel(g.added.output))} client of ${esc(g.added.stream)}</div><div class="status"><span class="dot"></span>${g.added.address ? 'Not connected' : 'Connection state unknown'}</div>${addedSection(g.added, false)}`;
+    if (g.added && !g.conns.length) html = `<h2>${esc(g.added.name)}</h2><div class="sub">${esc(outLabel(g.added.output))} client of ${esc(g.added.stream)}</div><div class="status"><span class="dot"></span>${g.added.homekit ? esc(hkState(g.added.homekit)) : g.added.address ? 'Not connected' : 'Connection state unknown'}</div>${addedSection(g.added, false)}`;
     else html = `<h2>${esc(g.added ? g.added.name : g.ip)}</h2><div class="sub">${g.added ? esc(g.ip) + ' · ' : ''}${esc(g.ua || 'unknown client')}</div>
       <div class="tiles">${tile('Receiving', fmtRate(g.rate))}${tile('Connections', g.conns.length)}${tile('Sent in total', fmtSize(sent))}${tile('Frames dropped', dropped)}</div>
       <h3>Rate, last 2 minutes</h3>${chart(g.id, false, 'Rate')}
@@ -634,13 +648,15 @@ function wire(el) {
   const af = el.querySelector('#addclient');
   if (af && !af.dataset.wired) {
     af.dataset.wired = '1';
+    const showFor = () => { const o = new FormData(af).get('output'); af.querySelectorAll('[data-for]').forEach(d => d.hidden = d.dataset.for !== o); };
+    af.querySelectorAll('input[name=output]').forEach(r => r.onchange = showFor); showFor();
     af.onsubmit = async ev => {
       ev.preventDefault();
       const f = new FormData(af), msg = af.querySelector('#msg'), btn = af.querySelector('button[type=submit]');
       if (!f.get('output')) { msg.innerHTML = '<div class="err">Choose an output.</div>'; return; }
       btn.disabled = true; msg.innerHTML = '';
       try {
-        const r = await fetch('/api/clients', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: f.get('name'), stream: f.get('stream'), output: f.get('output'), address: f.get('address') }) });
+        const r = await fetch('/api/clients', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: f.get('name'), stream: f.get('stream'), output: f.get('output'), address: f.get('address'), sub: f.get('output') === 'homekit' ? f.get('sub') : '' }) });
         const j = await r.json().catch(() => ({}));
         if (r.ok) { formState = null; await refresh(); select({ type: 'client', id: model.clients.find(g => g.added && g.added.id === j.added.id)?.id || 'ac:' + j.added.id }); return; }
         msg.innerHTML = `<div class="err">${esc(j.error || 'The client could not be added.')}</div>`;

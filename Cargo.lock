@@ -1515,6 +1515,7 @@ dependencies = [
  "axum",
  "bytes",
  "futures",
+ "libc",
  "mdns-sd",
  "pretty-hex",
  "rand 0.10.4",

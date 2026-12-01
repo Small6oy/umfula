@@ -12,6 +12,7 @@ anyhow = "1.0.105"
 axum = "0.8.9"
 bytes = "1.12.2"
 futures = "0.3.34"
+libc = "0.2"
 mdns-sd = "0.22.0"
 # retina 0.4.22 does not compile against pretty-hex 0.4.2+; drop this pin when it does.
 pretty-hex = "=0.4.1"
