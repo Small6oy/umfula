@@ -221,8 +221,9 @@ impl Clients {
             name: name.to_string(),
             stream: stream.to_string(),
             output: out.id.to_string(),
-            address: if out.id == "rtsp" { address } else { None },
-            sub: if out.id == "rtsp" { None } else { sub.filter(|s| s != stream) },
+            // The address matches an RTSP-playing client to its connection on the page.
+            address: if matches!(out.id, "rtsp" | "onvif") { address } else { None },
+            sub: if matches!(out.id, "homekit" | "matter" | "onvif") { sub.filter(|s| s != stream) } else { None },
             created: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         };
         let mut next = list.clone();
