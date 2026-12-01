@@ -6,7 +6,7 @@ A small RTSP restreamer written in Rust. It connects to each camera once and ser
 
 *umfula* is isiNdebele for "river": one source, many channels.
 
-> **Status: early (0.1).** It relays H.264, H.265 and common audio over RTSP and has been tested with ffmpeg clients. It does no WebRTC, HLS, recording or transcoding yet. See [Limits](#limits) and [Roadmap](#roadmap).
+> **Status: early (0.2).** It relays H.264, H.265 and common audio over RTSP, finds Thingino cameras on the network, and shows a live map of cameras and clients. It does no WebRTC, HLS, recording or transcoding yet. See [Limits](#limits) and [Roadmap](#roadmap).
 
 ## What it does
 
@@ -15,7 +15,8 @@ A small RTSP restreamer written in Rust. It connects to each camera once and ser
 - **Connects on demand**: a camera is only contacted while a client is watching, and released a few seconds after the last one leaves. This can be turned off per stream.
 - **Protects the source from slow clients**: every client has its own bounded queue. A client that falls behind loses frames and resumes at the next key frame. A client that stops reading is dropped after `write_timeout_secs`.
 - **Survives camera drops**: the source is reconnected with backoff, and connected clients stay connected. Timestamps continue across the gap.
-- **Shows its state** on a status page and a JSON API.
+- **Finds Thingino cameras** on the local network and lets you adopt them from the status page.
+- **Shows its state** on a live map (cameras → umfula → clients) with per-stream and per-client rates, and a JSON API.
 
 Supported codecs, all passed through without re-encoding:
 
@@ -34,7 +35,15 @@ docker compose up -d --build
 
 Then play `rtsp://<host>:8554/<stream name>` and open `http://<host>:8555/` for the status page.
 
-To use other host ports, set `UMFULA_RTSP_PORT` and `UMFULA_HTTP_PORT` before `docker compose up`.
+To use other host ports, set `UMFULA_RTSP_PORT` and `UMFULA_HTTP_PORT` before `docker compose up`, and set `public_port` under `[rtsp]` so the status page shows the right play URLs.
+
+For camera discovery, run with host networking instead (Linux):
+
+```sh
+docker compose -f compose.host.yml up -d --build
+```
+
+Adopted cameras are kept in the `umfula-data` volume.
 
 ## Run from source
 
@@ -76,6 +85,34 @@ Per-stream settings:
 
 Stream names may use letters, digits, `-`, `_` and `.`.
 
+## Status page
+
+`http://<host>:8555/` shows a map: cameras and other sources on the left, umfula in the middle, clients on the right. Lines carry moving dots while data flows and are thicker for higher rates.
+
+Click anything for details in a floating panel:
+
+- **A stream:** rate coming in and going out, frame rate, a two-minute chart, each client with its rate, bytes sent and dropped frames, and the play URL.
+- **A client:** its address and program (the RTSP `User-Agent`), and each stream it plays.
+- **A camera:** model, firmware and address, and the adopt form if it is not adopted yet.
+- **umfula:** totals and every stream.
+
+**List view** shows the same as plain tables, and is the default on a phone.
+
+## Camera discovery and adopting
+
+umfula browses the mDNS service `_thingino._tcp`, which [Thingino](https://thingino.com) cameras announce (the same one the firmware's "Cameras on LAN" page uses). Found cameras appear on the map with a dashed outline.
+
+A camera can be adopted when it answers RTSP on port 554. Click it, enter its RTSP user name and password, pick the main (`/ch0`) and sub (`/ch1`) streams and their names, and choose **Adopt camera**. umfula first connects with that login; if the camera refuses any chosen stream, nothing is added. Adopted streams work like configured ones, are saved in `data_dir`, and can be removed from their details panel.
+
+Things to know:
+
+- mDNS only reaches the local network segment, and in Docker it needs host networking.
+- An adopted stream stores the camera's IP address. Give cameras a fixed address, or remove and adopt again after it changes.
+- `data_dir/adopted.json` holds camera passwords in plain text, readable by the service user only.
+- Streams in the config file cannot be changed from the page.
+
+Turn discovery off with `[discovery] enabled = false`. Remove `data_dir` to turn adopting off.
+
 ## Status API
 
 `GET /api/streams` returns one entry per stream:
@@ -92,6 +129,10 @@ Stream names may use letters, digits, `-`, `_` and `.`.
       "live_secs": 412,
       "last_error": null,
       "clients": 2,
+      "client_list": [
+        { "id": 7, "ip": "192.0.2.50", "port": 51234, "user_agent": "Lavf61.7.100",
+          "connected_secs": 380, "playing": true, "bytes": 48100200, "frames": 9100, "dropped": 0 }
+      ],
       "tracks": ["H265/90000", "MPEG4-GENERIC/16000"],
       "frames": 18211,
       "bytes": 96450312,
@@ -102,11 +143,18 @@ Stream names may use letters, digits, `-`, `_` and `.`.
 }
 ```
 
-`state` is `idle`, `connecting`, `live` or `retrying`. `GET /healthz` answers `ok`.
+`state` is `idle`, `connecting`, `live` or `retrying`. Counters are totals since start; work out rates from two calls and the top-level `uptime_ms`. The reply also has a `cameras` list (discovered cameras with `instance`, `ip`, `product`, `version`, `streamer`, `rtsp` and the `streams` that use them).
+
+| Call | Does |
+|---|---|
+| `GET /api/streams` | Everything the status page shows. |
+| `POST /api/adopt` | Adopt a discovered camera. JSON body: `instance`, `username`, `password`, `streams: [{name, path}]`. |
+| `DELETE /api/streams/<name>` | Remove an adopted stream. |
+| `GET /healthz` | Answers `ok`. |
 
 ## Limits
 
-- **No authentication on the server side.** Anyone who can reach the RTSP port can play every stream. Run it on a trusted network only.
+- **No authentication on the server side.** Anyone who can reach the RTSP port can play every stream, and anyone who can reach the status page can adopt or remove cameras. Run it on a trusted network only.
 - **TCP only towards clients.** A client that asks for UDP gets `461 Unsupported Transport`; ffmpeg and most players then retry over TCP if allowed to.
 - **RTSP only.** No WebRTC, HLS, RTMP or SRT.
 - **No back channel** (two-way audio) and no ONVIF metadata tracks.
@@ -133,6 +181,9 @@ camera --RTSP--> source task (retina) --> stream hub --> client task --RTSP--> c
 - `src/rtp/`: RTP packetisers.
 - `src/sdp.rs`: reading the camera's SDP and writing ours.
 - `src/http.rs`: status page and API.
+- `src/discovery.rs`: mDNS camera discovery.
+- `src/store.rs`: saving adopted streams.
+- `assets/index.html`: the status page (one file, no build step).
 
 Tests: `cargo test`. `tests/tools/mock_source.py` is a tiny RTSP source that serves an H.264 or H.265 file, for end-to-end checks without a camera.
 

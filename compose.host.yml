@@ -1,0 +1,20 @@
+# docker compose -f compose.host.yml up -d --build
+#
+# Host networking (Linux): umfula listens straight on the host, so camera
+# discovery works and the status page shows each client's real address.
+# The ports are the ones in umfula.toml ([rtsp] listen and [http] listen).
+services:
+  umfula:
+    build: .
+    image: umfula:local
+    container_name: umfula
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./umfula.toml:/config/umfula.toml:ro
+      - umfula-data:/data
+    environment:
+      UMFULA_LOG: info
+
+volumes:
+  umfula-data:

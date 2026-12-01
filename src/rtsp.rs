@@ -257,6 +257,7 @@ impl Conn {
                     // Too slow for the queue: skip ahead, resume at a key frame.
                     if let Some(sub) = &self.sub {
                         sub.stream.dropped.fetch_add(n, Ordering::Relaxed);
+                        sub.client.dropped.fetch_add(n, Ordering::Relaxed);
                     }
                     debug!(peer = %self.peer, "client lagging, dropped {n} items");
                     self.need_key = self.has_video();
@@ -309,11 +310,17 @@ impl Conn {
         tokio::time::timeout(self.write_timeout, wr.write_all(&self.out))
             .await
             .context("client is not reading")??;
+        if let Some(sub) = &self.sub {
+            sub.client.bytes.fetch_add(self.out.len() as u64, Ordering::Relaxed);
+            if matches!(item, Item::Frame { .. }) {
+                sub.client.frames.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         Ok(())
     }
 
     /// Attaches this connection to the stream a URL names, once.
-    async fn attach(&mut self, name: &str) -> Result<(), (u16, &'static str)> {
+    async fn attach(&mut self, name: &str, user_agent: &str) -> Result<(), (u16, &'static str)> {
         if let Some(sub) = &self.sub {
             return if sub.stream.name == name {
                 Ok(())
@@ -321,7 +328,10 @@ impl Conn {
                 Err((400, "Bad Request"))
             };
         }
-        let mut sub = self.hub.subscribe(name).ok_or((404, "Not Found"))?;
+        let mut sub = self
+            .hub
+            .subscribe(name, self.peer, user_agent)
+            .ok_or((404, "Not Found"))?;
         let wait = Duration::from_secs(sub.stream.cfg.stall_secs.max(5) + 5);
         let info = sub
             .wait_info(wait)
@@ -349,7 +359,7 @@ impl Conn {
                 "OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN, GET_PARAMETER, SET_PARAMETER"
                     .into(),
             )),
-            "DESCRIBE" => match self.attach(&name).await {
+            "DESCRIBE" => match self.attach(&name, req.header("User-Agent").unwrap_or("")).await {
                 Ok(()) => {
                     let info = self.info.as_ref().expect("attached");
                     body = sdp::build(&name, info);
@@ -374,6 +384,9 @@ impl Conn {
                 if self.tracks.iter().any(Option::is_some) {
                     self.playing = true;
                     self.need_key = self.has_video();
+                    if let Some(sub) = &self.sub {
+                        sub.client.playing.store(true, Ordering::Relaxed);
+                    }
                     // Start from live, not from what queued up during setup.
                     if let Some(sub) = self.sub.as_mut() {
                         sub.rx = sub.rx.resubscribe();
@@ -386,6 +399,9 @@ impl Conn {
             }
             "PAUSE" => {
                 self.playing = false;
+                if let Some(sub) = &self.sub {
+                    sub.client.playing.store(false, Ordering::Relaxed);
+                }
                 extra.push(("Session", self.session_id.clone()));
             }
             "GET_PARAMETER" | "SET_PARAMETER" => {
@@ -419,7 +435,7 @@ impl Conn {
         track: Option<usize>,
         req: &Request,
     ) -> Result<String, (u16, &'static str)> {
-        self.attach(name).await?;
+        self.attach(name, req.header("User-Agent").unwrap_or("")).await?;
         let info = self.info.clone().ok_or((500, "Internal Server Error"))?;
         // A single-track stream may be set up without a track in the URL.
         let track = match track {

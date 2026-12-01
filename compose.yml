@@ -1,5 +1,8 @@
 # docker compose up -d --build
 # Put your streams in ./umfula.toml first (see umfula.example.toml).
+#
+# This file uses Docker's normal bridged network. Camera discovery (mDNS) does
+# not work through it; use compose.host.yml for that.
 services:
   umfula:
     build: .
@@ -11,5 +14,9 @@ services:
       - "${UMFULA_HTTP_PORT:-8555}:8555"   # status page + JSON API
     volumes:
       - ./umfula.toml:/config/umfula.toml:ro
+      - umfula-data:/data
     environment:
       UMFULA_LOG: info
+
+volumes:
+  umfula-data:
