@@ -17,6 +17,25 @@ const NOPICTURE: u8 = 5;
 pub struct Media {
     pub socket: PathBuf,
     pub stream: String,
+    /// The camera's smaller stream, for small views, and its size.
+    pub sub: Option<(String, (u16, u16))>,
+}
+
+/// The largest size the controller allocated last (live view asks just before it starts).
+pub static WANTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+impl Media {
+    /// The stream to send: the largest that fits in the size the controller allocated (the
+    /// camera's main stream, else its smaller one); the smaller one when neither fits.
+    pub fn for_view(&self, main: (u16, u16)) -> Media {
+        let wanted = WANTED.load(std::sync::atomic::Ordering::Relaxed);
+        let (w, h) = ((wanted >> 16) as u16, wanted as u16);
+        let main_fits = w == 0 || (main.0 <= w && main.1 <= h);
+        match &self.sub {
+            Some((name, _)) if !main_fits => Media { stream: name.clone(), sub: None, ..self.clone() },
+            _ => self.clone(),
+        }
+    }
 }
 
 /// One access unit, Annex-B.
@@ -45,7 +64,15 @@ impl Media {
         let socket = PathBuf::from(std::env::var_os("UMFULA_SOCK")?);
         let rings = std::env::var("UMFULA_RINGS").ok()?;
         let stream = rings.split(',').find_map(|r| r.strip_prefix("main="))?.to_string();
-        Some(Self { socket, stream })
+        let sub_name = rings.split(',').find_map(|r| r.strip_prefix("sub=")).map(str::to_string);
+        let mut me = Self { socket, stream, sub: None };
+        if let Some(name) = sub_name {
+            let probe = Media { stream: name.clone(), sub: None, ..me.clone() };
+            if let Some(size) = probe.info().ok().as_deref().and_then(size) {
+                me.sub = Some((name, size));
+            }
+        }
+        Some(me)
     }
 
     /// The stream's description (`codec=h264 width=W height=H`); does not start the stream.
