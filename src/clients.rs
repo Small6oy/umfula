@@ -119,6 +119,30 @@ pub struct ClientConfig {
     pub created: u64,
 }
 
+/// One side of a live-view pairing: the device its stream comes from
+/// (`device_of` in http.rs) and its picture height (0 = not known yet).
+pub struct LiveViewSide {
+    pub device: String,
+    pub height: u32,
+}
+
+/// HomeKit, Matter and ONVIF: the smaller live-view stream has to be the
+/// same camera's other stream, never another camera (the controller would
+/// show one camera in its tile and another in live view), and not a bigger
+/// picture than the main one.
+pub fn check_live_view_sub(main: &str, m: &LiveViewSide, sub: &str, s: &LiveViewSide) -> Result<(), String> {
+    if sub == main {
+        return Err(format!("{sub} is the stream itself: choose None"));
+    }
+    if m.device != s.device {
+        return Err(format!("{sub} is another camera's stream: live view has to come from the camera of {main}"));
+    }
+    if m.height > 0 && s.height >= m.height {
+        return Err(format!("{sub} ({}p) is not smaller than {main} ({}p)", s.height, m.height));
+    }
+    Ok(())
+}
+
 impl ClientConfig {
     /// The stand-in for a stream's own link (`/play/<stream>`,
     /// `/hls/<stream>`): named after the stream, never saved.
@@ -532,6 +556,21 @@ fn save(dir: &Path, list: &[ClientConfig]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_view_sub_is_the_same_cameras_smaller_stream() {
+        let side = |d: &str, h| LiveViewSide { device: d.into(), height: h };
+        let cam4 = "camera:ing-wyze-cam4-450f";
+        assert!(check_live_view_sub("entrance", &side(cam4, 1440), "entrance_sub", &side(cam4, 360)).is_ok());
+        // Not known yet (an idle on-demand stream): the same camera is enough.
+        assert!(check_live_view_sub("entrance", &side(cam4, 1440), "entrance_sub", &side(cam4, 0)).is_ok());
+        assert!(check_live_view_sub("entrance", &side(cam4, 0), "entrance_sub", &side(cam4, 360)).is_ok());
+        // Another camera, the main stream as the "smaller" one, or the stream itself.
+        assert!(check_live_view_sub("entrance", &side(cam4, 1440), "yard_sub", &side("camera:ing-wyze-cam3-d7a7", 360)).is_err());
+        assert!(check_live_view_sub("entrance_sub", &side(cam4, 360), "entrance", &side(cam4, 1440)).is_err());
+        assert!(check_live_view_sub("entrance", &side(cam4, 1440), "entrance", &side(cam4, 1440)).is_err());
+        assert!(check_live_view_sub("garage", &side("host:192.0.2.5", 1080), "entrance_sub", &side(cam4, 360)).is_err());
+    }
 
     fn temp(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("umfula-clients-{tag}-{}", std::process::id()))

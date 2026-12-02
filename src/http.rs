@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use crate::clients::Clients;
+use crate::clients::{self, Clients};
 use crate::config::{StreamConfig, valid_stream_name};
 use crate::discovery::{Camera, Discovery, RTSP_PORT};
 use crate::hub::{self, Hub};
@@ -95,6 +95,19 @@ fn camera_of(
             .find(|c| c.ip.to_string() == s.source_host || c.host == s.source_host)
             .map(|c| c.instance.clone())
     })
+}
+
+/// The device a stream shows: the camera it comes from (adopted or found by
+/// address), the camera it is linked to, or else its source's host.
+fn device_of(
+    s: &hub::StreamState,
+    origins: &BTreeMap<String, String>,
+    links: &BTreeMap<String, String>,
+    found: &[Camera],
+) -> String {
+    camera_of(s, origins, found)
+        .or_else(|| links.get(&s.name).cloned())
+        .map_or_else(|| format!("host:{}", s.source_host), |c| format!("camera:{c}"))
 }
 
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -185,6 +198,7 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
                     "url": can_edit && camera_of(s, &origins, &found).is_none(),
                 },
                 "linked_camera": links.get(&s.name),
+                "device": device_of(s, &origins, &links, &found),
                 "on_demand": s.cfg.on_demand,
                 "state": snap.state.as_str(),
                 "live_secs": snap.live_secs,
@@ -654,10 +668,22 @@ async fn add_client(State(app): State<App>, Json(req): Json<AddClientRequest>) -
     }
     let address = req.address.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
     let sub = req.sub.filter(|s| !s.is_empty());
-    if let Some(s) = &sub
-        && !app.hub.contains(s)
-    {
-        return error(StatusCode::NOT_FOUND, format!("no stream named {s}"));
+    if let Some(s) = &sub {
+        let (Some(main), Some(small)) = (app.hub.get(&req.stream), app.hub.get(s)) else {
+            return error(StatusCode::NOT_FOUND, format!("no stream named {s}"));
+        };
+        let (links, origins) = {
+            let saved = app.saved.lock().await;
+            (saved.links.clone(), saved.origins.clone())
+        };
+        let found = app.discovery.list();
+        let side = |st: &hub::StreamState| clients::LiveViewSide {
+            device: device_of(st, &origins, &links, &found),
+            height: st.height.load(Ordering::Relaxed),
+        };
+        if let Err(e) = clients::check_live_view_sub(&req.stream, &side(&main), s, &side(&small)) {
+            return error(StatusCode::BAD_REQUEST, e);
+        }
     }
     match app.clients.add(&req.name, &req.stream, &req.output, address, sub) {
         Ok(c) => Json(json!({ "added": c })).into_response(),
