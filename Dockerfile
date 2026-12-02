@@ -40,6 +40,14 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     cd /conv && find src -type f -exec touch {} + \
     && /root/.cargo/bin/cargo build --release --locked && cp target/release/umfula-conv /umfula-conv
 
+# Matter connector (connectors/matter-rs): Rust, rs-matter for Matter and str0m for WebRTC.
+FROM rust:1-slim-bookworm AS matter
+COPY connectors/matter-rs /matter
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/matter/target,id=umfula-matter-rs-target \
+    cd /matter && find src -type f -exec touch {} + \
+    && cargo build --release --locked && cp target/release/umfula-matter /umfula-matter
+
 # Ubuntu 24.04 because the Matter connector (connectors/matter) is built against its libraries. They are only
 # loaded when a Matter client is added: curl, OpenSSL, mbedTLS, GLib. No GStreamer (the connector is built against
 # connectors/matter/gst-off) and no FFmpeg (push-AV clips are written by connectors/matter/cmaf, in Rust).
@@ -56,6 +64,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=build /umfula /out/usr/local/bin/umfula
 # Connector programs (Matter: chip-camera-app), started only for clients that use them. See connectors/README.md.
 COPY connectors/bin/ /out/usr/local/libexec/umfula/bin/
+COPY --from=matter /umfula-matter /out/usr/local/libexec/umfula/bin/umfula-matter
 COPY --from=snap /umfula-snap /out/usr/local/libexec/umfula/bin/umfula-snap
 COPY --from=conv /umfula-conv /out/usr/local/libexec/umfula/bin/umfula-conv
 COPY tools/runtime-rootfs.sh /runtime-rootfs.sh

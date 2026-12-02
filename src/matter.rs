@@ -28,7 +28,8 @@ use crate::backoff::Backoff;
 use crate::clients::ClientConfig;
 use crate::hub::Hub;
 
-const BINARY: &str = "chip-camera-app";
+/// The Matter connector: Rust (rs-matter and str0m), built from connectors/matter-rs.
+const BINARY: &str = "umfula-matter";
 /// Matter's default port (5540) and the next few are often taken by other Matter programs on the same host
 /// (matterbridge, the Matter Server); clients use free ports from 5560 up.
 const FIRST_PORT: u16 = 5560;
@@ -316,7 +317,9 @@ impl Matter {
             setup.qr = Some(qr.to_string());
             changed = true;
         }
-        if let Some(code) = bracketed_after(line, "Manual pairing code:")
+        // "Manual pairing code: [34970112332]" (Matter SDK) or "PairingCode: [3497-011-2332]" (rs-matter).
+        let manual = bracketed_after(line, "Manual pairing code:").or_else(|| bracketed_after(line, "PairingCode:")).map(|c| c.replace('-', ""));
+        if let Some(code) = manual.as_deref()
             && code.chars().all(|ch| ch.is_ascii_digit())
             && setup.manual.as_deref() != Some(code)
         {
