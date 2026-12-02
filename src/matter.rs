@@ -428,15 +428,10 @@ fn new_passcode() -> u32 {
     }
 }
 
-/// True once a controller has commissioned the camera: the SDK keeps fabric entries ("f/<index>/...") in its
-/// key-value store.
-/// The Rust connector (rs-matter) keeps its fabrics in "kvs.d/k_0001", written at commissioning.
+/// True once a controller has commissioned the camera: rs-matter keeps its fabrics in "kvs.d/k_0001", written at
+/// commissioning. (A "kvs" file next to it is the old chip-camera-app state and means nothing now.)
 fn commissioned(dir: &Path) -> bool {
-    let rs_matter = std::fs::metadata(dir.join("kvs.d").join("k_0001")).is_ok_and(|m| m.len() > 0);
-    rs_matter
-        || std::fs::read_to_string(dir.join("kvs"))
-            .map(|s| s.lines().any(|l| l.starts_with("f/") || l.starts_with("f%2F")))
-            .unwrap_or(false)
+    std::fs::metadata(dir.join("kvs.d").join("k_0001")).is_ok_and(|m| m.len() > 0)
 }
 
 #[cfg(test)]
@@ -495,11 +490,8 @@ mod tests {
     fn commissioned_reads_the_kvs() {
         let dir = std::env::temp_dir().join(format!("umfula-mt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("kvs"), "[Default]\ng/gcc=AAA\n").unwrap();
-        assert!(!commissioned(&dir));
         std::fs::write(dir.join("kvs"), "[Default]\nf/1/n=AAA\n").unwrap();
-        assert!(commissioned(&dir));
-        std::fs::remove_file(dir.join("kvs")).unwrap();
+        assert!(!commissioned(&dir), "old chip-camera-app state does not count");
         std::fs::create_dir_all(dir.join("kvs.d")).unwrap();
         std::fs::write(dir.join("kvs.d").join("k_0101"), b"x").unwrap();
         assert!(!commissioned(&dir), "rs-matter before commissioning");
