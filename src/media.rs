@@ -6,6 +6,9 @@
 //! - connector: `OPEN <stream>\n`, umfula answers INFO (or END);
 //!   `OPEN <stream> audio\n` opens the stream's AAC track instead (rhkd's
 //!   `audio3` ring, which its HKSV recorder takes as is);
+//!   `OPEN <stream> opus\n` opens its sound as Opus (rhkd's `audio2` ring, for
+//!   HomeKit live view): answered at once, and re-encoded only between PLAY
+//!   and STOP when the stream's sound is not Opus already;
 //! - connector, on a connection of its own: `MOTION\n`; umfula answers one
 //!   line, rvd's `ivs-status` reply for the client's main stream (see
 //!   `motion.rs`), or an empty line when it has no motion source;
@@ -114,6 +117,17 @@ fn describe_audio(info: &StreamInfo) -> Option<(usize, String, u32)> {
     Some((i, format!("codec=aac profile={aot} rate={rate} channels={channels} samples={samples}\n"), t.clock_rate))
 }
 
+/// The stream's sound as Opus: the description, answered without starting a
+/// conversion (rhkd opens rings just to check their codec). The track is
+/// found on PLAY, in the converted stream.
+fn describe_opus(info: &StreamInfo) -> Option<(usize, String, u32)> {
+    info.tracks.iter().any(|t| !t.is_video()).then(|| (usize::MAX, "codec=opus rate=48000 channels=1\n".to_string(), 48_000))
+}
+
+fn is_opus(t: &crate::hub::Track) -> bool {
+    crate::convert::AudioCodec::of(t) == Some(crate::convert::AudioCodec::Opus)
+}
+
 /// (object type, sample rate, channels) from an fmtp's `config=` hex.
 fn asc(fmtp: &str) -> Option<(u8, u32, u8)> {
     const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
@@ -151,9 +165,10 @@ async fn handle(
     let Some(rest) = first.strip_prefix("OPEN ").map(str::trim) else {
         return send(&mut wr, END, 0, 0, b"expected OPEN").await;
     };
-    let (name, audio) = match rest.rsplit_once(' ') {
-        Some((n, "audio")) => (n.trim(), true),
-        _ => (rest, false),
+    let (name, audio, opus) = match rest.rsplit_once(' ') {
+        Some((n, "audio")) => (n.trim(), true, false),
+        Some((n, "opus")) => (n.trim(), true, true),
+        _ => (rest, false, false),
     };
     if !allowed.iter().any(|a| a == name) {
         return send(&mut wr, END, 0, 0, b"stream not allowed for this client").await;
@@ -179,14 +194,34 @@ async fn handle(
     } else {
         known
     };
-    let described = known.as_deref().and_then(if audio { describe_audio } else { describe });
-    let Some((track, line, rate)) = described else {
-        let why: &[u8] = if audio { b"no AAC audio" } else { b"no H.264 or H.265 video" };
+    let described = known.as_deref().and_then(if opus {
+        describe_opus
+    } else if audio {
+        describe_audio
+    } else {
+        describe
+    });
+    let Some((mut track, line, rate)) = described else {
+        let why: &[u8] = if opus {
+            b"no audio"
+        } else if audio {
+            b"no AAC audio"
+        } else {
+            b"no H.264 or H.265 video"
+        };
         return send(&mut wr, END, 0, 0, why).await;
     };
     send(&mut wr, INFO, 0, 0, line.as_bytes()).await?;
-    let label = if audio { format!("{label} (audio)") } else { label.to_string() };
+    let label = if opus {
+        format!("{label} (live sound)")
+    } else if audio {
+        format!("{label} (audio)")
+    } else {
+        label.to_string()
+    };
     let label = label.as_str();
+    // Opus: the client's own wants plus Opus sound (a conversion of the sound only, while playing).
+    let want = &if opus { crate::convert::Want { audio: vec![crate::convert::AudioCodec::Opus], ..want.clone() } } else { want.clone() };
 
     let mut sub: Option<Subscription> = None;
     let mut clock = Clock::new(rate);
@@ -207,6 +242,13 @@ async fn handle(
                     let Some(s) = sub.as_mut() else {
                         return send(&mut wr, END, 0, 0, b"stream removed").await;
                     };
+                    if opus {
+                        let found = s.wait_info(Duration::from_secs(12)).await.and_then(|i| i.tracks.iter().position(is_opus));
+                        let Some(i) = found else {
+                            return send(&mut wr, END, 0, 0, b"no Opus sound (conversion did not start)").await;
+                        };
+                        track = i;
+                    }
                     info!(client = %label, stream = %name, "connector started watching");
                     need_key = !audio;
                     clock = Clock::new(rate);
@@ -362,6 +404,25 @@ mod tests {
         assert_eq!(asc(f), Some((2, 16000, 1)));
         assert_eq!(asc("config=1210"), Some((2, 44100, 2)));
         assert_eq!(asc("mode=AAC-hbr"), None);
+    }
+
+    #[test]
+    fn opus_is_described_without_converting() {
+        use crate::hub::Track;
+        let t = |media: &str, codec, rtpmap: &str| Track {
+            media: media.into(),
+            codec,
+            payload_type: 96,
+            clock_rate: 48_000,
+            rtpmap: Some(rtpmap.into()),
+            fmtp: None,
+        };
+        let with = StreamInfo { tracks: vec![t("video", Codec::H264, "H264/90000"), t("audio", Codec::Aac, "MPEG4-GENERIC/16000/1")] };
+        let (_, line, rate) = describe_opus(&with).unwrap();
+        assert_eq!((line.as_str(), rate), ("codec=opus rate=48000 channels=1\n", 48_000));
+        let without = StreamInfo { tracks: vec![t("video", Codec::H264, "H264/90000")] };
+        assert!(describe_opus(&without).is_none());
+        assert!(is_opus(&t("audio", Codec::Passthrough, "opus/48000/2")));
     }
 
     #[test]

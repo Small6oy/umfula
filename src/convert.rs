@@ -90,7 +90,7 @@ impl AudioCodec {
         })
     }
     /// What an incoming audio track is, from its codec and rtpmap.
-    fn of(t: &Track) -> Option<Self> {
+    pub(crate) fn of(t: &Track) -> Option<Self> {
         match t.codec {
             Codec::Aac => Some(AudioCodec::Aac),
             Codec::Passthrough => AudioCodec::from_token(&encoding(t)),

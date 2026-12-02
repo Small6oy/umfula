@@ -237,8 +237,9 @@ impl HomeKit {
         let _ = std::fs::remove_file(&sock);
         let listener = tokio::net::UnixListener::bind(&sock).with_context(|| format!("binding {}", sock.display()))?;
         let mut allowed = vec![c.stream.clone()];
-        // "audio3": the AAC ring rhkd's HKSV recorder takes as is (live view only takes Opus, so it is left alone).
-        let mut rings = format!("main={0},audio3={0}", c.stream);
+        // "audio3": the AAC ring rhkd's HKSV recorder takes as is; "audio2": Opus for live view (re-encoded by umfula
+        // only while Home is watching, when the stream's sound is not Opus).
+        let mut rings = format!("main={0},audio3={0},audio2={0}", c.stream);
         if let Some(sub) = c.sub.as_ref().filter(|s| *s != &c.stream) {
             allowed.push(sub.clone());
             rings.push_str(&format!(",sub={sub}"));
