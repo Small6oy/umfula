@@ -9,6 +9,8 @@ use std::path::PathBuf;
 const INFO: u8 = 1;
 const FRAME: u8 = 2;
 const END: u8 = 3;
+const PICTURE: u8 = 4;
+const NOPICTURE: u8 = 5;
 
 /// Where this connector's video comes from.
 #[derive(Clone, Debug)]
@@ -84,6 +86,27 @@ impl Media {
                     }
                 }
                 END => return Err(std::io::Error::other(String::from_utf8_lossy(&data).to_string())),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Media {
+    /// One JPEG of the stream now, `width` wide at most (umfula scales it; 0 = the camera's size).
+    pub fn snapshot(&self, width: u16, quality: u8) -> std::io::Result<Vec<u8>> {
+        let mut s = UnixStream::connect(&self.socket)?;
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+        s.write_all(format!("OPEN {}\n", self.stream).as_bytes())?;
+        let (kind, _, _, body) = read_msg(&mut s)?;
+        if kind != INFO {
+            return Err(std::io::Error::other(String::from_utf8_lossy(&body).to_string()));
+        }
+        s.write_all(format!("SNAP {width} {quality}\n").as_bytes())?;
+        loop {
+            match read_msg(&mut s)? {
+                (PICTURE, _, _, jpeg) => return Ok(jpeg),
+                (NOPICTURE, _, _, why) | (END, _, _, why) => return Err(std::io::Error::other(String::from_utf8_lossy(&why).to_string())),
                 _ => {}
             }
         }
