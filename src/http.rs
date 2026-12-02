@@ -25,13 +25,6 @@ use crate::store::{self, Saved};
 
 const INDEX: &str = include_str!("../assets/index.html");
 const LOGO: &str = include_str!("../assets/logo.svg");
-// Design previews of the status page: other layouts of the same live data,
-// read-only, kept beside the main page until one is chosen.
-const DESIGN_A: &str = include_str!("../assets/designs/a.html");
-const DESIGN_B: &str = include_str!("../assets/designs/b.html");
-const DESIGN_C: &str = include_str!("../assets/designs/c.html");
-const DESIGN_JS: &str = include_str!("../assets/designs/common.js");
-const DESIGN_CSS: &str = include_str!("../assets/designs/common.css");
 
 #[derive(Clone)]
 pub struct App {
@@ -66,17 +59,6 @@ pub async fn serve(listen: String, app: App) -> anyhow::Result<()> {
             get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], LOGO) }),
         )
         .route("/healthz", get(|| async { "ok" }))
-        .route("/designs/a", get(|| async { Html(DESIGN_A) }))
-        .route("/designs/b", get(|| async { Html(DESIGN_B) }))
-        .route("/designs/c", get(|| async { Html(DESIGN_C) }))
-        .route(
-            "/designs/common.js",
-            get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], DESIGN_JS) }),
-        )
-        .route(
-            "/designs/common.css",
-            get(|| async { ([(header::CONTENT_TYPE, "text/css")], DESIGN_CSS) }),
-        )
         .route("/api/streams", get(streams))
         .route("/api/adopt", post(adopt))
         .route("/api/adopt/check", post(adopt_check))
