@@ -1,9 +1,8 @@
 #!/bin/sh
-# Builds the small, static FFmpeg that umfula's helpers link (connectors/snap: umfula-snap, connectors/matter:
-# chip-camera-app), so the image carries no FFmpeg packages. Distribution FFmpeg brings every codec, encoder and
-# their libraries (about 150 MB on Ubuntu 24.04); this has only what the two programs use:
+# Builds the small, static FFmpeg that the Matter connector (connectors/matter: chip-camera-app) links, so the
+# image carries no FFmpeg packages. Distribution FFmpeg brings every codec, encoder and their libraries (about
+# 150 MB on Ubuntu 24.04); this has only what the program uses (umfula-snap decodes with pure-Rust decoders):
 #
-#   umfula-snap      H.264 / H.265 decoders
 #   chip-camera-app  Matter push-AV clip recorder: DASH/CMAF muxer with MP4 segments, a file to write to, the
 #                    H.264 demuxer, parser and decoder to read the first frames' parameters, the Opus encoder
 #                    for audio clips
