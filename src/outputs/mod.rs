@@ -8,7 +8,7 @@
 //! ONVIF discovery listens only while an ONVIF client exists; a snapshot
 //! runs its decoder once per request.
 
-mod fmp4;
+pub mod fmp4;
 pub mod hls;
 pub mod onvif_device;
 pub mod snapshot;

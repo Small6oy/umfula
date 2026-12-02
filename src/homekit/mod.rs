@@ -1,0 +1,274 @@
+//! HomeKit output: each added HomeKit client is a camera in Apple Home.
+//!
+//! All of it is in this module, in Rust: pairing, the encrypted accessory
+//! protocol, live view over SRTP, the motion sensor and recordings. (Until
+//! 0.13 a separate program did this, rhkd, our Thingino camera daemon built
+//! on Apple's HomeKit ADK. The pairing store has the same layout, so cameras
+//! paired then stay paired.)
+//!
+//! Resource rule: nothing here runs until a HomeKit client is added. Each
+//! added client is one listening socket and its pairing store
+//! (`data_dir/clients/<id>/`); removing the client closes it and deletes the
+//! store. The mDNS responder starts with the first HomeKit client. Video
+//! flows only while Home is watching or recording, and the motion source is
+//! asked only while the camera is paired.
+
+mod camera;
+mod hds;
+mod kv;
+mod opack;
+mod pairing;
+mod recorder;
+mod server;
+mod setup;
+mod srp;
+mod srtp;
+mod stream;
+mod tlv;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use anyhow::Context;
+use base64::Engine;
+use mdns_sd::{ServiceDaemon, ServiceInfo};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use tracing::{debug, info, warn};
+
+use crate::clients::ClientConfig;
+use crate::hub::Hub;
+use crate::outputs::snapshot::Snapshots;
+
+/// Goes up when the services or characteristics in `camera.rs` change, so
+/// controllers read them again.
+const DATABASE_VERSION: u8 = 2;
+/// Where the store remembers which database version it last served.
+const KEY_DATABASE: u8 = 0x04;
+
+#[derive(Default, Clone)]
+struct Status {
+    running: bool,
+    port: Option<u16>,
+    last_error: Option<String>,
+}
+
+struct Running {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    status: Arc<Mutex<Status>>,
+    dir: PathBuf,
+    /// The mDNS name to withdraw when the client stops.
+    advertised: Arc<Mutex<Option<String>>>,
+}
+
+pub struct HomeKit {
+    hub: Arc<Hub>,
+    data_dir: Option<PathBuf>,
+    running: Mutex<HashMap<String, Running>>,
+    mdns: OnceLock<Option<ServiceDaemon>>,
+    motion: Arc<crate::motion::Motion>,
+    snapshots: Option<Arc<Snapshots>>,
+}
+
+impl HomeKit {
+    pub fn new(hub: Arc<Hub>, data_dir: Option<PathBuf>, motion: Arc<crate::motion::Motion>, snapshots: Option<Arc<Snapshots>>) -> Arc<Self> {
+        Arc::new(Self { hub, data_dir, running: Mutex::new(HashMap::new()), mdns: OnceLock::new(), motion, snapshots })
+    }
+
+    /// HomeKit clients need a place for their pairing.
+    pub fn available(&self) -> bool {
+        self.data_dir.is_some()
+    }
+
+    fn mdns(&self) -> Option<&ServiceDaemon> {
+        self.mdns
+            .get_or_init(|| match ServiceDaemon::new() {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    warn!("HomeKit: cannot start the mDNS responder: {e}");
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    fn client_dir(&self, id: &str) -> Option<PathBuf> {
+        Some(self.data_dir.as_ref()?.join("clients").join(id))
+    }
+
+    /// Creates the pairing store and setup code if the client has none yet.
+    pub fn provision(&self, id: &str) -> anyhow::Result<()> {
+        let dir = self.client_dir(id).context("no data_dir")?;
+        setup::provision(&dir, &kv::Store::new(&dir.join("store")))
+    }
+
+    /// Starts the client's camera: from now on it can be found and paired.
+    pub fn start(self: &Arc<Self>, c: &ClientConfig) {
+        let Some(dir) = self.client_dir(&c.id) else {
+            warn!(client = %c.name, "HomeKit needs data_dir");
+            return;
+        };
+        // A restart (the client was edited): the old one goes first, so its mDNS record is
+        // withdrawn before the new one is announced under the same name.
+        if let Some(old) = self.running.lock().unwrap().remove(&c.id) {
+            self.halt(old);
+        }
+        let status = Arc::new(Mutex::new(Status::default()));
+        let advertised = Arc::new(Mutex::new(None));
+        let tasks = match self.start_tasks(c, &dir, &status, &advertised) {
+            Ok(tasks) => tasks,
+            Err(e) => {
+                warn!(client = %c.name, "HomeKit: {e:#}");
+                status.lock().unwrap().last_error = Some(format!("{e:#}"));
+                Vec::new()
+            }
+        };
+        self.running.lock().unwrap().insert(c.id.clone(), Running { tasks, status, dir, advertised });
+    }
+
+    fn start_tasks(
+        self: &Arc<Self>,
+        c: &ClientConfig,
+        dir: &std::path::Path,
+        status: &Arc<Mutex<Status>>,
+        advertised: &Arc<Mutex<Option<String>>>,
+    ) -> anyhow::Result<Vec<tokio::task::JoinHandle<()>>> {
+        let store = kv::Store::new(&dir.join("store"));
+        setup::provision(dir, &store)?;
+        let identity = pairing::Identity::load(&store)?;
+        if store.get(kv::APP, KEY_DATABASE).as_deref() != Some(&[DATABASE_VERSION]) {
+            // First start with this set of services (also: first start after the
+            // earlier connector): controllers must read them again.
+            if store.get(kv::CONFIG, 0x20).is_some() {
+                let next = store.config_number() % 65535 + 1;
+                store.set_config_number(next)?;
+            }
+            store.set(kv::APP, KEY_DATABASE, &[DATABASE_VERSION])?;
+        }
+        // Both IPv4 and IPv6: Apple devices often come over IPv6.
+        let std_listener = std::net::TcpListener::bind("[::]:0").or_else(|_| std::net::TcpListener::bind("0.0.0.0:0")).context("opening a port")?;
+        std_listener.set_nonblocking(true)?;
+        let port = std_listener.local_addr()?.port();
+        let listener = TcpListener::from_std(std_listener)?;
+
+        let (events, _) = broadcast::channel(64);
+        let cam = camera::Camera::new(self.hub.clone(), c.clone(), store.clone(), events.clone(), self.snapshots.clone());
+        let advertise = {
+            let (this, c, store, device_id, advertised) = (Arc::downgrade(self), c.clone(), store.clone(), identity.device_id.clone(), advertised.clone());
+            move || {
+                if let Some(this) = this.upgrade() {
+                    this.advertise(&c, &store, &device_id, port, &advertised);
+                }
+            }
+        };
+        advertise();
+        let server = server::Server::new(store, identity, cam.clone(), events, Box::new(advertise));
+        {
+            let mut st = status.lock().unwrap();
+            st.running = true;
+            st.port = Some(port);
+        }
+        info!(client = %c.name, port, "HomeKit camera started");
+        // Recording was left on: start keeping the prebuffer.
+        if cam.recording().active {
+            cam.poke_recorder();
+        }
+        Ok(vec![tokio::spawn(server.serve(listener)), tokio::spawn(camera::follow_motion(cam, self.motion.clone()))])
+    }
+
+    /// Puts the camera's record on the network, or updates it (paired or not).
+    fn advertise(&self, c: &ClientConfig, store: &kv::Store, device_id: &str, port: u16, advertised: &Mutex<Option<String>>) {
+        let Some(daemon) = self.mdns() else { return };
+        let mut props: HashMap<String, String> = HashMap::new();
+        props.insert("c#".into(), store.config_number().to_string());
+        props.insert("ff".into(), "0".into());
+        props.insert("id".into(), device_id.to_string());
+        props.insert("md".into(), "umfula HomeKit camera".into());
+        props.insert("pv".into(), "1.1".into());
+        props.insert("s#".into(), "1".into());
+        props.insert("sf".into(), if store.is_paired() { "0" } else { "1" }.into());
+        props.insert("ci".into(), setup::CATEGORY.to_string());
+        if let Some(setup_id) = store.setup_id() {
+            props.insert("sh".into(), base64::engine::general_purpose::STANDARD.encode(setup::setup_hash(&setup_id, device_id)));
+        }
+        let host = format!("umfula-hk-{}.local.", c.id);
+        match ServiceInfo::new("_hap._tcp.local.", &c.name, &host, "", port, props) {
+            Ok(info) => {
+                let info = info.enable_addr_auto();
+                let full = info.get_fullname().to_string();
+                match daemon.register(info) {
+                    Ok(()) => {
+                        debug!(client = %c.name, "mDNS {full} port {port}");
+                        *advertised.lock().unwrap() = Some(full);
+                    }
+                    Err(e) => warn!(client = %c.name, "mDNS register failed: {e}"),
+                }
+            }
+            Err(e) => warn!(client = %c.name, "mDNS record: {e}"),
+        }
+    }
+
+    fn halt(&self, r: Running) {
+        for t in &r.tasks {
+            t.abort();
+        }
+        if let (Some(full), Some(d)) = (r.advertised.lock().unwrap().take(), self.mdns()) {
+            let _ = d.unregister(&full);
+        }
+    }
+
+    /// Stops the client's camera. With `forget`, also deletes its pairing store.
+    pub fn stop(&self, id: &str, forget: bool) {
+        let Some(r) = self.running.lock().unwrap().remove(id) else { return };
+        let dir = r.dir.clone();
+        self.halt(r);
+        if forget {
+            tokio::spawn(async move {
+                // Let its tasks end first.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Err(e) = tokio::fs::remove_dir_all(&dir).await {
+                    warn!("could not delete {}: {e}", dir.display());
+                }
+            });
+        }
+    }
+
+    /// The pairing QR code (the setup payload, `X-HM://...`) as SVG.
+    pub fn qr_svg(&self, id: &str) -> Option<String> {
+        let dir = self.running.lock().unwrap().get(id)?.dir.clone();
+        qr_svg_for(&setup::read(&dir)?.payload)
+    }
+
+    /// What the page shows for a HomeKit client.
+    pub fn status(&self, id: &str) -> Value {
+        let running = self.running.lock().unwrap();
+        let Some(r) = running.get(id) else { return json!({ "running": false }) };
+        let st = r.status.lock().unwrap().clone();
+        let setup = setup::read(&r.dir);
+        json!({
+            "running": st.running,
+            "port": st.port,
+            "restarts": 0,
+            "last_error": st.last_error,
+            "paired": kv::Store::new(&r.dir.join("store")).is_paired(),
+            "setup_code": setup.as_ref().map(|s| s.code.clone()),
+            "setup_payload": setup.as_ref().map(|s| s.payload.clone()),
+        })
+    }
+}
+
+/// A setup payload (HomeKit `X-HM://...`, Matter `MT:...`) as a black-on-white QR code.
+pub fn qr_svg_for(payload: &str) -> Option<String> {
+    let code = qrcode::QrCode::with_error_correction_level(payload, qrcode::EcLevel::Q).ok()?;
+    Some(
+        code.render::<qrcode::render::svg::Color>()
+            .min_dimensions(200, 200)
+            .quiet_zone(true)
+            .dark_color(qrcode::render::svg::Color("#000000"))
+            .light_color(qrcode::render::svg::Color("#ffffff"))
+            .build(),
+    )
+}
