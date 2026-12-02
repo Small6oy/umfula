@@ -667,7 +667,7 @@ struct AddClientRequest {
 
 /// Adds a client: a stream plus the output it is served through.
 async fn add_client(State(app): State<App>, Json(req): Json<AddClientRequest>) -> Response {
-    let _guard = app.saved.lock().await;
+    let saved = app.saved.lock().await;
     if !app.hub.contains(&req.stream) {
         return error(StatusCode::NOT_FOUND, format!("no stream named {}", req.stream));
     }
@@ -677,10 +677,8 @@ async fn add_client(State(app): State<App>, Json(req): Json<AddClientRequest>) -
         let (Some(main), Some(small)) = (app.hub.get(&req.stream), app.hub.get(s)) else {
             return error(StatusCode::NOT_FOUND, format!("no stream named {s}"));
         };
-        let (links, origins) = {
-            let saved = app.saved.lock().await;
-            (saved.links.clone(), saved.origins.clone())
-        };
+        // add_client holds app.saved already: read it through that, never lock it again.
+        let (links, origins) = (saved.links.clone(), saved.origins.clone());
         let found = app.discovery.list();
         let side = |st: &hub::StreamState| clients::LiveViewSide {
             device: device_of(st, &origins, &links, &found),
