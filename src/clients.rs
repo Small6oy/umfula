@@ -614,7 +614,7 @@ mod tests {
         let c = Clients::load(Some(&dir), None, None, None).unwrap();
         assert!(c.add("", "cam", "rtsp", None, None).is_err());
         assert!(c.add("x", "cam", "nope", None, None).is_err());
-        assert!(c.add("x", "cam", "homekit", None, None).is_err(), "no HomeKit without rhkd");
+        assert!(c.add("x", "cam", "homekit", None, None).is_err(), "no HomeKit without a HomeKit manager");
         assert!(c.add("x", "cam", "rtsp", Some("not-an-ip".into()), None).is_err());
         c.add("x", "cam", "rtsp", None, None).unwrap();
         assert!(c.add("X", "cam2", "rtsp", None, None).is_err(), "names are unique");

@@ -1,0 +1,370 @@
+//! One HomeKit live view: frames of an umfula stream, sent to the controller
+//! as SRTP.
+//!
+//! It runs only between Start and End. The stream is subscribed through the
+//! hub like any client, so a live view shows on the status page and a stream
+//! that needs converting (HomeKit takes H.264) is read converted.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::net::UdpSocket;
+use tokio::sync::broadcast::error::RecvError;
+use tracing::{debug, info};
+
+use super::srtp::{self, Srtp};
+use crate::convert::Want;
+use crate::hub::{Codec, Hub, Item};
+
+/// Without a receiver report for this long the controller is taken as gone.
+const RTCP_TIMEOUT: Duration = Duration::from_secs(30);
+/// "Port unreachable" answers for this long end the stream at once...
+const REFUSED_END: Duration = Duration::from_secs(1);
+/// ...but not in the first seconds, while the controller may still be opening its port.
+const PROBATION: Duration = Duration::from_secs(10);
+const SR_INTERVAL: Duration = Duration::from_secs(1);
+
+pub struct Params {
+    pub stream: String,
+    /// What the client accepts (H.264, plus what the owner chose for it).
+    pub want: Want,
+    /// How the subscription shows on the status page.
+    pub label: String,
+    pub video_sock: std::net::UdpSocket,
+    pub video_dst: SocketAddr,
+    pub video_key: [u8; 16],
+    pub video_salt: [u8; 14],
+    pub video_ssrc: u32,
+    pub payload_type: u8,
+    pub mtu: u16,
+    /// Bound so the controller has a port to send audio reports to; no audio is sent yet.
+    pub audio_sock: std::net::UdpSocket,
+}
+
+/// A running live view. Dropping it stops it.
+pub struct Stream {
+    task: tokio::task::JoinHandle<()>,
+    finished: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    pub name: String,
+}
+
+impl Stream {
+    pub fn start(hub: Arc<Hub>, p: Params) -> std::io::Result<Stream> {
+        p.video_sock.set_nonblocking(true)?;
+        p.audio_sock.set_nonblocking(true)?;
+        let finished = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let name = p.stream.clone();
+        let (f, pa) = (finished.clone(), paused.clone());
+        let task = tokio::spawn(async move {
+            let label = p.label.clone();
+            let why = run(hub, p, pa).await;
+            info!(client = %label, "HomeKit live view ended: {why}");
+            f.store(true, Ordering::Relaxed);
+        });
+        Ok(Stream { task, finished, paused, name })
+    }
+
+    /// True when it ended by itself (the controller went away, the stream ended).
+    pub fn finished(&self) -> bool {
+        self.finished.load(Ordering::Relaxed)
+    }
+
+    /// Suspend and Resume: no media while paused, the session stays.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Splits an access unit into RTP packets (RFC 6184, non-interleaved:
+/// single NAL units and FU-A fragments).
+pub struct Packetizer {
+    pub payload_type: u8,
+    pub ssrc: u32,
+    pub seq: u16,
+    /// Payload bytes per packet.
+    pub max: usize,
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+    pub packets: u32,
+    pub octets: u32,
+}
+
+impl Packetizer {
+    pub fn new(payload_type: u8, ssrc: u32, seq: u16, mtu: u16) -> Self {
+        let max = (mtu as usize).clamp(400, 1500) - 12 - srtp::TAG;
+        Self { payload_type, ssrc, seq, max, sps: Vec::new(), pps: Vec::new(), packets: 0, octets: 0 }
+    }
+
+    /// Parameter sets from the stream description, used until the stream sends its own.
+    pub fn set_parameter_sets(&mut self, sps: &[u8], pps: &[u8]) {
+        self.sps = sps.to_vec();
+        self.pps = pps.to_vec();
+    }
+
+    fn header(&mut self, marker: bool, ts: u32) -> Vec<u8> {
+        let mut p = Vec::with_capacity(self.max + 12 + srtp::TAG);
+        p.extend([0x80, (marker as u8) << 7 | (self.payload_type & 0x7F)]);
+        p.extend(self.seq.to_be_bytes());
+        p.extend(ts.to_be_bytes());
+        p.extend(self.ssrc.to_be_bytes());
+        self.seq = self.seq.wrapping_add(1);
+        p
+    }
+
+    fn nal(&mut self, nal: &[u8], last: bool, ts: u32, out: &mut Vec<Vec<u8>>) {
+        if nal.len() <= self.max {
+            let mut p = self.header(last, ts);
+            p.extend(nal);
+            out.push(p);
+            return;
+        }
+        let (indicator, ty) = (nal[0] & 0xE0 | 28, nal[0] & 0x1F);
+        let chunks: Vec<&[u8]> = nal[1..].chunks(self.max - 2).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let end = i + 1 == chunks.len();
+            let mut p = self.header(end && last, ts);
+            p.extend([indicator, ((i == 0) as u8) << 7 | (end as u8) << 6 | ty]);
+            p.extend(*chunk);
+            out.push(p);
+        }
+    }
+
+    /// The packets of one access unit. A key frame that comes without
+    /// parameter sets gets the last ones seen put in front; access unit
+    /// delimiters and SEI are left out, as HomeKit expects.
+    pub fn frame(&mut self, nals: &[&[u8]], ts: u32) -> Vec<Vec<u8>> {
+        let (mut idr, mut has_sps) = (false, false);
+        for n in nals.iter().filter(|n| !n.is_empty()) {
+            match n[0] & 0x1F {
+                7 => {
+                    self.sps = n.to_vec();
+                    has_sps = true;
+                }
+                8 => self.pps = n.to_vec(),
+                5 => idr = true,
+                _ => {}
+            }
+        }
+        let mut send: Vec<&[u8]> = Vec::new();
+        let (sps, pps) = (self.sps.clone(), self.pps.clone());
+        if idr && !has_sps && !sps.is_empty() && !pps.is_empty() {
+            send.push(&sps);
+            send.push(&pps);
+        }
+        send.extend(nals.iter().filter(|n| !n.is_empty() && !matches!(n[0] & 0x1F, 6 | 9)));
+        let mut out = Vec::new();
+        for (i, n) in send.iter().enumerate() {
+            self.nal(n, i + 1 == send.len(), ts, &mut out);
+        }
+        self.packets = self.packets.wrapping_add(out.len() as u32);
+        self.octets = self.octets.wrapping_add(out.iter().map(|p| p.len() as u32 - 12).sum::<u32>());
+        out
+    }
+}
+
+/// An RTCP sender report with a source description, as one compound packet.
+pub fn sender_report(ssrc: u32, rtp_ts: u32, packets: u32, octets: u32, now: SystemTime) -> Vec<u8> {
+    let since = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let ntp_sec = since.as_secs() + 2_208_988_800;
+    let ntp_frac = ((since.subsec_nanos() as u64) << 32) / 1_000_000_000;
+    let mut p = vec![0x80, 200, 0, 6];
+    for v in [ssrc, ntp_sec as u32, ntp_frac as u32, rtp_ts, packets, octets] {
+        p.extend(v.to_be_bytes());
+    }
+    let start = p.len();
+    p.extend([0x81, 202, 0, 0]);
+    p.extend(ssrc.to_be_bytes());
+    let cname = b"umfula";
+    p.extend([1, cname.len() as u8]);
+    p.extend(cname);
+    p.push(0);
+    while (p.len() - start) % 4 != 0 {
+        p.push(0);
+    }
+    p[start + 3] = ((p.len() - start) / 4 - 1) as u8;
+    p
+}
+
+fn refused(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::ConnectionRefused
+}
+
+async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>) -> String {
+    let nowhere = SocketAddr::from(([0, 0, 0, 0], 0));
+    let (Ok(video), Ok(audio)) = (UdpSocket::from_std(p.video_sock), UdpSocket::from_std(p.audio_sock)) else {
+        return "the UDP sockets could not be used".into();
+    };
+    // Connected, so "port unreachable" comes back as an error and tells us the controller is gone.
+    if let Err(e) = video.connect(p.video_dst).await {
+        return format!("cannot reach {}: {e}", p.video_dst);
+    }
+    let Some(mut sub) = hub.subscribe_want(&p.stream, &p.want, nowhere, &p.label).await else {
+        return format!("no stream {}", p.stream);
+    };
+    let Some(info) = sub.wait_info(Duration::from_secs(12)).await else {
+        return format!("{} gave no picture in time", p.stream);
+    };
+    let Some((track, t)) = info.tracks.iter().enumerate().find(|(_, t)| t.is_video()) else {
+        return format!("{} has no video", p.stream);
+    };
+    if t.codec != Codec::H264 {
+        return format!("{} is not H.264 and was not converted", p.stream);
+    }
+    info!(client = %p.label, stream = %sub.stream.name, to = %p.video_dst, "HomeKit live view started");
+    let mut srtp = Srtp::new(&p.video_key, &p.video_salt);
+    let mut pk = Packetizer::new(p.payload_type, p.video_ssrc, rand::random(), p.mtu);
+    if let Some((sps, pps)) = t.fmtp.as_deref().and_then(crate::h264::parameter_sets_from_fmtp) {
+        pk.set_parameter_sets(&sps, &pps);
+    }
+    let ts_offset: u32 = rand::random();
+    let started = Instant::now();
+    let mut last_rx = Instant::now();
+    let mut refused_since: Option<Instant> = None;
+    let mut need_key = true;
+    // The last frame's RTP time and when it was sent, for the sender reports.
+    let mut last_frame: Option<(u32, Instant)> = None;
+    let mut reports = tokio::time::interval(SR_INTERVAL);
+    let mut rx_buf = [0u8; 1500];
+    let mut arx_buf = [0u8; 1500];
+    let mut backlog: Vec<Arc<Item>> = sub.start_live();
+    backlog.reverse();
+    loop {
+        if last_rx.elapsed() > RTCP_TIMEOUT {
+            return "no reports from the controller for 30 s".into();
+        }
+        if let Some(since) = refused_since
+            && since.elapsed() > REFUSED_END
+            && started.elapsed() > PROBATION
+        {
+            return "the controller closed its port".into();
+        }
+        let item = if let Some(item) = backlog.pop() {
+            Some(item)
+        } else {
+            tokio::select! {
+                item = sub.rx.recv() => match item {
+                    Ok(item) => Some(item),
+                    Err(RecvError::Lagged(n)) => {
+                        sub.client.dropped.fetch_add(n, Ordering::Relaxed);
+                        need_key = true;
+                        None
+                    }
+                    Err(RecvError::Closed) => return "the stream ended".into(),
+                },
+                r = video.recv(&mut rx_buf) => {
+                    match r {
+                        Ok(_) => { last_rx = Instant::now(); refused_since = None; }
+                        Err(e) if refused(&e) => { refused_since.get_or_insert_with(Instant::now); }
+                        Err(_) => {}
+                    }
+                    None
+                }
+                // Audio reports count as a sign of life too.
+                r = audio.recv(&mut arx_buf) => {
+                    if r.is_ok() { last_rx = Instant::now(); }
+                    None
+                }
+                _ = reports.tick() => {
+                    if let Some((ts, at)) = last_frame {
+                        let now_ts = ts.wrapping_add((at.elapsed().as_micros() as u64 * 9 / 100) as u32);
+                        let mut sr = sender_report(p.video_ssrc, now_ts, pk.packets, pk.octets, SystemTime::now());
+                        srtp.protect_rtcp(&mut sr);
+                        if let Err(e) = video.send(&sr).await && refused(&e) {
+                            refused_since.get_or_insert_with(Instant::now);
+                        }
+                    }
+                    None
+                }
+                _ = sub.info.changed() => return "the stream changed its format".into(),
+            }
+        };
+        let Some(item) = item else { continue };
+        let Item::Frame { track: tr, timestamp, key, data } = &*item else { continue };
+        if *tr != track {
+            continue;
+        }
+        if paused.load(Ordering::Relaxed) {
+            need_key = true;
+            continue;
+        }
+        if need_key && !key {
+            continue;
+        }
+        need_key = false;
+        let ts = timestamp.wrapping_add(ts_offset);
+        let nals = crate::rtp::nal_units(data);
+        let packets = pk.frame(&nals, ts);
+        last_frame = Some((ts, Instant::now()));
+        sub.client.frames.fetch_add(1, Ordering::Relaxed);
+        sub.client.playing.store(true, Ordering::Relaxed);
+        for mut pkt in packets {
+            srtp.protect_rtp(&mut pkt);
+            sub.client.bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+            match video.send(&pkt).await {
+                Ok(_) => {}
+                Err(e) if refused(&e) => {
+                    refused_since.get_or_insert_with(Instant::now);
+                }
+                Err(e) => debug!(client = %p.label, "HomeKit live view send: {e}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_units_go_whole_and_large_ones_in_fragments() {
+        let mut pk = Packetizer::new(99, 0x01020304, 10, 500);
+        let big: Vec<u8> = std::iter::once(0x65).chain((0..1000u32).map(|i| i as u8)).collect();
+        let (sps, pps, aud) = ([0x67u8, 1, 2, 3], [0x68u8, 4], [0x09u8, 0xF0]);
+        let out = pk.frame(&[&aud, &sps, &pps, &big], 9000);
+        // SPS, PPS, then the IDR slice in fragments; the delimiter is left out.
+        assert_eq!(out[0][12..], sps);
+        assert_eq!(out[1][12..], pps);
+        assert_eq!(out[0][1], 99, "no marker before the end of the access unit");
+        let frags = &out[2..];
+        assert!(frags.len() >= 3);
+        assert_eq!(frags[0][12], 0x60 | 28);
+        assert_eq!(frags[0][13], 0x80 | 5, "start");
+        assert_eq!(frags[frags.len() - 1][13], 0x40 | 5, "end");
+        assert_eq!(frags[frags.len() - 1][1], 0x80 | 99, "marker on the last packet");
+        let joined: Vec<u8> = frags.iter().flat_map(|p| p[14..].to_vec()).collect();
+        assert_eq!(joined, big[1..]);
+        assert!(out.iter().all(|p| p.len() <= 500 - srtp::TAG));
+        let seqs: Vec<u16> = out.iter().map(|p| u16::from_be_bytes([p[2], p[3]])).collect();
+        assert_eq!(seqs, (10..10 + out.len() as u16).collect::<Vec<_>>());
+        assert_eq!(pk.packets as usize, out.len());
+
+        // A later key frame without parameter sets gets the remembered ones.
+        let out = pk.frame(&[&[0x65, 1, 2]], 18000);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0][12..], sps);
+        // An ordinary frame does not.
+        assert_eq!(pk.frame(&[&[0x41, 1, 2]], 27000).len(), 1);
+    }
+
+    #[test]
+    fn sender_report_layout() {
+        let sr = sender_report(0xAABBCCDD, 1234, 5, 600, UNIX_EPOCH + Duration::from_millis(1500));
+        assert_eq!(&sr[..8], &[0x80, 200, 0, 6, 0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(u32::from_be_bytes(sr[8..12].try_into().unwrap()), 2_208_988_801);
+        assert_eq!(u32::from_be_bytes(sr[12..16].try_into().unwrap()), 0x8000_0000);
+        assert_eq!(u32::from_be_bytes(sr[16..20].try_into().unwrap()), 1234);
+        assert_eq!(sr.len() % 4, 0);
+        assert_eq!(sr[28..30], [0x81, 202]);
+        assert_eq!((sr[31] as usize + 1) * 4, sr.len() - 28);
+    }
+}

@@ -9,6 +9,16 @@ pub fn size_from_fmtp(fmtp: &str) -> Option<(u32, u32)> {
     sps_size(&sps)
 }
 
+/// The SPS and PPS an H.264 `a=fmtp` line carries.
+pub fn parameter_sets_from_fmtp(fmtp: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let sets = fmtp
+        .split(';')
+        .find_map(|p| p.trim().strip_prefix("sprop-parameter-sets="))?;
+    let mut it = sets.split(',');
+    let (sps, pps) = (base64(it.next()?)?, base64(it.next()?)?);
+    (!sps.is_empty() && !pps.is_empty()).then_some((sps, pps))
+}
+
 fn base64(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut acc, mut bits) = (0u32, 0);
