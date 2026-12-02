@@ -116,6 +116,8 @@ struct KeyCache {
     bytes: usize,
     /// False until a key frame arrives, and after the cache overflowed.
     valid: bool,
+    /// When the cached key frame arrived, for the age limit on new clients.
+    key_at: Option<Instant>,
     /// RTP time of the last video key frame, and the gap before it (90 kHz).
     last_key: Option<u32>,
     key_interval: Option<u32>,
@@ -133,6 +135,7 @@ impl KeyCache {
                 if video && *key {
                     self.clear();
                     self.valid = true;
+                    self.key_at = Some(Instant::now());
                 }
                 data.len()
             }
@@ -165,6 +168,16 @@ impl KeyCache {
         self.items = Vec::new();
         self.bytes = 0;
         self.valid = false;
+        self.key_at = None;
+    }
+
+    /// The cached frames for a new client, or none when the key frame is
+    /// older than `max_age` (the client then waits for the next one).
+    fn burst(&self, max_age: Option<Duration>) -> Vec<Arc<Item>> {
+        match (max_age, self.key_at) {
+            (Some(max), Some(at)) if at.elapsed() > max => Vec::new(),
+            _ => self.items.clone(),
+        }
     }
 }
 
@@ -344,10 +357,22 @@ impl Subscription {
     /// Starts playing from now: drops what queued up during setup and
     /// returns the cached frames since the last key frame, to send first.
     /// Nothing is in both the returned list and the queue.
+    /// A key frame older than the stream's `key_frame_cache_max_secs` is not
+    /// sent: the client starts at the next one instead of that far behind.
     pub fn start_live(&mut self) -> Vec<Arc<Item>> {
+        let max_age = self.stream.cfg.key_cache_max_age();
         let cache = self.stream.key_cache.lock().unwrap();
         self.rx = self.rx.resubscribe();
-        cache.items.clone()
+        cache.burst(max_age)
+    }
+
+    /// `start_live` with the whole cache whatever its age, for HLS: it turns
+    /// the cache into its first segment, and its players start from the
+    /// playlist's live edge anyway.
+    pub fn start_live_full(&mut self) -> Vec<Arc<Item>> {
+        let cache = self.stream.key_cache.lock().unwrap();
+        self.rx = self.rx.resubscribe();
+        cache.burst(None)
     }
 
     /// Waits until the source has described its tracks.
@@ -1250,6 +1275,23 @@ mod tests {
         );
         let ma = ma.unwrap();
         println!("A {} marks, B {} marks, shared {}", ma.len(), mb.len(), ma.intersection(&mb).count());
+    }
+
+    #[test]
+    fn key_cache_burst_has_an_age_limit() {
+        let frame = |key| Arc::new(Item::Frame { track: 0, timestamp: 0, key, data: Bytes::from_static(b"x") });
+        let mut c = KeyCache::default();
+        c.push(&frame(true), true);
+        c.push(&frame(false), true);
+        let limit = Some(Duration::from_secs(4));
+        assert_eq!(c.burst(limit).len(), 2);
+        // The same group, its key frame 5 s old: a live client waits for the next key frame.
+        c.key_at = Some(Instant::now() - Duration::from_secs(5));
+        assert!(c.burst(limit).is_empty());
+        assert_eq!(c.burst(None).len(), 2);
+        // The next key frame starts a fresh group, young again.
+        c.push(&frame(true), true);
+        assert_eq!(c.burst(limit).len(), 1);
     }
 
     #[test]

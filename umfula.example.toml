@@ -44,3 +44,4 @@ transport = "tcp"     # "tcp" or "udp" towards the camera
 stall_secs = 10       # reconnect when the camera sends nothing for this long
 queue_frames = 256    # per-client buffer before a slow client loses frames
 key_frame_cache = true # new clients start at the last key frame, not the next
+key_frame_cache_max_secs = 4 # ...unless it is older than this: then they wait for the next (0 = no limit)

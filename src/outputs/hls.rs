@@ -307,7 +307,7 @@ async fn run(hub: &Hub, cfg: &ClientConfig, s: &Session) -> anyhow::Result<()> {
     *s.muxer.lock().unwrap() = Muxer::new(target);
     debug!(client = %cfg.name, target, audio = audio.is_some(), "HLS muxer");
 
-    let mut backlog: VecDeque<Arc<Item>> = sub.start_live().into();
+    let mut backlog: VecDeque<Arc<Item>> = sub.start_live_full().into();
     let (mut vclock, mut aclock) = (Timeline::default(), Timeline::default());
     let mut started = false;
     let mut last_video: u64 = 0;
