@@ -7,11 +7,15 @@
 //!   2 config  `[u8 id][u32 len][data]` (AAC AudioSpecificConfig, before that track's first packet)
 //!   3 error   `[u32 len][text]` (a note; when fatal the process exits non-zero after it)
 //!
-//! Video runs on the GPU through FFmpeg's VA-API (the only C). Audio is decoded, resampled and encoded in Rust.
+//! Video runs on the GPU through VA-API, in Rust (libva and the driver are the only C). Audio is decoded,
+//! resampled and encoded in Rust.
 //! EOF on stdin flushes every encoder and exits 0.
 
 mod audio;
+mod bits;
+mod hevc;
 mod video;
+mod vpp;
 
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::sync::mpsc::{SyncSender, sync_channel};
