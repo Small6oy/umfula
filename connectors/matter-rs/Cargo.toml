@@ -1,0 +1,33 @@
+[package]
+name = "umfula-matter"
+version = "0.1.0"
+edition = "2024"
+description = "umfula Matter camera connector in Rust: rs-matter for Matter, str0m for WebRTC, frames from umfula"
+license = "Apache-2.0"
+publish = false
+
+# Built on its own (see the Dockerfile).
+[workspace]
+
+[dependencies]
+rs-matter = { version = "=0.5.1", features = ["async-io", "groups", "persistent-subscriptions", "max-groups-per-fabric-12", "max-group-keys-per-fabric-3", "max-group-endpoints-per-fabric-3", "max-sessions-32", "large-buffers-1048576"] }
+str0m = "0.18"
+log = "0.4"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "tracing-log"] }
+embassy-sync = "0.8"
+embassy-time = { version = "0.5", features = ["std"] }
+embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-64"] }
+static_cell = "2"
+if-addrs = "0.15"
+async-io = { version = "2", default-features = false }
+async-executor = "1"
+async-channel = "2"
+futures-lite = "2"
+rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "sys_rng", "thread_rng"] }
+socket2 = "0.6"
+# str0m -> dimpl -> rcgen 0.14.8 does not build with time >= 0.3.48 (see rs-matter examples/Cargo.toml).
+time = { version = ">=0.3, <0.3.48", default-features = false }
+
+[profile.release]
+lto = "thin"
+strip = true

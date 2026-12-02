@@ -1,0 +1,97 @@
+//! Frames from umfula's media socket (`src/media.rs` in umfula): `OPEN <stream>`, then INFO;
+//! `PLAY`, then FRAME messages until the connection closes. A message is a 16-byte header (type
+//! u8, flags u8, 0 u16, length u32 BE, timestamp in microseconds i64 BE) and its payload.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+
+const INFO: u8 = 1;
+const FRAME: u8 = 2;
+const END: u8 = 3;
+
+/// Where this connector's video comes from.
+#[derive(Clone, Debug)]
+pub struct Media {
+    pub socket: PathBuf,
+    pub stream: String,
+}
+
+/// One access unit, Annex-B.
+pub struct Frame {
+    pub ts_us: i64,
+    pub key: bool,
+    pub data: Vec<u8>,
+}
+
+fn read_msg(s: &mut UnixStream) -> std::io::Result<(u8, u8, i64, Vec<u8>)> {
+    let mut h = [0u8; 16];
+    s.read_exact(&mut h)?;
+    let len = u32::from_be_bytes(h[4..8].try_into().unwrap()) as usize;
+    if len > 32 << 20 {
+        return Err(std::io::Error::other("message too long"));
+    }
+    let ts = i64::from_be_bytes(h[8..16].try_into().unwrap());
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body)?;
+    Ok((h[0], h[1], ts, body))
+}
+
+impl Media {
+    /// From `UMFULA_SOCK` and `UMFULA_RINGS` (`main=<stream>,sub=<stream>`), as umfula sets them.
+    pub fn from_env() -> Option<Self> {
+        let socket = PathBuf::from(std::env::var_os("UMFULA_SOCK")?);
+        let rings = std::env::var("UMFULA_RINGS").ok()?;
+        let stream = rings.split(',').find_map(|r| r.strip_prefix("main="))?.to_string();
+        Some(Self { socket, stream })
+    }
+
+    /// The stream's description (`codec=h264 width=W height=H`); does not start the stream.
+    pub fn info(&self) -> std::io::Result<String> {
+        let mut s = UnixStream::connect(&self.socket)?;
+        s.write_all(format!("OPEN {}\n", self.stream).as_bytes())?;
+        match read_msg(&mut s)? {
+            (INFO, _, _, body) => Ok(String::from_utf8_lossy(&body).trim().to_string()),
+            (_, _, _, body) => Err(std::io::Error::other(String::from_utf8_lossy(&body).to_string())),
+        }
+    }
+
+    /// Plays the stream into `tx` on a thread of its own, until `tx` is closed or the stream ends.
+    pub fn play(&self, tx: async_channel::Sender<Frame>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = me.pump(&tx) {
+                log::info!("umfula-matter: media for {} ended: {e}", me.stream);
+            }
+        });
+    }
+
+    fn pump(&self, tx: &async_channel::Sender<Frame>) -> std::io::Result<()> {
+        let mut s = UnixStream::connect(&self.socket)?;
+        s.write_all(format!("OPEN {}\n", self.stream).as_bytes())?;
+        let (kind, _, _, body) = read_msg(&mut s)?;
+        if kind != INFO {
+            return Err(std::io::Error::other(String::from_utf8_lossy(&body).to_string()));
+        }
+        s.write_all(b"PLAY\n")?;
+        loop {
+            let (kind, flags, ts_us, data) = read_msg(&mut s)?;
+            match kind {
+                FRAME => {
+                    if tx.send_blocking(Frame { ts_us, key: flags & 1 == 1, data }).is_err() {
+                        // The session is over: closing the socket stops the stream in umfula.
+                        return Ok(());
+                    }
+                }
+                END => return Err(std::io::Error::other(String::from_utf8_lossy(&data).to_string())),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `codec=h264 width=2560 height=1440` -> (2560, 1440)
+pub fn size(info: &str) -> Option<(u16, u16)> {
+    let get = |k: &str| info.split_whitespace().find_map(|p| p.strip_prefix(k)).and_then(|v| v.parse::<u16>().ok());
+    Some((get("width=")?, get("height=")?)).filter(|(w, h)| *w > 0 && *h > 0)
+}
