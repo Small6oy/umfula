@@ -119,27 +119,13 @@ impl Choice {
     }
 }
 
-/// What a connector is told.
+/// What the motion source says now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reply {
     pub source: &'static str,
     pub motion: bool,
     /// Bit n = CLASSES[n] is moving.
     pub class_mask: u16,
-}
-
-impl Reply {
-    /// rvd's `ivs-status` reply, which rhkd reads.
-    pub fn line(&self) -> String {
-        json!({
-            "status": "ok",
-            "active": true,
-            "motion": self.motion,
-            "class_mask": self.class_mask,
-            "source": self.source,
-        })
-        .to_string()
-    }
 }
 
 #[derive(Default)]
@@ -576,15 +562,6 @@ async fn run_frigate(me: Weak<Motion>, base: String) {
     }
 }
 
-/// rhkd's `[motion]` settings for a HomeKit client: one sensor per class.
-pub fn raptor_conf() -> String {
-    format!(
-        "# Written by umfula: the class sensors rhkd shows. Motion comes from umfula (camera detections or Frigate).\n\
-         [motion]\nalgorithm = yolo\nclass_names = {}\n",
-        CLASSES.join(", ")
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,7 +612,6 @@ mod tests {
         let r = feed(&mut c, t0, 1000, &[("person", 38, true, 380.0, 95.0)]);
         assert!(r.motion);
         assert_eq!(r.class_mask, 1);
-        assert_eq!(r.line(), r#"{"active":true,"class_mask":1,"motion":true,"source":"camera","status":"ok"}"#);
         assert!(!c.seen.reply("camera", t0 + Duration::from_millis(3000)).motion, "goes quiet");
     }
 
@@ -699,9 +675,4 @@ mod tests {
         assert!(!st.frigate["c"].seen.reply("frigate", t0 + Duration::from_secs(90)).motion);
     }
 
-    #[test]
-    fn raptor_conf_lists_the_classes() {
-        assert!(raptor_conf().contains("class_names = person, vehicle, animal"));
-        assert!(raptor_conf().contains("algorithm = yolo"));
-    }
 }

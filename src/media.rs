@@ -1,17 +1,12 @@
-//! Media socket for connector processes (HomeKit today).
+//! Media socket for connector processes (the Matter camera program).
 //!
-//! A connector reads a stream over a Unix socket instead of RTSP. The
-//! protocol is the one `umfula_ring.c` in rhkd speaks:
+//! A connector reads a stream over a Unix socket instead of RTSP:
 //!
 //! - connector: `OPEN <stream>\n`, umfula answers INFO (or END);
-//!   `OPEN <stream> audio\n` opens the stream's AAC track instead (rhkd's
-//!   `audio3` ring, which its HKSV recorder takes as is);
-//!   `OPEN <stream> opus\n` opens its sound as Opus (rhkd's `audio2` ring, for
-//!   HomeKit live view): answered at once, and re-encoded only between PLAY
+//!   `OPEN <stream> audio\n` opens the stream's AAC track instead;
+//!   `OPEN <stream> opus\n` opens its sound as Opus (the Matter
+//!   camera's live view): answered at once, and re-encoded only between PLAY
 //!   and STOP when the stream's sound is not Opus already;
-//! - connector, on a connection of its own: `MOTION\n`; umfula answers one
-//!   line, rvd's `ivs-status` reply for the client's main stream (see
-//!   `motion.rs`), or an empty line when it has no motion source;
 //! - connector: `PLAY\n` / `STOP\n` start and stop frames;
 //! - connector: `SNAP <width> <quality>\n` asks for one JPEG of the stream
 //!   now (width 0 = the camera's size, quality 1-100); umfula answers
@@ -55,17 +50,15 @@ pub async fn serve(
     label: String,
     snapshots: Option<Arc<Snapshots>>,
     want: crate::convert::Want,
-    motion: Option<Arc<crate::motion::Motion>>,
 ) {
     loop {
         let Ok((conn, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
-        let (hub, allowed, label, snapshots, want, motion) =
-            (hub.clone(), allowed.clone(), label.clone(), snapshots.clone(), want.clone(), motion.clone());
+        let (hub, allowed, label, snapshots, want) = (hub.clone(), allowed.clone(), label.clone(), snapshots.clone(), want.clone());
         tokio::spawn(async move {
-            if let Err(e) = handle(conn, &hub, &allowed, &label, snapshots.as_deref(), &want, motion.as_deref()).await {
+            if let Err(e) = handle(conn, &hub, &allowed, &label, snapshots.as_deref(), &want).await {
                 debug!(client = %label, "media connection ended: {e}");
             }
         });
@@ -109,7 +102,7 @@ fn describe(info: &StreamInfo) -> Option<(usize, String, u32)> {
 
 /// The AAC track and its description line, from the AudioSpecificConfig in
 /// the SDP (`config=`): object type (2 = AAC-LC), sample rate and channels.
-/// rhkd decides whether it can use it (HKSV takes AAC-LC 16 kHz mono).
+/// The connector decides whether it can use it.
 fn describe_audio(info: &StreamInfo) -> Option<(usize, String, u32)> {
     let (i, t) = info.tracks.iter().enumerate().find(|(_, t)| !t.is_video() && t.codec == Codec::Aac)?;
     let (aot, rate, channels) = asc(t.fmtp.as_deref()?)?;
@@ -118,7 +111,7 @@ fn describe_audio(info: &StreamInfo) -> Option<(usize, String, u32)> {
 }
 
 /// The stream's sound as Opus: the description, answered without starting a
-/// conversion (rhkd opens rings just to check their codec). The track is
+/// conversion (a connector may open it just to check the codec). The track is
 /// found on PLAY, in the converted stream.
 fn describe_opus(info: &StreamInfo) -> Option<(usize, String, u32)> {
     info.tracks.iter().any(|t| !t.is_video()).then(|| (usize::MAX, "codec=opus rate=48000 channels=1\n".to_string(), 48_000))
@@ -150,18 +143,10 @@ async fn handle(
     label: &str,
     snapshots: Option<&Snapshots>,
     want: &crate::convert::Want,
-    motion: Option<&crate::motion::Motion>,
 ) -> std::io::Result<()> {
     let (rd, mut wr) = conn.into_split();
     let mut lines = BufReader::new(rd).lines();
     let Some(first) = lines.next_line().await? else { return Ok(()) };
-    if first.trim() == "MOTION" {
-        let reply = match (motion, allowed.first()) {
-            (Some(m), Some(stream)) => m.query(stream).map(|r| r.line()).unwrap_or_default(),
-            _ => String::new(),
-        };
-        return wr.write_all(format!("{reply}\n").as_bytes()).await;
-    }
     let Some(rest) = first.strip_prefix("OPEN ").map(str::trim) else {
         return send(&mut wr, END, 0, 0, b"expected OPEN").await;
     };
@@ -336,9 +321,8 @@ async fn forward(
 }
 
 /// Maps RTP time (`rate` Hz: 90 kHz video, the sample rate for audio) to µs
-/// on CLOCK_MONOTONIC_RAW, the clock rhkd uses for its RTCP sender reports.
-/// The first frame is "now". rhkd lines audio up with video by itself (its
-/// recorder estimates each ring's offset from when frames arrive).
+/// on CLOCK_MONOTONIC_RAW, the clock connectors use for their RTCP sender reports.
+/// The first frame is "now". A connector lines audio up with video by itself.
 struct Clock {
     rate: i64,
     base: Option<(i64, u32)>,

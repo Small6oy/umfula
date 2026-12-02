@@ -52,7 +52,7 @@ pub const OUTPUTS: &[Output] = &[
         label: "Apple HomeKit",
         summary: "The stream as a camera in Apple Home, paired with a setup code.",
         available: true,
-        note: "Live view, passed through as the camera sends it: H.264 only, no sound yet. Runs rhkd (our Thingino HomeKit daemon) for this client only.",
+        note: "Live view with sound, a motion sensor and recordings (HomeKit Secure Video). Video goes out as the camera sends it when that is H.264, converted otherwise.",
         link: false,
     },
     Output {
@@ -179,7 +179,7 @@ impl ClientConfig {
 /// browser offers.
 pub fn output_want(output: &str) -> Want {
     match output {
-        // rhkd (HomeKit) and the Matter camera app take H.264 only.
+        // HomeKit and the Matter camera app take H.264 only.
         "homekit" | "matter" => Want::video(&[VideoCodec::H264]),
         // HLS plays H.264 or H.265 (hvc1); which one is the client's choice, H.265 by default (see want).
         "hls" => Want { video: vec![VideoCodec::H264, VideoCodec::H265], audio: vec![AudioCodec::Aac], ..Default::default() },

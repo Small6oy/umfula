@@ -435,7 +435,7 @@ fn next(rec: &Recorder, s: &mut Sending, fragment_ms: u32) -> Next {
         let audio = q.audio_config.as_ref().filter(|_| s.with_audio);
         s.with_audio = audio.is_some();
         let what = format!("{width}x{height}, H.264 profile {} level {}, {}", sps.get(1).copied().unwrap_or(0), sps.get(3).copied().unwrap_or(0), if audio.is_some() { "AAC-LC 16 kHz" } else { "no sound" });
-        return Next::Init(fmp4::init(&fmp4::Video { sps, pps, width, height }, audio), what);
+        return Next::Init(fmp4::init(&fmp4::Video { hevc: None, sps, pps, width, height }, audio), what);
     }
     // A fragment runs from the key frame at the front to the first key frame at least `fragment_ms` later.
     let head_ts = head.ts;

@@ -170,6 +170,10 @@ struct Pending {
     video_key: [u8; 16],
     video_salt: [u8; 14],
     video_ssrc: u32,
+    audio_dst: SocketAddr,
+    audio_key: [u8; 16],
+    audio_salt: [u8; 14],
+    audio_ssrc: u32,
 }
 
 /// The switches of the Camera Operating Mode service, kept across restarts.
@@ -192,7 +196,8 @@ pub struct Recording {
 
 struct State {
     slots: [Slot; 2],
-    mic_muted: bool,
+    /// Shared with the running live views.
+    mic_muted: Arc<std::sync::atomic::AtomicBool>,
     opmode: OpMode,
     recording: Recording,
     /// None: no motion source answers.
@@ -226,7 +231,7 @@ impl Camera {
             _ => Recording::default(),
         };
         let slot = || Slot { active: true, ..Default::default() };
-        let state = State { slots: [slot(), slot()], mic_muted: false, opmode, recording, motion: None, classes: [false; CLASSES.len()] };
+        let state = State { slots: [slot(), slot()], mic_muted: Arc::default(), opmode, recording, motion: None, classes: [false; CLASSES.len()] };
         Arc::new_cyclic(|me: &std::sync::Weak<Camera>| {
             let data_stream = Some(super::hds::DataStreams::new(me.clone(), format!("HomeKit: {}", cfg.name)));
             Self { hub, cfg, store, events, snapshots, state: Mutex::new(state), data_stream }
@@ -393,13 +398,26 @@ impl Camera {
         a.u8(1, version).put(2, my_ip.to_string().as_bytes()).u16(3, my_vport).u16(4, my_aport);
         let mut vs = tlv::Writer::new();
         vs.u8(1, 0).put(2, &key).put(3, &salt);
+        let audio_key: [u8; 16] = tlv::get(&asrtp, 2).and_then(|k| k.try_into().ok()).unwrap_or([0; 16]);
+        let audio_salt: [u8; 14] = tlv::get(&asrtp, 3).and_then(|k| k.try_into().ok()).unwrap_or([0; 14]);
         let mut aus = tlv::Writer::new();
-        aus.u8(1, 0).put(2, tlv::get(&asrtp, 2).unwrap_or(&[0; 16])).put(3, tlv::get(&asrtp, 3).unwrap_or(&[0; 14]));
+        aus.u8(1, 0).put(2, &audio_key).put(3, &audio_salt);
         let mut w = tlv::Writer::new();
         w.put(1, &sid).u8(2, SETUP_OK).put(3, &a.0).put(4, &vs.0).put(5, &aus.0).u32(6, video_ssrc).u32(7, audio_ssrc);
         let slot = &mut st.slots[i];
         slot.setup_response = w.done();
-        slot.pending = Some(Pending { video_sock, audio_sock, video_dst: SocketAddr::new(ip, vport), video_key: key, video_salt: salt, video_ssrc });
+        slot.pending = Some(Pending {
+            video_sock,
+            audio_sock,
+            video_dst: SocketAddr::new(ip, vport),
+            video_key: key,
+            video_salt: salt,
+            video_ssrc,
+            audio_dst: SocketAddr::new(ip, aport),
+            audio_key,
+            audio_salt,
+            audio_ssrc,
+        });
         slot.session = Some(ctx.session);
         info!(client = %self.cfg.name, "HomeKit: live view {i} set up, controller {ip}:{vport} (audio {aport}), us {my_ip}:{my_vport}");
         if slot.status != STATUS_IN_USE {
@@ -439,10 +457,39 @@ impl Camera {
                     m => m,
                 };
                 let stream = self.choose_stream(&st, i, width, max_kbps);
+                // Sound: HomeKit takes Opus here. The stream's own sound is converted to it, where
+                // this build can convert; otherwise the view is silent.
+                let mut want = self.cfg.want();
+                let mut audio = None;
+                if let Some(a) = tlv::get(&items, 3).and_then(tlv::parse) {
+                    let codec = tlv::get_u8(&a, 1);
+                    let params = tlv::get(&a, 2).and_then(tlv::parse).unwrap_or_default();
+                    let artp = tlv::get(&a, 3).and_then(tlv::parse).unwrap_or_default();
+                    let clock_hz = match tlv::get_u8(&params, 3) {
+                        Some(0) => 8000,
+                        Some(2) => 24_000,
+                        _ => 16_000,
+                    };
+                    let packet_ms = tlv::get_u8(&params, 4).unwrap_or(20);
+                    let can = codec == Some(3) && p.audio_dst.port() != 0 && !want.no_audio && crate::converter::available();
+                    info!(client = %self.cfg.name, "HomeKit: live view {i} sound: codec {codec:?}, {clock_hz} Hz, {packet_ms} ms per packet: {}", if can { "Opus" } else { "silent" });
+                    if can {
+                        want.audio = vec![crate::convert::AudioCodec::Opus];
+                        audio = Some(super::stream::AudioParams {
+                            dst: p.audio_dst,
+                            key: p.audio_key,
+                            salt: p.audio_salt,
+                            ssrc: p.audio_ssrc,
+                            payload_type: tlv::get_u8(&artp, 1).unwrap_or(110),
+                            packet_ms,
+                            clock_hz,
+                        });
+                    }
+                }
                 info!(client = %self.cfg.name, "HomeKit: live view {i} start, {width}x{height}@{fps}, at most {max_kbps} kbit/s, payload type {payload_type}, MTU {mtu}: {stream}");
                 let params = Params {
                     stream,
-                    want: self.cfg.want(),
+                    want,
                     label: format!("HomeKit: {}", self.cfg.name),
                     video_sock: p.video_sock,
                     video_dst: p.video_dst,
@@ -452,6 +499,8 @@ impl Camera {
                     payload_type,
                     mtu,
                     audio_sock: p.audio_sock,
+                    audio,
+                    muted: st.mic_muted.clone(),
                 };
                 match Stream::start(self.hub.clone(), params) {
                     Ok(s) => {
@@ -628,7 +677,7 @@ impl Accessory for Camera {
             FIRMWARE => json!(env!("CARGO_PKG_VERSION")),
             HARDWARE => json!("1"),
             PROTOCOL_VERSION => json!("1.1.0"),
-            MIC_MUTE => json!(st.mic_muted as u8),
+            MIC_MUTE => json!(st.mic_muted.load(std::sync::atomic::Ordering::Relaxed) as u8),
             MOTION_DETECTED => json!(st.motion.unwrap_or(false) as u8),
             MOTION_ACTIVE => json!(st.motion.is_some() as u8),
             83 | 84 => json!("Motion"),
@@ -677,7 +726,12 @@ impl Accessory for Camera {
         let mut st = self.state.lock().unwrap();
         match iid {
             IDENTIFY => info!(client = %self.cfg.name, "HomeKit: identify"),
-            MIC_MUTE => st.mic_muted = on()?,
+            MIC_MUTE => {
+                let v = on()?;
+                if st.mic_muted.swap(v, std::sync::atomic::Ordering::Relaxed) != v {
+                    self.raise(iid, Some(ctx.session));
+                }
+            }
             // Names are kept by the controller; accept the write.
             84 => {}
             _ if iid >= CLASS_BASE && (iid - CLASS_BASE) % 16 == 4 => {}
@@ -768,7 +822,7 @@ impl Accessory for Camera {
             {
                 let st = self.state.lock().unwrap();
                 let m = &st.opmode;
-                if !m.homekit_active || (!m.event_snapshots && (reason < 0 || reason == 1)) || (!m.periodic_snapshots && (reason < 0 || reason == 0)) {
+                if !m.homekit_active || (!m.event_snapshots && (reason < 0 || reason == 1)) || (!m.periodic_snapshots && reason <= 0) {
                     return Err("snapshots are switched off in Home".to_string());
                 }
             }
