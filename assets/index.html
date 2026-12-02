@@ -130,6 +130,54 @@
   .out:has(input:checked) { border-color: var(--flow); box-shadow: inset 0 0 0 1px var(--flow); }
   .out.off { cursor: default; opacity: .6; }
   .badge { display: inline-block; font-size: 11px; font-weight: 600; border-radius: 999px; padding: 1px 8px; background: var(--sunken); color: var(--text-2); border: 1px solid var(--line); margin-left: 6px; vertical-align: 1px; }
+
+  /* ---- panel and form polish (after the base rules above, so these win) */
+  aside { width: 404px; padding: 18px 18px 16px; border-radius: 16px; scrollbar-width: thin; --acc: var(--flow); box-shadow: var(--shadow), inset 0 3px 0 var(--acc); animation: panel-in .16s ease-out; }
+  aside[data-side="left"] { --acc: var(--in); animation-name: panel-in-left; }
+  aside[data-side="right"] { --acc: var(--out); animation-name: panel-in-right; }
+  aside[data-side="mid"] { animation-name: panel-in-mid; }
+  @keyframes panel-in { from { opacity: 0; } }
+  @keyframes panel-in-left { from { opacity: 0; translate: -10px 0; } }
+  @keyframes panel-in-right { from { opacity: 0; translate: 10px 0; } }
+  @keyframes panel-in-mid { from { opacity: 0; translate: 0 8px; } }
+  @media (prefers-reduced-motion: reduce) { aside { animation: none !important; } .btn, form input, form select { transition: none !important; } }
+  @media (max-width: 640px) { aside { animation-name: panel-in !important; border-radius: 16px 16px 0 0; } }
+  #detail::before { content: attr(data-kicker); display: block; font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--acc); margin-bottom: 2px; }
+  aside h2 { font-size: 18px; line-height: 1.25; letter-spacing: -.01em; margin: 0 36px 3px 0; }
+  aside h3 { display: flex; align-items: center; gap: 10px; margin: 20px 0 8px; }
+  aside h3::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+  #close { top: 12px; right: 12px; border-radius: 50%; line-height: 1; transition: background .12s, color .12s; }
+  #close:hover { color: var(--text); }
+  #close:focus-visible { outline: 2px solid var(--flow); outline-offset: 1px; }
+  .tile { border: 1px solid var(--line); padding: 9px 11px; }
+  aside code { background: var(--sunken); border-radius: 5px; padding: 1px 5px; }
+  .lk code { background: none; padding: 0; }
+  aside tr:hover td { background: color-mix(in srgb, var(--sunken) 60%, transparent); }
+  aside dl { gap: 6px 14px; }
+  .btn { border-radius: 9px; padding: 6px 13px; font-weight: 500; transition: background .12s, border-color .12s, filter .12s, transform .06s; }
+  .btn:hover { background: var(--sunken); }
+  .btn:active { transform: translateY(1px); }
+  .btn.primary { box-shadow: 0 1px 0 rgba(0,0,0,.12); }
+  .btn.primary:hover { background: var(--flow); filter: brightness(1.1); }
+  .btn.danger { border-color: color-mix(in srgb, var(--critical) 35%, var(--line)); }
+  .btn.danger:hover { background: color-mix(in srgb, var(--critical) 10%, var(--raised)); border-color: var(--critical); }
+  .btn:disabled { transform: none; filter: none; }
+  .actions { margin-top: 16px; }
+  form label { font-weight: 500; margin-top: 12px; }
+  form input[type=text], form input[type=password], form select { padding: 8px 10px; border-radius: 9px; background: var(--sunken); margin-top: 4px; transition: border-color .12s, box-shadow .12s, background .12s; }
+  form input[type=text]:hover, form input[type=password]:hover, form select:hover { border-color: var(--muted); }
+  form input[type=text]:focus, form input[type=password]:focus, form select:focus { outline: none; border-color: var(--flow); background: var(--raised); box-shadow: 0 0 0 3px color-mix(in srgb, var(--flow) 25%, transparent); }
+  form input::placeholder { color: var(--muted); }
+  form select { appearance: none; -webkit-appearance: none; padding-right: 32px; cursor: pointer; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 1.5 6 6l4.5-4.5' fill='none' stroke='%23898781' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 11px center; }
+  form input[type=checkbox], form input[type=radio] { accent-color: var(--flow); width: 16px; height: 16px; vertical-align: -3px; margin: 0 6px 0 0; }
+  .pick input[type=checkbox], .pick input[type=radio] { margin: 0; }
+  .out { transition: border-color .12s, background .12s; }
+  .err, .okmsg { border-radius: 9px; padding: 7px 10px; margin-top: 10px; border-left: 3px solid; }
+  .err { background: color-mix(in srgb, var(--critical) 10%, transparent); }
+  .okmsg { background: color-mix(in srgb, var(--good) 10%, transparent); }
+  details.keep { border: 1px solid var(--line); border-radius: 10px; padding: 8px 11px; }
+  details.keep[open] { padding-bottom: 12px; }
+  details.keep > summary { font-weight: 500; color: var(--text); }
 </style>
 </head>
 <body>
@@ -713,6 +761,7 @@ function renderDetail() {
   if (key === detailKey && ((formState && el.querySelector('form')) || linkOpen)) { updateLive(el, html); }
   else { el.innerHTML = html; detailKey = key; }
   // Sources, cameras and streams sit left of umfula, clients right of it.
+  el.dataset.kicker = ({ addsource: 'New source', add: 'New client', stream: 'Stream', client: 'Client', hub: 'Server' })[selected.type] || ((model.devices.find(d => d.id === selected.id) || {}).kind === 'camera' ? 'Camera' : 'Source');
   as.dataset.side = selected.type === 'hub' ? 'mid' : selected.type === 'client' || selected.type === 'add' ? 'right' : 'left';
   as.hidden = false; wire(el);
 }
