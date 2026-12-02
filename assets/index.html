@@ -546,14 +546,12 @@ function chart(key, two, labelA, labelB) {
   const path = f => h.map((p, i) => (i ? 'L' : 'M') + X(i).toFixed(1) + ' ' + Y(f(p)).toFixed(1)).join(' ');
   const last = h[h.length - 1];
   const legend = two ? `<div class="legend"><span><i style="background:var(--in)"></i>${esc(labelA)} ${last ? fmtRate(last.a) : ''}</span><span><i style="background:var(--out)"></i>${esc(labelB)} ${last ? fmtRate(last.b) : ''}</span></div>` : '';
-  const rows = h.slice(-10).reverse().map(p => `<tr><td>${Math.round((last.t - p.t) / 1000)} s ago</td><td class="n">${fmtRate(p.a)}</td>${two ? `<td class="n">${fmtRate(p.b)}</td>` : ''}</tr>`).join('');
   return `${legend}<div class="chart" data-key="${esc(key)}" data-two="${two ? 1 : 0}"><svg viewBox="0 0 320 84" preserveAspectRatio="none" role="img" aria-label="Rate over the last two minutes">
     <line x1="4" x2="316" y1="78" y2="78" stroke="var(--line)"/><line x1="4" x2="316" y1="8" y2="8" stroke="var(--line)" stroke-dasharray="2 4"/>
     <path d="${path(p => p.a)}" fill="none" stroke="var(--in)" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
     ${two ? `<path d="${path(p => p.b)}" fill="none" stroke="var(--out)" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>` : ''}
     <line class="cross" y1="6" y2="78" stroke="var(--muted)" visibility="hidden"/></svg><div class="tip" hidden></div></div>
-    <div class="dim" style="font-size:11.5px;display:flex;justify-content:space-between"><span>2 min ago</span><span>top line ${fmtRate(max / 1.1)}</span><span>now</span></div>
-    <details><summary>Show as a table</summary><table><tr><th>When</th><th class="n">${esc(labelA)}</th>${two ? `<th class="n">${esc(labelB)}</th>` : ''}</tr>${rows}</table></details>`;
+    <div class="dim" style="font-size:11.5px;display:flex;justify-content:space-between"><span>2 min ago</span><span>top line ${fmtRate(max / 1.1)}</span><span>now</span></div>`;
 }
 function tile(k, v) { return `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${v}</div></div>`; }
 function clientRows(conns, withStream) {
