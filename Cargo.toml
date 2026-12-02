@@ -19,7 +19,8 @@ roxmltree = "0.20"
 socket2 = { version = "0.6", features = ["all"] }
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 mdns-sd = "0.22.0"
-# retina 0.4.22 does not compile against pretty-hex 0.4.2+; drop this pin when it does.
+# retina 0.4.22 does not compile against pretty-hex 0.4.3 (new HexConfig field autoskip; checked 2026-12-03).
+# Upstream: scottlamb/retina#173, the maintainer calls it a pretty-hex semver break. Drop the pin when either side fixes it.
 pretty-hex = "=0.4.1"
 rand = "0.10.4"
 retina = "0.4"
