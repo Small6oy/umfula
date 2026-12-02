@@ -1,0 +1,49 @@
+#!/bin/sh
+# Builds the runtime file tree of the umfula image in <out>: umfula and its helper programs are already in it, and
+# this adds only what they load (ldd), the Intel VA-API driver umfula-conv opens, CA certificates, a user for
+# uid 65532 and a static busybox for `docker exec` debugging. The image is this tree on scratch: no apt, no perl,
+# no coreutils.   runtime-rootfs.sh <out>      (runs in ubuntu:24.04 with the runtime packages installed)
+set -eu
+out=$1
+arch=x86_64-linux-gnu
+
+# Merged /usr like Ubuntu, so the loader's paths (/lib64/ld-linux-x86-64.so.2, /lib/<arch>) are the same.
+mkdir -p "$out/usr/lib/$arch" "$out/usr/lib64" "$out/usr/bin" "$out/etc" "$out/tmp"
+ln -sfn usr/lib "$out/lib"; ln -sfn usr/lib64 "$out/lib64"; ln -sfn usr/bin "$out/bin"; ln -sfn usr/bin "$out/sbin"
+chmod 1777 "$out/tmp"
+
+# The GPU driver is opened by libva at run time, so ldd of the programs does not show it.
+mkdir -p "$out/usr/lib/$arch/dri"
+cp -L "/usr/lib/$arch/dri/iHD_drv_video.so" "$out/usr/lib/$arch/dri/"
+
+# Everything the programs and the driver link, followed to the real files.
+progs=$(find "$out/usr/local" "$out/usr/lib/$arch/dri" -type f -perm -u+x -o -type f -name '*.so*' | sort -u)
+libs=$(for f in $progs; do
+	file -b "$f" 2>/dev/null | grep -q '^ELF' || continue
+	# A program built elsewhere may want a library the packages do not have: fail the build, not the camera.
+	if ldd "$f" | grep -q 'not found'; then echo "$f: $(ldd "$f" | grep 'not found')" >&2; exit 1; fi
+	ldd "$f" | awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\// { print $1 }'
+done | sort -u)
+for l in $libs; do
+	dest="$out$(dirname "$l")/$(basename "$l")"
+	mkdir -p "$(dirname "$dest")"
+	cp -L "$l" "$dest"
+done
+
+# CA certificates (curl and OpenSSL look in /etc/ssl/certs) and OpenSSL's own directory (cert.pem, openssl.cnf).
+mkdir -p "$out/etc/ssl/certs"
+cp -L /etc/ssl/certs/ca-certificates.crt "$out/etc/ssl/certs/"
+cp -a --parents /usr/lib/ssl "$out"
+
+# The users the image knows: root and the uid it runs as.
+printf 'root:x:0:0:root:/root:/bin/sh\nnonroot:x:65532:65532:nonroot:/nonexistent:/usr/sbin/nologin\n' > "$out/etc/passwd"
+printf 'root:x:0:\nnonroot:x:65532:\n' > "$out/etc/group"
+
+# Busybox for looking around with docker exec (sh, ls, cat, ps ...). Nothing in umfula runs a shell.
+cp /bin/busybox "$out/usr/bin/busybox"
+for a in $("$out/usr/bin/busybox" --list); do [ -e "$out/usr/bin/$a" ] || ln -s busybox "$out/usr/bin/$a"; done
+
+# A loader cache, so libraries are found without searching.
+cp -a /etc/ld.so.conf /etc/ld.so.conf.d "$out/etc/"
+ldconfig -r "$out"
+du -sh "$out"
