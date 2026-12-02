@@ -872,7 +872,9 @@ function renderDetail() {
   // Keep a form the user is typing in; refresh everything else.
   const key = selected.type + ':' + selected.id;
   const linkOpen = el.querySelector('details.keep[open]');
-  if (key === detailKey && ((formState && el.querySelector('form')) || linkOpen || titleEdit)) { updateLive(el, html); }
+  // A control in use (a dropdown open, a field focused) keeps the panel too: rebuilding it would close the dropdown.
+  const using = el.contains(document.activeElement) && document.activeElement.matches('select, input, textarea');
+  if (key === detailKey && ((formState && el.querySelector('form')) || linkOpen || titleEdit || using)) { updateLive(el, html); }
   else { el.innerHTML = html; detailKey = key; }
   // Sources, cameras and streams sit left of umfula, clients right of it.
   el.dataset.kicker = ({ addsource: 'New source', add: 'New client', stream: 'Stream', client: 'Client', hub: 'Server' })[selected.type] || ((model.devices.find(d => d.id === selected.id) || {}).kind === 'camera' ? 'Camera' : 'Source');
@@ -963,7 +965,8 @@ function wire(el) {
     if (r.ok) await reopen({ type: 'stream', id: r.j.added }); else say(f, r.j, 'The source could not be added.');
   });
   // The panel keeps redrawing until the format is being changed.
-  const ff = el.querySelector('#fmtform'); if (ff) ff.oninput = ff.onchange = () => { formState = formState || {}; };
+  // Touching the format form at all (even opening a dropdown, which Safari does not focus) keeps it from refreshing.
+  const ff = el.querySelector('#fmtform'); if (ff) ff.oninput = ff.onchange = ff.onpointerdown = ff.onfocusin = () => { formState = formState || {}; };
   once('#fmtform', async (f, fd) => {
     const parts = [fd.get('video'), fd.get('height') ? fd.get('height') + 'p' : '', fd.get('kbps') ? Math.round(+fd.get('kbps')) + 'k' : '', fd.get('audio')].filter(Boolean);
     const format = parts.join('.');
