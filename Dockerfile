@@ -12,32 +12,17 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     find src -type f -exec touch {} + \
     && cargo build --release --locked && cp target/release/umfula /umfula && mkdir /data
 
-# A small static FFmpeg (connectors/ffmpeg/build-ffmpeg.sh): only what umfula-snap and the Matter connector use,
-# linked into them, so the runtime image carries no FFmpeg packages.
-FROM ubuntu:24.04 AS ffmpeg
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates xz-utils make gcc libc6-dev \
-        nasm \
-    && rm -rf /var/lib/apt/lists/*
-COPY connectors/ffmpeg/build-ffmpeg.sh /build-ffmpeg.sh
-RUN sh /build-ffmpeg.sh /opt/ffmpeg
-
-# Snapshot helper (connectors/snap): Rust, decoding with that FFmpeg's libavcodec (linked in statically).
-FROM ubuntu:24.04 AS snap
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gcc libc6-dev pkg-config \
-        clang libclang-dev \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
-ENV PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
+# Snapshot helper (connectors/snap): all Rust, pure-Rust H.264/H.265 decoders, no FFmpeg.
+FROM rust:1-slim-bookworm AS snap
 COPY connectors/snap /snap
-RUN --mount=type=cache,target=/root/.cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/snap/target,id=umfula-snap-target \
     cd /snap && find src -type f -exec touch {} + \
-    && /root/.cargo/bin/cargo build --release --locked && cp target/release/umfula-snap /umfula-snap
+    && cargo build --release --locked && cp target/release/umfula-snap /umfula-snap
 
 # Ubuntu 24.04 because the Matter connector (connectors/matter) is built against its libraries. They are only
 # loaded when a Matter client is added: curl, OpenSSL, mbedTLS, GLib. No GStreamer (the connector is built against
-# connectors/matter/gst-off) and no FFmpeg packages (the connector and umfula-snap link connectors/ffmpeg).
+# connectors/matter/gst-off) and no FFmpeg packages (the connector links the small static connectors/ffmpeg).
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libcurl4t64 libssl3t64 libmbedcrypto7t64 \

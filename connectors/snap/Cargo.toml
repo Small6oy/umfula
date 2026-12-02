@@ -10,9 +10,9 @@ publish = false
 [workspace]
 
 [dependencies]
-# Decoding only: FFmpeg's libavcodec, the one part that stays C ("format" is needed for ffmpeg-next to build).
-# "static": links the small FFmpeg from connectors/ffmpeg (found through PKG_CONFIG_PATH), no shared libraries.
-ffmpeg-next = { version = "8", default-features = false, features = ["codec", "format", "static"] }
+# Pure-Rust decoders (no C): pixel-exact with FFmpeg on our cameras' H.264 High streams (checked 2026-12-02).
+rusty_h264-decoder = "0.17"
+rusty_h265 = "0.8"
 jpeg-encoder = "0.7"
 
 [profile.release]
