@@ -190,6 +190,8 @@ impl CameraAvStreamHooks for Str0mCamHooks {
             "cam-av: allocate video #{} {}x{}@{}fps",
             stream.video_stream_id, stream.max_width, stream.max_height, stream.max_frame_rate
         );
+        // umfula: remembered to pick the camera's stream when the view starts.
+        media::WANTED.store((stream.max_width as u32) << 16 | stream.max_height as u32, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -541,6 +543,11 @@ async fn session_loop(session: NewSession) {
         fps,
         media,
     } = session;
+    // umfula: the smaller stream when the view the controller allocated fits it.
+    let media = media.map(|m| m.for_view(*MAIN_SIZE.get().unwrap_or(&(0, 0))));
+    if let Some(m) = &media {
+        info!("umfula-matter[{id}]: view from {}", m.stream);
+    }
     // umfula: live frames, started once the video track is negotiated and connected.
     let mut live: Option<async_channel::Receiver<media::Frame>> = None;
     let mut live_t0: Option<i64> = None;
@@ -1342,6 +1349,7 @@ fn main() -> Result<(), Error> {
             }
         })
         .unwrap_or((1920, 1080));
+    MAIN_SIZE.set((sensor_w, sensor_h)).ok();
     let shared: &'static Str0mShared = SHARED.init(Str0mShared::new(frames, fps, media));
     let webrtc = WEBRTC.init(WebRtcProvHandler::new(
         Dataver::new_rand(&mut rand),
@@ -1576,6 +1584,9 @@ fn data_model<'a>(
 
 /// The Matter port umfula gave (`--secured-device-port`).
 static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+
+/// The size of the camera's main stream.
+static MAIN_SIZE: std::sync::OnceLock<(u16, u16)> = std::sync::OnceLock::new();
 
 fn test_addr() -> SocketAddr {
     SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, *PORT.get().unwrap_or(&5540)))
