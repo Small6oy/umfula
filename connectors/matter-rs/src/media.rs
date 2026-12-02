@@ -58,19 +58,20 @@ impl Media {
         }
     }
 
-    /// Plays the stream into `tx` on a thread of its own, until `tx` is closed or the stream ends.
-    pub fn play(&self, tx: async_channel::Sender<Frame>) {
+    /// Plays the stream's video (or with `opus`, its sound as Opus, 48 kHz mono) into `tx` on a
+    /// thread of its own, until `tx` is closed or the stream ends.
+    pub fn play(&self, tx: async_channel::Sender<Frame>, opus: bool) {
         let me = self.clone();
         std::thread::spawn(move || {
-            if let Err(e) = me.pump(&tx) {
-                log::info!("umfula-matter: media for {} ended: {e}", me.stream);
+            if let Err(e) = me.pump(&tx, opus) {
+                log::info!("umfula-matter: {} of {} ended: {e}", if opus { "sound" } else { "video" }, me.stream);
             }
         });
     }
 
-    fn pump(&self, tx: &async_channel::Sender<Frame>) -> std::io::Result<()> {
+    fn pump(&self, tx: &async_channel::Sender<Frame>, opus: bool) -> std::io::Result<()> {
         let mut s = UnixStream::connect(&self.socket)?;
-        s.write_all(format!("OPEN {}\n", self.stream).as_bytes())?;
+        s.write_all(format!("OPEN {}{}\n", self.stream, if opus { " opus" } else { "" }).as_bytes())?;
         let (kind, _, _, body) = read_msg(&mut s)?;
         if kind != INFO {
             return Err(std::io::Error::other(String::from_utf8_lossy(&body).to_string()));

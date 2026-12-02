@@ -545,6 +545,11 @@ async fn session_loop(session: NewSession) {
     let mut live: Option<async_channel::Receiver<media::Frame>> = None;
     let mut live_t0: Option<i64> = None;
     let mut live_waiting_key = true;
+    // umfula: sound, when the controller asked for it and the stream has it.
+    let mut audio_mid: Option<Mid> = None;
+    let mut audio_pt: Option<Pt> = None;
+    let mut sound: Option<async_channel::Receiver<media::Frame>> = None;
+    let mut sound_t0: Option<i64> = None;
 
     let mut buf = vec![0u8; 2048];
     let mut end_reason = WebRTCEndReasonEnum::ICEFailed;
@@ -580,11 +585,32 @@ async fn session_loop(session: NewSession) {
         if let (Some(m), true, Some(mid), Some(pt)) = (media.as_ref(), connected, video_mid, video_pt) {
             if live.is_none() {
                 let (tx, rx) = async_channel::bounded(64);
-                m.play(tx);
+                m.play(tx, false);
                 live = Some(rx);
                 info!("umfula-matter[{id}]: playing {}", m.stream);
             }
-            if let Some(rx) = live.as_ref() {
+            // Sound, started together with the picture.
+            if let (None, Some(_), Some(_)) = (sound.as_ref(), audio_mid, audio_pt) {
+                let (tx, rx) = async_channel::bounded(64);
+                m.play(tx, true);
+                sound = Some(rx);
+                info!("umfula-matter[{id}]: playing the sound of {}", m.stream);
+            }
+            let mut wrote = false;
+            if let (Some(rx), Some(amid), Some(apt)) = (sound.as_ref(), audio_mid, audio_pt) {
+                // One write per pass: sound first when both are waiting (it is small and steady).
+                if let Ok(f) = rx.try_recv() {
+                    let t0 = *sound_t0.get_or_insert(f.ts_us);
+                    let samples = ((f.ts_us - t0).max(0) as u64) * 48 / 1000;
+                    if let Some(writer) = rtc.writer(amid) {
+                        if let Err(e) = writer.write(apt, Instant::now(), MediaTime::new(samples, str0m::media::Frequency::FORTY_EIGHT_KHZ), f.data) {
+                            warn!("umfula-matter[{id}]: sound write failed: {e}");
+                        }
+                    }
+                    wrote = true;
+                }
+            }
+            if let (false, Some(rx)) = (wrote, live.as_ref()) {
                 if let Ok(f) = rx.try_recv() {
                     if live_waiting_key && !f.key {
                         // Start at a key frame.
@@ -671,7 +697,7 @@ async fn session_loop(session: NewSession) {
                 };
                 // umfula: queued live frames are sent within 2 ms.
                 let deadline = match live.as_ref() {
-                    Some(rx) if !rx.is_empty() => now,
+                    Some(rx) if !rx.is_empty() || sound.as_ref().is_some_and(|s| !s.is_empty()) => now,
                     Some(_) => deadline.min(now + Duration::from_millis(2)),
                     None => deadline,
                 };
@@ -753,6 +779,15 @@ async fn session_loop(session: NewSession) {
                         "webrtc_camera[{id}]: MediaAdded mid={:?} kind={:?} dir={:?}",
                         m.mid, m.kind, m.direction
                     );
+                    if media.is_some() && m.kind == MediaKind::Audio && audio_mid.is_none() {
+                        if let Some(writer) = rtc.writer(m.mid) {
+                            audio_pt = writer.payload_params().find(|p| p.spec().codec == Codec::Opus).map(|p| p.pt());
+                            if audio_pt.is_some() {
+                                audio_mid = Some(m.mid);
+                                info!("umfula-matter[{id}]: Opus PT={audio_pt:?} bound to mid {:?}", m.mid);
+                            }
+                        }
+                    }
                     if (has_media || media.is_some()) && m.kind == MediaKind::Video && video_mid.is_none() {
                         video_mid = Some(m.mid);
                         // Resolve an H.264 payload type for this mid. umfula: the cameras send High
@@ -1172,7 +1207,7 @@ static TCP_BUFFERS: StaticCell<rs_matter::transport::network::tcp::TcpNetworkBuf
     StaticCell::new();
 static STATE: StaticCell<InteractionModelState> = StaticCell::new();
 static WEBRTC: StaticCell<WebRtc> = StaticCell::new();
-static CAM_AV: StaticCell<CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV>> =
+static CAM_AV: StaticCell<CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV, 2>> =
     StaticCell::new();
 static ZONE_MGMT: StaticCell<ZoneMgmtHandler<DemoZoneHooks, ZONE_NZ, ZONE_NV, ZONE_NT>> =
     StaticCell::new();
@@ -1329,13 +1364,19 @@ fn main() -> Result<(), Error> {
         supported_stream_usages: CAM_AV_STREAM_USAGES,
         default_stream_usage_priorities: CAM_AV_STREAM_USAGES,
         rate_distortion_points: CAM_AV_RATE_DISTORTION,
-        mic_capabilities: None,
+        // umfula: the camera's sound, as Opus (umfula converts it), mono 48 kHz.
+        mic_capabilities: Some(rs_matter::dm::clusters::app::cam_av_stream::AudioCapabilitiesConfig {
+            max_channels: 1,
+            supported_codecs: &[rs_matter::dm::clusters::app::cam_av_stream::AudioCodecEnum::OPUS],
+            supported_sample_rates: &[48_000],
+            supported_bit_depths: &[16],
+        }),
     };
     let cam_av = CAM_AV.init(CameraAvStreamHandler::new(
         Dataver::new_rand(&mut rand),
         1,
         cam_av_config,
-        (rs_matter::dm::clusters::app::cam_av_stream::Feature::VIDEO | rs_matter::dm::clusters::app::cam_av_stream::Feature::SNAPSHOT).bits(),
+        (rs_matter::dm::clusters::app::cam_av_stream::Feature::VIDEO | rs_matter::dm::clusters::app::cam_av_stream::Feature::AUDIO | rs_matter::dm::clusters::app::cam_av_stream::Feature::SNAPSHOT).bits(),
         Str0mCamHooks { media: shared.media.clone() },
     ));
     // Pre-seed one H.264 1080p30 stream so AllocatedVideoStreams is
@@ -1471,7 +1512,7 @@ const NODE: Node<'static> = Node {
             clusters!(
                 desc::DescHandler::CLUSTER,
                 groups::GroupsHandler::CLUSTER,
-                CameraAvStreamHandler::<Str0mCamHooks, CAM_AV_NV>::CLUSTER_VIDEO_SNAPSHOT,
+                CameraAvStreamHandler::<Str0mCamHooks, CAM_AV_NV, 2>::CLUSTER_VIDEO_AUDIO_SNAPSHOT,
                 rs_matter::dm::clusters::app::cam_av_settings::CLUSTER_DPTZ_ONLY,
                 ZoneMgmtHandler::<DemoZoneHooks, ZONE_NZ, ZONE_NV, ZONE_NT>::CLUSTER,
                 WebRtc::CLUSTER
@@ -1484,7 +1525,7 @@ fn data_model<'a>(
     matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
     webrtc: &'a WebRtc,
-    cam_av: &'a CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV>,
+    cam_av: &'a CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV, 2>,
     cam_av_settings: &'a CamAvSettingsHandler<
         DemoCamAvSettingsHooks,
         CAM_AV_SETTINGS_NP,
@@ -1508,7 +1549,7 @@ fn data_model<'a>(
                 ),
             )
             .chain(
-                |e, c| e == 1 && c == CameraAvStreamHandler::<Str0mCamHooks, CAM_AV_NV>::CLUSTER.id,
+                |e, c| e == 1 && c == CameraAvStreamHandler::<Str0mCamHooks, CAM_AV_NV, 2>::CLUSTER.id,
                 rs_matter::dm::clusters::app::cam_av_stream::HandlerAsyncAdaptor(cam_av),
             )
             .chain(
