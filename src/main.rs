@@ -1,6 +1,7 @@
 //! umfula: a small RTSP restreamer. It pulls camera streams once and serves
 //! them to any number of RTSP clients.
 
+mod backoff;
 mod clients;
 mod config;
 mod convert;

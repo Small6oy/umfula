@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+use crate::backoff::Backoff;
 use crate::clients::ClientConfig;
 use crate::hub::Hub;
 
@@ -183,11 +184,12 @@ impl Matter {
         mut stopped: watch::Receiver<bool>,
     ) {
         let label = format!("Matter: {}", c.name);
-        let mut backoff = 2;
+        let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
         loop {
             if *stopped.borrow() {
                 break;
             }
+            let started = Instant::now();
             let outcome = self.run_once(&c, &dir, &label, &status, &mut stopped).await;
             let error = match outcome {
                 Ok(true) => break,
@@ -204,9 +206,9 @@ impl Matter {
                 st.last_error = Some(error);
                 st.restarts += 1;
             }
-            backoff = (backoff * 2).min(60);
+            let wait = backoff.after_run(started.elapsed());
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                _ = tokio::time::sleep(wait) => {}
                 _ = stopped.changed() => break,
             }
         }

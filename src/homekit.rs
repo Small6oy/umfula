@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
@@ -22,6 +22,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+use crate::backoff::Backoff;
 use crate::clients::ClientConfig;
 use crate::hub::Hub;
 
@@ -184,11 +185,12 @@ impl HomeKit {
 
     async fn supervise(self: Arc<Self>, c: ClientConfig, dir: PathBuf, status: Arc<Mutex<Status>>, mut stopped: watch::Receiver<bool>) {
         let label = format!("HomeKit: {}", c.name);
-        let mut backoff = 2;
+        let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
         loop {
             if *stopped.borrow() {
                 break;
             }
+            let started = Instant::now();
             let set_error = |e: String| {
                 let mut st = status.lock().unwrap();
                 st.running = false;
@@ -197,19 +199,16 @@ impl HomeKit {
             };
             match self.run_once(&c, &dir, &label, &status, &mut stopped).await {
                 Ok(true) => break,
-                Ok(false) => {
-                    set_error("rhkd exited".into());
-                    backoff = (backoff * 2).min(60);
-                }
+                Ok(false) => set_error("rhkd exited".into()),
                 Err(e) => {
                     warn!(client = %c.name, "HomeKit: {e:#}");
                     set_error(format!("{e:#}"));
-                    backoff = (backoff * 2).min(60);
                 }
             }
             status.lock().unwrap().restarts += 1;
+            let wait = backoff.after_run(started.elapsed());
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                _ = tokio::time::sleep(wait) => {}
                 _ = stopped.changed() => break,
             }
         }
