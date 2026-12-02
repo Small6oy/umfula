@@ -188,7 +188,7 @@ HLS details:
 Snapshots:
 
 - `GET /snapshot/<stream>.jpg` returns a JPEG of the stream now; `?width=640` scales it down (the height follows), `?quality=1..100` (default 70). Any stream, no client needed. The stream's panel on the page has a **Take a snapshot** button.
-- umfula does not decode video itself: each snapshot runs `umfula-snap` once (`connectors/snap/`, Rust; only the decoding is FFmpeg's libavcodec). It decodes the frames since the last key frame from the key-frame cache and returns the newest picture, so it is current even with long key-frame intervals. About 0.1 to 0.3 s for a 640-wide picture, 0.4 s for a full 1440p one. A picture is reused for 2 s, and requests at the same time share one decode, so nothing runs between requests.
+- umfula does not decode video itself: each snapshot runs `umfula-snap` once (`connectors/snap/`, Rust, with pure-Rust H.264 and H.265 decoders). It decodes the frames since the last key frame from the key-frame cache and returns the newest picture, so it is current even with long key-frame intervals. About 0.1 to 0.3 s for a 640-wide picture, 0.4 s for a full 1440p one. A picture is reused for 2 s, and requests at the same time share one decode, so nothing runs between requests.
 - ONVIF clients hand these out through GetSnapshotUri.
 
 ONVIF details:

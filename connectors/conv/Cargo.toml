@@ -1,18 +1,22 @@
 [package]
 name = "umfula-conv"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "umfula's conversion helper: frames in, converted frames out (video on VA-API, audio in Rust)"
 license = "MIT"
 publish = false
 
-# Built on its own (see the Dockerfile), so umfula itself never needs FFmpeg to build.
+# Built on its own (see the Dockerfile), so umfula itself never needs libva to build.
 [workspace]
+# The vendored crates are dependencies, not members (their warnings are not ours).
+exclude = ["vendor"]
 
 [dependencies]
-# Video only: FFmpeg's VA-API decode, scale and encode, the one part that stays C. "static" links the small
-# FFmpeg from build-ffmpeg.sh (found through PKG_CONFIG_PATH); libva stays a shared library.
-ffmpeg-sys-next = { version = "=7.1.3", default-features = false, features = ["avcodec", "avfilter", "static"] }
+# Video: Rust on top of VA-API. libva (C, the system's driver interface) is the only non-Rust part.
+# Both crates are vendored with small patches: see vendor/PATCHES.md.
+cros-codecs = { path = "vendor/cros-codecs", features = ["vaapi"] }
+libva = { path = "vendor/cros-libva", package = "cros-libva" }
+anyhow = "1"
 # Audio is all Rust: AAC-LC both ways, Opus both ways, resampling.
 syom = "0.10"
 rusty-opus = "1.2"
