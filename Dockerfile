@@ -20,20 +20,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cd /snap && find src -type f -exec touch {} + \
     && cargo build --release --locked && cp target/release/umfula-snap /umfula-snap
 
-# Conversion helper (connectors/conv): video on the GPU through a small static FFmpeg (VA-API decode, scale,
-# encode: the only C), audio all in Rust. Built on its own so umfula itself never needs FFmpeg.
-FROM ubuntu:24.04 AS ffmpeg-conv
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates xz-utils make gcc libc6-dev \
-        nasm pkg-config libva-dev \
-    && rm -rf /var/lib/apt/lists/*
-COPY connectors/conv/build-ffmpeg.sh /build-ffmpeg.sh
-RUN /build-ffmpeg.sh /opt/ffmpeg
-
-FROM ffmpeg-conv AS conv
-RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev \
+# Conversion helper (connectors/conv): all Rust. Video on the GPU through VA-API (decode with cros-codecs, scale
+# with video processing, encode with cros-codecs for H.264 and our own H.265 encoder); libva, the system's driver
+# interface, is the only C it loads. Audio all in Rust. Built on Ubuntu 24.04 to link the same libva as the image.
+FROM ubuntu:24.04 AS conv
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gcc libc6-dev pkg-config libva-dev \
     && rm -rf /var/lib/apt/lists/* \
     && curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-ENV PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
 COPY connectors/conv /conv
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/conv/target,id=umfula-conv-target \
