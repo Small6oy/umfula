@@ -20,19 +20,43 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cd /snap && find src -type f -exec touch {} + \
     && cargo build --release --locked && cp target/release/umfula-snap /umfula-snap
 
+# Conversion helper (connectors/conv): video on the GPU through a small static FFmpeg (VA-API decode, scale,
+# encode: the only C), audio all in Rust. Built on its own so umfula itself never needs FFmpeg.
+FROM ubuntu:24.04 AS ffmpeg-conv
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates xz-utils make gcc libc6-dev \
+        nasm pkg-config libva-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY connectors/conv/build-ffmpeg.sh /build-ffmpeg.sh
+RUN /build-ffmpeg.sh /opt/ffmpeg
+
+FROM ffmpeg-conv AS conv
+RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+ENV PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
+COPY connectors/conv /conv
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/conv/target,id=umfula-conv-target \
+    cd /conv && find src -type f -exec touch {} + \
+    && /root/.cargo/bin/cargo build --release --locked && cp target/release/umfula-conv /umfula-conv
+
 # Ubuntu 24.04 because the Matter connector (connectors/matter) is built against its libraries. They are only
 # loaded when a Matter client is added: curl, OpenSSL, mbedTLS, GLib. No GStreamer (the connector is built against
 # connectors/matter/gst-off) and no FFmpeg (push-AV clips are written by connectors/matter/cmaf, in Rust).
 FROM ubuntu:24.04
+# libva and the full Intel driver (multiverse; the free one has no H.265 encoder) are for umfula-conv: the GPU
+# is only opened while a conversion runs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libcurl4t64 libssl3t64 libmbedcrypto7t64 \
         libglib2.0-0t64 ca-certificates \
+        libva2 libva-drm2 libdrm2 intel-media-va-driver-non-free \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 65532 --no-create-home --shell /usr/sbin/nologin nonroot
 COPY --from=build /umfula /usr/local/bin/umfula
 # Connector programs (HomeKit: rhkd), started only for clients that use them. See connectors/README.md.
 COPY connectors/bin/ /usr/local/libexec/umfula/bin/
 COPY --from=snap /umfula-snap /usr/local/libexec/umfula/bin/umfula-snap
+COPY --from=conv /umfula-conv /usr/local/libexec/umfula/bin/umfula-conv
 # Adopted cameras are saved here; a volume mounted on it starts out writable.
 COPY --from=build --chown=65532:65532 /data /data
 VOLUME /data

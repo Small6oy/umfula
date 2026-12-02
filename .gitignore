@@ -7,3 +7,4 @@
 /connectors/bin/*
 !/connectors/bin/.gitkeep
 /connectors/snap/target
+/connectors/conv/target
