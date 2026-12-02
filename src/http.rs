@@ -64,6 +64,7 @@ pub async fn serve(listen: String, app: App) -> anyhow::Result<()> {
         .route("/api/streams", get(streams))
         .route("/api/adopt", post(adopt))
         .route("/api/adopt/check", post(adopt_check))
+        .route("/api/cameras/{instance}", delete(unadopt))
         .route("/api/onvif/streams", post(onvif_streams))
         .route("/api/link", post(link))
         .route("/api/streams/{name}", delete(remove).patch(edit_stream))
@@ -574,29 +575,48 @@ async fn remove(State(app): State<App>, Path(name): Path<String>) -> Response {
         return error(StatusCode::CONFLICT, "adopting is off: set data_dir in the config file");
     };
     let mut saved = app.saved.lock().await;
-    // A page stream that stands in for a config-file stream: removing it
-    // brings the config-file one back, under its own name.
-    let stood_in_for = saved
-        .replaced
-        .iter()
-        .find(|(_, page)| *page == &name)
-        .map(|(config, _)| config.clone());
+    if let Err(e) = removable(&app, &saved, &name) {
+        return error(StatusCode::CONFLICT, e);
+    }
+    let restored = match remove_one(&app, &mut saved, &name) {
+        Ok(r) => r,
+        Err(e) => return error(StatusCode::CONFLICT, e),
+    };
+    saved.streams = app.hub.adopted();
+    if let Err(e) = store::save(&dir, &saved) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, format!("removed, but not saved: {e:#}"));
+    }
+    Json(json!({ "removed": name, "config_stream_restored": restored })).into_response()
+}
+
+/// A page stream that stands in for a config-file stream: removing it brings
+/// the config-file one back, under its own name.
+fn stood_in_for(saved: &store::Saved, name: &str) -> Option<String> {
+    saved.replaced.iter().find(|(_, page)| *page == name).map(|(config, _)| config.clone())
+}
+
+/// Why `name` cannot be removed now, if it cannot.
+fn removable(app: &App, saved: &store::Saved, name: &str) -> Result<(), String> {
     // Added clients keep working when a config stream comes back (they are
     // moved to its name); a plain removal would leave them with nothing.
-    let comes_back = stood_in_for.as_ref().is_some_and(|c| app.config_streams.contains_key(c));
-    let users = app.clients.on_stream(&name);
+    let comes_back = stood_in_for(saved, name).is_some_and(|c| app.config_streams.contains_key(&c));
+    let users = app.clients.on_stream(name);
     if !comes_back && !users.is_empty() {
-        return error(
-            StatusCode::CONFLICT,
-            format!("remove the clients added for it first: {}", users.join(", ")),
-        );
+        return Err(format!("remove the clients added for {name} first: {}", users.join(", ")));
     }
-    let restored = match stood_in_for.as_ref().and_then(|c| Some((c, app.config_streams.get(c)?))) {
+    Ok(())
+}
+
+/// Removes one page stream (checked with `removable` first). True when a
+/// config-file stream came back in its place. The caller saves.
+fn remove_one(app: &App, saved: &mut store::Saved, name: &str) -> Result<bool, String> {
+    let config = stood_in_for(saved, name);
+    let restored = match config.as_ref().and_then(|c| Some((c, app.config_streams.get(c)?))) {
         Some((config_name, original)) => {
-            app.hub.drop_stream(&name);
+            app.hub.drop_stream(name);
             app.hub.set(config_name, original, false);
-            if config_name != &name
-                && let Err(e) = app.clients.rename_stream(&name, config_name)
+            if config_name != name
+                && let Err(e) = app.clients.rename_stream(name, config_name)
             {
                 warn!("clients not moved to {config_name}: {e}");
             }
@@ -604,19 +624,62 @@ async fn remove(State(app): State<App>, Path(name): Path<String>) -> Response {
             true
         }
         None => {
-            if let Err(e) = app.hub.remove(&name) {
-                return error(StatusCode::CONFLICT, e);
-            }
+            app.hub.remove(name)?;
             false
         }
     };
-    saved.origins.remove(&name);
-    saved.links.remove(&name);
+    saved.origins.remove(name);
+    saved.links.remove(name);
+    Ok(restored)
+}
+
+/// Un-adopts a camera: every stream adopted from it goes (config-file streams
+/// it replaced come back), and links of other streams to it are forgotten.
+/// All or nothing: if one of its streams still has clients, nothing changes.
+async fn unadopt(State(app): State<App>, Path(instance): Path<String>) -> Response {
+    let Some(dir) = app.data_dir.clone() else {
+        return error(StatusCode::CONFLICT, "adopting is off: set data_dir in the config file");
+    };
+    let mut saved = app.saved.lock().await;
+    // The camera's page streams: recorded when adopted, or (adopted before
+    // origins were recorded) recognised by the camera's address, as the page does.
+    let found = app.discovery.list();
+    let streams: Vec<String> = app
+        .hub
+        .streams()
+        .iter()
+        .filter(|s| s.adopted && camera_of(s, &saved.origins, &found).as_deref() == Some(instance.as_str()))
+        .map(|s| s.name.clone())
+        .collect();
+    let links: Vec<String> = saved.links.iter().filter(|(_, c)| **c == instance).map(|(s, _)| s.clone()).collect();
+    if streams.is_empty() && links.is_empty() {
+        return error(StatusCode::NOT_FOUND, format!("{instance} is not adopted"));
+    }
+    if let Some(e) = streams.iter().find_map(|s| removable(&app, &saved, s).err()) {
+        return error(StatusCode::CONFLICT, e);
+    }
+    let mut removed = Vec::new();
+    let mut restored = Vec::new();
+    for s in &streams {
+        match remove_one(&app, &mut saved, s) {
+            Ok(back) => {
+                removed.push(s.clone());
+                if back {
+                    restored.push(s.clone());
+                }
+            }
+            Err(e) => warn!(stream = %s, "un-adopting {instance}: {e}"),
+        }
+    }
+    for s in &links {
+        saved.links.remove(s);
+    }
     saved.streams = app.hub.adopted();
     if let Err(e) = store::save(&dir, &saved) {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, format!("removed, but not saved: {e:#}"));
+        return error(StatusCode::INTERNAL_SERVER_ERROR, format!("un-adopted, but not saved: {e:#}"));
     }
-    Json(json!({ "removed": name, "config_stream_restored": restored })).into_response()
+    info!(camera = %instance, ?removed, ?restored, "camera un-adopted");
+    Json(json!({ "camera": instance, "removed": removed, "config_streams_restored": restored, "links_forgotten": links })).into_response()
 }
 
 #[derive(Deserialize)]

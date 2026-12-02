@@ -939,6 +939,13 @@ function renderDetail() {
         <div class="status"><span class="dot ${st[0]}"></span>${st[1]}</div>
         <h3>Camera</h3><dl><dt>Address</dt><dd>${esc(c.ip)} · <a href="http://${esc(c.ip)}${c.web_port && c.web_port != 80 ? ':' + c.web_port : ''}/" target="_blank" rel="noopener">open its web page</a></dd><dt>Found by</dt><dd>${[c.thingino ? 'mDNS (Thingino)' : '', c.onvif ? 'ONVIF' : ''].filter(Boolean).join(', ')}</dd><dt>Model</dt><dd>${esc(c.product || 'unknown')}</dd>${c.thingino ? `<dt>Firmware</dt><dd>${esc(c.version || 'unknown')}</dd><dt>Streamer</dt><dd>${esc(c.streamer || 'unknown')}</dd><dt>MAC</dt><dd>${esc(c.mac || 'unknown')}</dd>` : ''}${c.onvif ? `<dt>ONVIF service</dt><dd><code>${esc(c.onvif.xaddr)}</code></dd>` : ''}</dl><div class="dim" style="font-size:12px;margin-top:6px">The name above is only for this page; the camera still announces itself as its own name, and its address comes from the camera. Each stream's name and login can be changed on the stream.</div>${streams}`;
       if (!d.direct && adoptable(c)) html += data.adopt_enabled ? adoptForm(c) : '<h3>Adopt</h3><div class="dim">Adopting is off. Set <code>data_dir</code> in the config file to turn it on.</div>';
+      // Un-adopt: what adopting added goes again (a stream it replaced from the config file comes back).
+      const own = d.streams.filter(s => s.adopted && s.camera === c.instance);
+      if (data.adopt_enabled && (own.length || d.streams.some(s => s.linked_camera === c.instance))) {
+        const back = own.filter(s => s.replaced_config).map(s => s.name), gone = own.filter(s => !s.replaced_config).map(s => s.name);
+        html += `<h3>Un-adopt</h3><div class="dim" style="font-size:12px">${gone.length ? 'Removes ' + esc(gone.join(', ')) + '. ' : ''}${back.length ? esc(back.join(', ')) + ' go back to the config file. ' : ''}Clients added for a removed stream have to be removed first. The camera stays on the map and can be adopted again.</div>
+          <div class="actions"><button class="btn danger" id="unadopt" data-instance="${esc(c.instance)}">Un-adopt this camera</button></div><div id="msg"></div>`;
+      }
     } else {
       html = `${titleHtml(d.title, data.adopt_enabled && { kind: 'label', key: d.host, value: (data.labels || {})[d.host] || '', hint: d.host })}<div class="sub">RTSP source at ${esc(d.host)}. It was not found as a Thingino camera.</div>${streams}
         <div class="dim" style="font-size:12px;margin-top:12px">Each stream's name, URL and login are changed on the stream.</div>`;
@@ -1004,6 +1011,13 @@ function wire(el) {
   };
   el.querySelectorAll('.rowbtn').forEach(b => b.onclick = () => select({ type: b.dataset.sel, id: b.dataset.id }));
   wireCopy(el);
+  const ua = el.querySelector('#unadopt');
+  if (ua) ua.onclick = async () => {
+    if (ua.dataset.sure !== '1') { ua.dataset.sure = '1'; ua.textContent = 'Click again to un-adopt'; return; }
+    ua.disabled = true;
+    const r = await fetch('/api/cameras/' + encodeURIComponent(ua.dataset.instance), { method: 'DELETE' });
+    if (r.ok) { detailKey = ''; await refresh(); } else { const j = await r.json().catch(() => ({})); el.querySelector('#msg').innerHTML = `<div class="err">${esc(j.error || 'Could not un-adopt the camera.')}</div>`; ua.disabled = false; }
+  };
   const rm = el.querySelector('#remove');
   if (rm) rm.onclick = async () => {
     if (rm.dataset.sure !== '1') { rm.dataset.sure = '1'; rm.textContent = 'Click again to remove ' + rm.dataset.name; return; }
