@@ -158,7 +158,11 @@ impl HomeKit {
         let cam = camera::Camera::new(self.hub.clone(), c.clone(), store.clone(), events.clone(), self.snapshots.clone());
         let advertise = {
             let (this, c, store, device_id, advertised) = (Arc::downgrade(self), c.clone(), store.clone(), identity.device_id.clone(), advertised.clone());
+            let cam = Arc::downgrade(&cam);
             move || {
+                if let Some(cam) = cam.upgrade() {
+                    cam.set_paired(store.is_paired());
+                }
                 if let Some(this) = this.upgrade() {
                     this.advertise(&c, &store, &device_id, port, &advertised);
                 }

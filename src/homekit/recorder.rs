@@ -23,7 +23,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
 
 use super::camera::Camera;
-use super::hds::{Conn, REASON_FAILURE, REASON_NORMAL};
+use super::hds::{Conn, REASON_NORMAL};
 use super::opack::Value;
 use super::tlv;
 use crate::hub::{Codec, Item, Track};
@@ -561,7 +561,6 @@ async fn sender(rec: Arc<Recorder>) {
         } else if s.started.elapsed() > MAX_STREAM {
             rec.stop(Some(s.conn.id), Some(REASON_NORMAL), "it reached the longest recording length");
         }
-        let _ = REASON_FAILURE;
     }
 }
 
