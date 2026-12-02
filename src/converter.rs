@@ -26,7 +26,7 @@ use bytes::Bytes;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast::error::RecvError, mpsc};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::convert::{self, AudioCodec, Step, Unwrap};
 use crate::hub::{Derive, Item, SourceState, StreamInfo, StreamState, Track};
@@ -212,7 +212,7 @@ pub async fn run(st: &Arc<StreamState>, d: &Derive) -> anyhow::Result<()> {
             Event::Helper(Some(msg)) => {
                 match msg {
                     FromHelper::Note(text) => {
-                        warn!(stream = %st.name, "converter: {text}");
+                        info!(stream = %st.name, "converter: {text}");
                     }
                     FromHelper::Config { id, data } => {
                         let idx = lanes_index(&lanes, id);
@@ -426,9 +426,11 @@ impl Helper {
         line.push(b'\n');
         stdin.write_all(&line).await.context("starting the converter")?;
 
-        // Input: a short queue; when the helper falls behind, frames are
-        // dropped here (video then waits for the next key frame).
-        let (tx, mut wrx) = mpsc::channel::<Vec<u8>>(48);
+        // Input: a queue that holds a cached group of pictures (sent in one
+        // burst at the start, while the helper is still opening the GPU);
+        // when the helper falls behind further, frames are dropped here
+        // (video then waits for the next key frame).
+        let (tx, mut wrx) = mpsc::channel::<Vec<u8>>(128);
         tokio::spawn(async move {
             while let Some(buf) = wrx.recv().await {
                 if stdin.write_all(&buf).await.is_err() {
