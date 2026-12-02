@@ -264,7 +264,6 @@ function build(d) {
       return { ...c, stream: s.name, rate: r };
     });
     const outRate = clients.length ? (known ? out : null) : 0;
-    push('s:' + s.name, t, inRate ?? 0, outRate ?? 0);
     seen.add('s:' + s.name); seen.add('f:' + s.name);
     return { ...s, inRate, outRate, fps: fps == null ? null : fps / 8, client_list: clients };
   });
@@ -305,7 +304,6 @@ function build(d) {
   for (const g of clients) {
     const rs = g.conns.map(c => c.rate);
     g.rate = rs.every(r => r == null) ? null : rs.reduce((a, r) => a + (r || 0), 0);
-    push(g.id, t, g.rate ?? 0, 0);
   }
   const sum = (xs, f) => xs.every(x => f(x) == null) && xs.length ? null : xs.reduce((a, x) => a + (f(x) || 0), 0);
   const hub = { inRate: sum(streams, s => s.inRate), outRate: sum(streams, s => s.outRate), live: streams.filter(s => s.state === 'live').length, clients: streams.reduce((a, s) => a + s.client_list.length, 0) };
@@ -845,7 +843,6 @@ function renderDetail() {
       ${s.last_error ? `<div class="err">Last error: ${esc(s.last_error)}</div>` : ''}
       <div class="tiles">${tile('Coming in', fmtRate(s.state === 'live' ? s.inRate : 0))}${tile('Going out', fmtRate(s.outRate))}${tile('Clients', s.client_list.length)}${tile('Video', s.fps == null || s.state !== 'live' ? '–' : s.fps.toFixed(1) + ' <small>frames/s</small>')}</div>
       <h3>Ways to watch</h3>${linkRows(streamLinks(s.name))}<div class="dim" style="font-size:12px;margin-top:6px">Always there, for any number of clients. They cost nothing until someone connects.</div>
-      <h3>In and out, last 2 minutes</h3>${chart('s:' + s.name, true, 'In', 'Out')}
       <h3>Clients</h3>${s.client_list.length ? `<table><tr><th>Client</th><th class="n">Rate</th><th class="n">Sent</th><th class="n">Dropped</th></tr>${clientRows(s.client_list, false)}</table>` : '<div class="dim">Nobody is watching this stream.</div>'}
       ${(s.conversions || []).length ? `<h3>Conversions</h3>${s.conversions.map(c => `<div style="margin-bottom:8px"><span class="dot ${esc(c.state)}" style="display:inline-block;vertical-align:middle"></span> <b>${esc(describeSpec(c.spec))}</b> <span class="dim">· ${c.clients} ${c.clients === 1 ? 'client' : 'clients'}${c.video_kbps ? ' · video ' + c.video_kbps + ' kbit/s' + (s.video_kbps ? ' (camera ' + s.video_kbps + ')' : '') : ''}</span><div style="margin:2px 0 0 14px">${c.plan ? convLines(c) : '<span class="dim">starts when a client connects</span>'}</div>${c.last_error ? `<div class="err">${esc(c.last_error)}</div>` : ''}<div class="dim" style="font-size:12px">Any player: <code>${esc(playUrl(s.name) + '?' + specQuery(c.spec))}</code></div></div>`).join('')}` : ''}
       ${data.motion_sources ? motionSection(s) : ''}
@@ -861,7 +858,6 @@ function renderDetail() {
     if (g.added && !g.conns.length) html = `${titleHtml(g.added.name, data.clients_enabled && { kind: 'client', key: g.added.id, value: g.added.name, hint: g.added.name })}<div class="sub">${esc(outLabel(g.added.output))} client of ${esc(g.added.stream)}</div><div class="status"><span class="dot"></span>${g.added.homekit ? esc(hkState(g.added.homekit)) : g.added.matter ? esc(mtState(g.added.matter)) : g.added.webrtc ? esc(rtcState(g.added.webrtc)) : g.added.hls ? esc(hlsState(g.added.hls)) : 'Not connected'}</div>${editing === 'client' ? '' : formatSection(g)}${addedSection(g.added, false)}`;
     else html = `${g.added ? titleHtml(g.added.name, data.clients_enabled && { kind: 'client', key: g.added.id, value: g.added.name, hint: g.added.name }) : titleHtml(g.label || g.ip, !g.tag && data.adopt_enabled && { kind: 'clabel', key: g.key, value: g.label, hint: g.ip })}<div class="sub">${g.added || g.label ? esc(g.ip) + ' · ' : ''}${esc(g.ua || 'unknown client')}</div>
       <div class="tiles">${tile('Receiving', fmtRate(g.rate))}${tile('Connections', g.conns.length)}${tile('Sent in total', fmtSize(sent))}${tile('Frames dropped', dropped)}</div>
-      <h3>Rate, last 2 minutes</h3>${chart(g.id, false, 'Rate')}
       <h3>Streams</h3><table><tr><th>Stream</th><th class="n">Rate</th><th class="n">Sent</th><th class="n">Dropped</th></tr>${clientRows(g.conns, true)}</table>${editing === 'client' ? '' : formatSection(g)}${g.added ? addedSection(g.added, true) : ''}`;
   } else if (selected.type === 'hub') {
     html = `<h2>umfula</h2><div class="sub">Version ${esc(data.version)} · running for ${fmtDur(Math.floor(data.uptime_ms / 1000))}</div>
