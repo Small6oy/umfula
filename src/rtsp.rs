@@ -358,7 +358,8 @@ impl Conn {
             };
         }
         // What the client gets: a format in the URL (`cam@h265` or
-        // `?video=h265`), else what was set for it on the page, else the
+        // `?video=h265`), else what was set for it on the page (for this
+        // stream, else for all its streams), else the
         // stream as it is.
         let query = url.split_once('?').map(|(_, q)| q.split('#').next().unwrap_or("")).unwrap_or("");
         let (base, want) = match crate::convert::split_derived(name) {
@@ -367,7 +368,7 @@ impl Conn {
             None => match crate::convert::Want::from_query(query) {
                 Some(Ok(w)) => (name.to_string(), w),
                 Some(Err(_)) => return Err((400, "Bad Request")),
-                None => (name.to_string(), self.hub.want_for(tag.as_deref(), self.peer.ip(), user_agent)),
+                None => (name.to_string(), self.hub.want_for(tag.as_deref(), self.peer.ip(), user_agent, name)),
             },
         };
         if !self.hub.contains(&base) {

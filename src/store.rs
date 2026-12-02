@@ -36,6 +36,11 @@ pub struct Saved {
     /// spec such as `h265.aac`); missing = the stream as it is.
     #[serde(default)]
     pub client_formats: BTreeMap<String, String>,
+    /// The same for one stream of such a client (`ip\nuser agent\nstream`
+    /// -> format spec). It wins over `client_formats`; an empty spec means
+    /// this stream goes out as it is whatever the client-wide choice says.
+    #[serde(default)]
+    pub client_stream_formats: BTreeMap<String, String>,
     /// Streams known to show a discovered camera through another route
     /// (a restreamer): stream name -> camera instance name.
     #[serde(default)]
@@ -43,6 +48,20 @@ pub struct Saved {
     /// Motion source per stream (`motion::Choice::spec`); missing = auto.
     #[serde(default)]
     pub motion: BTreeMap<String, String>,
+}
+
+/// A client key (address and program, with or without a stream) and what it accepts.
+pub type PeerWants = Vec<(String, crate::convert::Want)>;
+
+impl Saved {
+    /// What clients that just connect accept, for `Hub::set_wants`: per
+    /// client, and per client and stream.
+    pub fn peer_wants(&self) -> (PeerWants, PeerWants) {
+        let read = |m: &BTreeMap<String, String>| {
+            m.iter().filter_map(|(k, f)| crate::convert::Want::parse(f).ok().map(|w| (k.clone(), w))).collect()
+        };
+        (read(&self.client_formats), read(&self.client_stream_formats))
+    }
 }
 
 /// 0.3 and 0.4 saved `replaced` as a list of names (same name on both sides).

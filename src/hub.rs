@@ -372,6 +372,32 @@ struct Entry {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// What RTSP clients accept, as set on the page.
+#[derive(Default)]
+struct Wants {
+    /// Added clients, by id.
+    by_tag: std::collections::HashMap<String, Want>,
+    /// Clients that just connect, by `ip\nuser agent`: all their streams.
+    by_peer: std::collections::HashMap<String, Want>,
+    /// One stream of such a client, by `ip\nuser agent\nstream`.
+    by_peer_stream: std::collections::HashMap<String, Want>,
+}
+
+impl Wants {
+    /// `peer` is `ip\nuser agent`.
+    fn pick(&self, tag: Option<&str>, peer: &str, stream: &str) -> Want {
+        if let Some(t) = tag
+            && let Some(want) = self.by_tag.get(t)
+        {
+            return want.clone();
+        }
+        if let Some(want) = self.by_peer_stream.get(&format!("{peer}\n{stream}")) {
+            return want.clone();
+        }
+        self.by_peer.get(peer).cloned().unwrap_or_default()
+    }
+}
+
 pub struct Hub {
     streams: RwLock<BTreeMap<String, Entry>>,
     pub started: Instant,
@@ -379,7 +405,7 @@ pub struct Hub {
     me: Weak<Hub>,
     /// What RTSP clients accept, set on the page: by added client id (its
     /// `?client=` tag) and by `ip\nuser agent` for clients that just connect.
-    wants: RwLock<(std::collections::HashMap<String, Want>, std::collections::HashMap<String, Want>)>,
+    wants: RwLock<Wants>,
 }
 
 fn spawn_stream(hub: &Weak<Hub>, name: &str, cfg: &StreamConfig, adopted: bool, derive: Option<Derive>) -> Entry {
@@ -490,31 +516,34 @@ impl Hub {
         }
     }
 
-    /// Sets what RTSP clients accept, by client id and by `ip\nuser agent`.
-    pub fn set_wants(&self, by_tag: Vec<(String, Want)>, by_peer: Vec<(String, Want)>) {
-        *self.wants.write().unwrap() = (by_tag.into_iter().collect(), by_peer.into_iter().collect());
+    /// Sets what RTSP clients accept: by client id, by `ip\nuser agent`, and
+    /// by `ip\nuser agent\nstream` for one stream of such a client.
+    pub fn set_wants(&self, by_tag: Vec<(String, Want)>, by_peer: Vec<(String, Want)>, by_peer_stream: Vec<(String, Want)>) {
+        *self.wants.write().unwrap() = Wants {
+            by_tag: by_tag.into_iter().collect(),
+            by_peer: by_peer.into_iter().collect(),
+            by_peer_stream: by_peer_stream.into_iter().collect(),
+        };
     }
 
-    /// What an RTSP client accepts: its added client's choice (by tag), else
-    /// the one set for its address and program.
-    pub fn want_for(&self, tag: Option<&str>, peer: std::net::IpAddr, user_agent: &str) -> Want {
-        let w = self.wants.read().unwrap();
-        if let Some(t) = tag
-            && let Some(want) = w.0.get(t)
-        {
-            return want.clone();
-        }
+    /// What an RTSP client accepts on `stream`: its added client's choice (by
+    /// tag), else the one set for its address and program on this stream,
+    /// else the one set for all its streams.
+    pub fn want_for(&self, tag: Option<&str>, peer: std::net::IpAddr, user_agent: &str, stream: &str) -> Want {
         let ua: String = user_agent.chars().filter(|c| !c.is_control()).take(80).collect();
-        w.1.get(&format!("{peer}\n{ua}")).cloned().unwrap_or_default()
+        self.wants.read().unwrap().pick(tag, &format!("{peer}\n{ua}"), stream)
     }
 
     /// Ends the connections that match, on every stream and conversion, so
-    /// they reconnect and pick up changed settings. Returns how many.
-    pub fn kick(&self, matches: impl Fn(&ClientStats) -> bool) -> usize {
+    /// they reconnect and pick up changed settings. `matches` gets the name
+    /// of the stream the connection plays (for a conversion, the stream it
+    /// is made from). Returns how many.
+    pub fn kick(&self, matches: impl Fn(&str, &ClientStats) -> bool) -> usize {
         let mut n = 0;
         for e in self.streams.read().unwrap().values() {
+            let base = e.state.derive.as_ref().map_or(e.state.name.as_str(), |d| d.base.as_str());
             for c in e.state.client_list() {
-                if c.peer.port() != 0 && matches(&c) {
+                if c.peer.port() != 0 && matches(base, &c) {
                     c.kick.notify_one();
                     n += 1;
                 }
@@ -1130,6 +1159,23 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_of_a_client_can_have_its_own_format() {
+        let want = |s: &str| Want::parse(s).unwrap();
+        let w = Wants {
+            by_tag: [("ab12".to_string(), want("h264"))].into(),
+            by_peer: [("192.0.2.5\nnvr".to_string(), want("h265"))].into(),
+            // An empty spec: this stream as it is, whatever the client-wide choice.
+            by_peer_stream: [("192.0.2.5\nnvr\nyard".to_string(), want("")), ("192.0.2.5\nnvr\ndoor".to_string(), want("h264.720p"))].into(),
+        };
+        assert_eq!(w.pick(None, "192.0.2.5\nnvr", "door").spec(), "h264.720p");
+        assert!(w.pick(None, "192.0.2.5\nnvr", "yard").is_any());
+        assert_eq!(w.pick(None, "192.0.2.5\nnvr", "garage").spec(), "h265");
+        assert!(w.pick(None, "192.0.2.9\nvlc", "door").is_any());
+        // An added client's own choice wins.
+        assert_eq!(w.pick(Some("ab12"), "192.0.2.5\nnvr", "door").spec(), "h264");
+    }
 
     #[test]
     fn display_url_hides_credentials() {
