@@ -179,7 +179,10 @@ const CAM_AV_NV: usize = 2;
 /// lifecycle, not by `CameraAVStreamManagement` commands. So all hooks
 /// are no-ops — they merely log so an operator can see the cluster
 /// being driven.
-struct Str0mCamHooks;
+struct Str0mCamHooks {
+    /// umfula: where snapshots come from.
+    media: Option<media::Media>,
+}
 
 impl CameraAvStreamHooks for Str0mCamHooks {
     async fn allocate_video(&self, stream: &VideoStream) -> Result<(), CamAvError> {
@@ -206,6 +209,34 @@ impl CameraAvStreamHooks for Str0mCamHooks {
     async fn deallocate_video(&self, id: u16) -> Result<(), CamAvError> {
         info!("cam-av: deallocate video #{}", id);
         Ok(())
+    }
+
+    fn capture_snapshot(&self, width: u16, _height: u16) -> impl core::future::Future<Output = Result<Vec<u8>, CamAvError>> {
+        let media = self.media.clone();
+        async move {
+            let Some(media) = media else { return Err(CamAvError::Failure) };
+            // A Matter response carries at most about 64 KB: lower the quality until it fits.
+            let fit = move || -> std::io::Result<Vec<u8>> {
+                let mut last = Vec::new();
+                for quality in [70u8, 55, 40, 25] {
+                    last = media.snapshot(width, quality)?;
+                    if last.len() <= 62_000 {
+                        return Ok(last);
+                    }
+                }
+                Err(std::io::Error::other(format!("{} bytes even at the lowest quality", last.len())))
+            };
+            match blocking::unblock(fit).await {
+                Ok(jpeg) => {
+                    info!("umfula-matter: snapshot {width} wide, {} bytes", jpeg.len());
+                    Ok(jpeg)
+                }
+                Err(e) => {
+                    warn!("umfula-matter: snapshot failed: {e}");
+                    Err(CamAvError::Failure)
+                }
+            }
+        }
     }
 }
 
@@ -1134,7 +1165,9 @@ impl WebRtcHooks for Str0mHooks {
 // ---------------------------------------------------------------------------
 
 static MATTER: StaticCell<Matter> = StaticCell::new();
-static BUFFERS: StaticCell<MatterBuffers> = StaticCell::new();
+// umfula: 6 large (1 MB) buffers: snapshots are large responses, and other exchanges (reports,
+// WebRTC signalling) on the same TCP connection hold some at the same time.
+static BUFFERS: StaticCell<MatterBuffers<9, 6>> = StaticCell::new();
 static TCP_BUFFERS: StaticCell<rs_matter::transport::network::tcp::TcpNetworkBuffers> =
     StaticCell::new();
 static STATE: StaticCell<InteractionModelState> = StaticCell::new();
@@ -1302,8 +1335,8 @@ fn main() -> Result<(), Error> {
         Dataver::new_rand(&mut rand),
         1,
         cam_av_config,
-        rs_matter::dm::clusters::app::cam_av_stream::Feature::VIDEO.bits(),
-        Str0mCamHooks,
+        (rs_matter::dm::clusters::app::cam_av_stream::Feature::VIDEO | rs_matter::dm::clusters::app::cam_av_stream::Feature::SNAPSHOT).bits(),
+        Str0mCamHooks { media: shared.media.clone() },
     ));
     // Pre-seed one H.264 1080p30 stream so AllocatedVideoStreams is
     // non-empty at boot, mirroring the prior demo behaviour.
@@ -1438,7 +1471,7 @@ const NODE: Node<'static> = Node {
             clusters!(
                 desc::DescHandler::CLUSTER,
                 groups::GroupsHandler::CLUSTER,
-                CameraAvStreamHandler::<Str0mCamHooks, CAM_AV_NV>::CLUSTER,
+                CameraAvStreamHandler::<Str0mCamHooks, CAM_AV_NV>::CLUSTER_VIDEO_SNAPSHOT,
                 rs_matter::dm::clusters::app::cam_av_settings::CLUSTER_DPTZ_ONLY,
                 ZoneMgmtHandler::<DemoZoneHooks, ZONE_NZ, ZONE_NV, ZONE_NT>::CLUSTER,
                 WebRtc::CLUSTER
