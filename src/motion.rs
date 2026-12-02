@@ -9,7 +9,8 @@
 //!   umfula also says it is listening (`thingino/<camera>/consumer/umfula`
 //!   = `online`, retained, `offline` as its MQTT will), so the camera
 //!   publishes while umfula needs it;
-//! - **frigate**: Frigate's tracked objects, from its websocket (`events`),
+//! - **frigate**: Frigate's tracked objects, from its websocket (`/ws`,
+//!   `events`; ws:// or wss:// as the configured address is http or https),
 //!   for cameras without a detector of their own.
 //!
 //! A stream's source is set on its panel: auto (the camera when it
