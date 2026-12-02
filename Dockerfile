@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # Ubuntu 24.04 because the Matter connector (connectors/matter) is built against its libraries. They are only
 # loaded when a Matter client is added: curl, OpenSSL, mbedTLS, GLib. No GStreamer (the connector is built against
-# connectors/matter/gst-off) and no FFmpeg packages (the connector links the small static connectors/ffmpeg).
+# connectors/matter/gst-off) and no FFmpeg (push-AV clips are written by connectors/matter/cmaf, in Rust).
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libcurl4t64 libssl3t64 libmbedcrypto7t64 \

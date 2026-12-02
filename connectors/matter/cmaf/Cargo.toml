@@ -1,0 +1,17 @@
+[package]
+name = "umfula-cmaf"
+version = "0.1.0"
+edition = "2024"
+description = "CMAF/DASH writer for umfula's Matter camera (push-AV clips), in place of FFmpeg's DASH muxer"
+license = "MIT"
+publish = false
+
+# Built on its own (connectors/matter/build.sh), linked into chip-camera-app as a static library.
+[workspace]
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+lto = true
+codegen-units = 1

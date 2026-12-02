@@ -13,8 +13,9 @@ with the changes in this folder:
 Pinned SDK commit: `485596b9` (2026-12-01).
 
 The app does not use GStreamer: under umfula nothing is captured, encoded or decoded in it, so it compiles against
-`gst-off/`, a stand-in for the GStreamer declarations the stock code needs, in which nothing can be created. Its FFmpeg (stock recording code) is the small
-static build from `connectors/ffmpeg`, linked in; libcurl and GLib come from the umfula image.
+`gst-off/`, a stand-in for the GStreamer declarations the stock code needs, in which nothing can be created. It does not use FFmpeg either: the push-AV
+clip recorder writes its CMAF/DASH clips with `cmaf/` (Rust, `umfula-cmaf`, linked in as a static library), and
+`av-lite/` stands in for the FFmpeg types the recorder keeps. libcurl and GLib come from the umfula image.
 
 Commissioning uses the SDK's test vendor ID and test device attestation certificates. Development controllers and
 Home Assistant accept them; certified commercial controllers may warn or refuse.

@@ -281,27 +281,142 @@ config("gst_off") {
   ]'''),
 ], marker="UMFULA-GSTOFF")
 
-# Small static FFmpeg (UMFULA-FFMIN): build.sh builds connectors/ffmpeg into third_party/ffmpeg-min; the app links
-# it instead of the system FFmpeg, whose packages bring about 150 MB of codecs umfula never uses.
-edit("examples/camera-app/linux/BUILD.gn", [
-    ('''pkg_config("ffmpeg") {
-  packages = [
-    "libavformat",
-    "libavcodec",
-    "libavutil",
-  ]
-}''', '''# UMFULA-FFMIN: the small static FFmpeg from umfula\'s connectors/ffmpeg (built by build.sh).
+# No FFmpeg (UMFULA-CMAF): the push-AV clip recorder writes its CMAF/DASH clips with umfula-cmaf (Rust,
+# connectors/matter/cmaf, built by build.sh into third_party/umfula-cmaf) instead of FFmpeg's DASH muxer. It writes
+# the same files, so the recorder's upload and MPD code is unchanged. av-lite stands in for the FFmpeg types the
+# recorder and the transport keep (packets, time bases, codec ids).
+avlite = app / "third_party/av-lite"
+if avlite.exists():
+    shutil.rmtree(avlite)
+shutil.copytree(src / "av-lite", avlite)
+
+
+def replace_between(s, start, end, new, path):
+    """Replaces s[start .. end) (end excluded) with new; both markers must be found, in that order."""
+    i = s.find(start)
+    j = s.find(end, i + len(start)) if i >= 0 else -1
+    if i < 0 or j < 0:
+        sys.exit(f"{path}: anchors not found: {start[:60]!r} .. {end[:60]!r}")
+    return s[:i] + new + s[j:]
+
+
+gn = app / "BUILD.gn"
+g = gn.read_text()
+if "UMFULA-CMAF" not in g:
+    i = g.find('# UMFULA-FFMIN')
+    if i < 0:
+        i = g.find('pkg_config("ffmpeg") {')
+    if i < 0:
+        sys.exit(f"{gn}: no ffmpeg config found")
+    j = g.find("\n}\n", i) + 3
+    g = g[:i] + '''# UMFULA-CMAF: no FFmpeg. av-lite stands in for the FFmpeg types the recorder keeps; umfula-cmaf (Rust) writes the
+# push-AV clips.
 config("ffmpeg") {
-  include_dirs = [ "${chip_root}/examples/camera-app/linux/third_party/ffmpeg-min/include" ]
-  lib_dirs = [ "${chip_root}/examples/camera-app/linux/third_party/ffmpeg-min/lib" ]
+  include_dirs = [
+    "${chip_root}/examples/camera-app/linux/third_party/av-lite",
+    "${chip_root}/examples/camera-app/linux/third_party/umfula-cmaf/include",
+  ]
+  lib_dirs = [ "${chip_root}/examples/camera-app/linux/third_party/umfula-cmaf/lib" ]
   libs = [
-    "avformat",
-    "avcodec",
-    "avutil",
+    "umfula_cmaf",
+    "gcc_s",
+    "util",
+    "rt",
+    "dl",
+    "pthread",
     "m",
   ]
-}'''),
-], marker="UMFULA-FFMIN")
+}
+''' + g[j:]
+    gn.write_text(g)
+
+rec = "examples/camera-app/linux/src/pushav-clip-recorder.cpp"
+p = chip / rec
+s = p.read_text()
+if "UMFULA-CMAF" not in s:
+    s = s.replace('#include "pushav-clip-recorder.h"\n', '#include "pushav-clip-recorder.h"\n#include "umfula-cmaf.h" // UMFULA-CMAF\n', 1)
+    # FFmpeg custom input (stream probing) is not needed: the writer reads SPS/PPS from the first key frame.
+    s = replace_between(s, "int ReadPacket(void * opaque, uint8_t * buf, int bufSize)", "/**\n * @brief Writes a vector of lines",
+                        "", rec)
+    s = replace_between(s, "RecorderStatus PushAVClipRecorder::SetupOutput(", "RecorderStatus PushAVClipRecorder::StartClipRecording()",
+                        '''RecorderStatus PushAVClipRecorder::SetupOutput(const std::string & outputPrefix, const std::string & initSegPattern,
+                                               const std::string & mediaSegPattern)
+{
+    // UMFULA-CMAF: umfula-cmaf (Rust) in place of FFmpeg's DASH muxer. It writes the files the muxer wrote with these
+    // patterns (#__<n>__#.init, #__<n>__#segment_<NNNN>.m4s, index.mpd), each complete once it exists without ".tmp".
+    (void) initSegPattern;
+    (void) mediaSegPattern;
+    mUmfulaAudioRate = (mAudioInfo.mAudioTimeBase.num == 1 && mAudioInfo.mAudioTimeBase.den > 0) ? mAudioInfo.mAudioTimeBase.den
+                                                                                                   : static_cast<int>(mAudioInfo.mSampleRate);
+    UmfulaCmafConfig cfg{};
+    cfg.has_video      = mClipInfo.mHasVideo ? 1 : 0;
+    cfg.has_audio      = mClipInfo.mHasAudio ? 1 : 0;
+    cfg.width          = static_cast<uint32_t>(mVideoInfo.mWidth);
+    cfg.height         = static_cast<uint32_t>(mVideoInfo.mHeight);
+    cfg.frame_rate     = static_cast<uint32_t>(mVideoInfo.mFrameRate);
+    cfg.video_bitrate  = static_cast<uint32_t>(mVideoInfo.mBitRate);
+    cfg.audio_rate     = static_cast<uint32_t>(mUmfulaAudioRate);
+    cfg.audio_channels = static_cast<uint32_t>(mAudioInfo.mChannels);
+    cfg.audio_bitrate  = static_cast<uint32_t>(mAudioInfo.mBitRate);
+    cfg.segment_ms     = static_cast<uint32_t>(mClipInfo.mSegmentDurationMs);
+    cfg.chunk_ms       = static_cast<uint32_t>(mClipInfo.mChunkDurationMs);
+    mCmaf              = umfula_cmaf_open(outputPrefix.c_str(), &cfg);
+    if (mCmaf == nullptr)
+    {
+        ChipLogError(Camera, "ERROR: cannot open the clip writer in %s", outputPrefix.c_str());
+        return RecorderStatus::kFail;
+    }
+    return RecorderStatus::kSuccess;
+}
+
+''', rec)
+    s = replace_between(s, "RecorderStatus PushAVClipRecorder::AddStreamToOutput(AVMediaType type)",
+                        "RecorderStatus PushAVClipRecorder::ProcessBuffersAndWrite()",
+                        '''RecorderStatus PushAVClipRecorder::AddStreamToOutput(AVMediaType type)
+{
+    (void) type; // UMFULA-CMAF: the writer sets up its tracks from the config given to SetupOutput
+    return RecorderStatus::kSuccess;
+}
+
+''', rec)
+    s = replace_between(s, "        mInputFormatContext      = avformat_alloc_context();",
+                        "        if (SetupOutput(mUploadFileBasePath, initSegName, mediaSegName) == RecorderStatus::kFail)",
+                        "        // UMFULA-CMAF: no stream probing; the writer takes SPS/PPS from the first key frame.\n", rec)
+    for a, b in [
+        ("        if (!mFormatContext)\n        {\n            ChipLogError(Camera, \"Error: Output context not initialized. Skipping packet\");",
+         "        if (!mCmaf)\n        {\n            ChipLogError(Camera, \"Error: Output context not initialized. Skipping packet\");"),
+        ("    if (av_interleaved_write_frame(mFormatContext, pkt) < 0)",
+         """    // UMFULA-CMAF: the writer takes video in 1/90000 and audio in 1/(audio rate).
+    const AVRational inBase  = useVideo ? mVideoInfo.mVideoTimeBase : mAudioInfo.mAudioTimeBase;
+    const AVRational outBase = useVideo ? AVRational{ 1, 90000 } : AVRational{ 1, mUmfulaAudioRate };
+    if (umfula_cmaf_write(mCmaf, useVideo ? 1 : 0, pkt->data, static_cast<size_t>(pkt->size), av_rescale_q(pkt->pts, inBase, outBase),
+                          (pkt->flags & AV_PKT_FLAG_KEY) ? 1 : 0) != 0)"""),
+    ]:
+        if a not in s:
+            sys.exit(f"{rec}: anchor not found: {a[:70]!r}")
+        s = s.replace(a, b, 1)
+    s = replace_between(s, "void PushAVClipRecorder::CleanupOutput()\n{",
+                        "    FinalizeCurrentClip(ClipFinalizationReason::kCleanupUpload);\n    mVideoStream = nullptr;",
+                        '''void PushAVClipRecorder::CleanupOutput()
+{
+    if (mCmaf != nullptr) // UMFULA-CMAF: writes the last segment and the final index.mpd
+    {
+        if (umfula_cmaf_close(mCmaf) != 0)
+        {
+            ChipLogError(Camera, "Error writing the last segment of the clip");
+        }
+        mCmaf = nullptr;
+    }
+''', rec)
+    p.write_text(s)
+
+edit("examples/camera-app/linux/include/pushav-clip-recorder.h", [
+    ("#include <libavutil/timestamp.h>\n}\n", "#include <libavutil/timestamp.h>\n}\n#include \"umfula-cmaf.h\" // UMFULA-CMAF: the clip writer\n"),
+    ("    AVCodecContext * mAudioEncoderContext;\n",
+     "    AVCodecContext * mAudioEncoderContext;\n"
+     "    UmfulaCmaf * mCmaf    = nullptr; // UMFULA-CMAF: the clip writer, in place of FFmpeg's DASH muxer\n"
+     "    int mUmfulaAudioRate = 48000;   // UMFULA-CMAF: the audio time base the writer gets (1/rate)\n"),
+], marker="UMFULA-CMAF")
 
 # Video only while somebody watches. The SDK starts a video stream when a controller allocates it and stops it only
 # on deallocation; Home Assistant keeps its allocation, so the camera would pull from umfula around the clock. Under
