@@ -795,7 +795,7 @@ function addForm(stream) {
     <select name="stream" aria-label="Stream">${streams(stream)}</select>
     <div id="linkstep" hidden><div class="step"><i>3</i>Use this link</div><div id="linkrows"></div>
     <div class="dim" style="font-size:12px;margin-top:6px">Nothing to add: the link is always there and any number of clients can use it. A client shows on the map by itself when it connects, and you can name it there.</div></div>
-    <div id="devstep">${data.clients_enabled ? `<div data-for="homekit matter onvif" hidden><label>Smaller stream for live view (optional)<select name="sub"><option value="">None: always the stream above</option>${streams((stream || '') + '_sub')}</select></label>
+    <div id="devstep">${data.clients_enabled ? `<div data-for="homekit matter onvif" hidden><label>Smaller stream for live view (optional)<select name="sub"></select></label>
     <div class="dim" style="font-size:12px;margin-top:4px" id="subhint"></div></div>
     <div class="step"><i>3</i>Name it</div>
     <input type="text" name="name" aria-label="Name" autocomplete="off" maxlength="64">
@@ -1049,8 +1049,15 @@ function wire(el) {
       af.querySelector('#nexthint').textContent = ui.next;
     };
     af.querySelectorAll('input[name=output]').forEach(r => r.onchange = showFor); showFor();
-    // Suggest the camera's sub stream (<name>_sub) for HomeKit live view.
-    const pickSub = () => { const sub = af.elements.sub, want = af.elements.stream.value + '_sub'; if (sub && [...sub.options].some(o => o.value === want)) sub.value = want; };
+    // Live view may only use the same camera's smaller stream (the server checks the same): another camera's stream
+    // would show one camera in the controller's tile and a different one in live view. The <name>_sub one is suggested.
+    const pickSub = () => {
+      const sub = af.elements.sub; if (!sub) return;
+      const main = data.streams.find(s => s.name === af.elements.stream.value);
+      const ok = main ? data.streams.filter(s => s.name !== main.name && s.device === main.device && !(main.height > 0 && s.height >= main.height)) : [];
+      const want = main && (ok.find(s => s.name === main.name + '_sub') || (ok.length === 1 && ok[0]));
+      sub.innerHTML = '<option value="">None: always the stream above</option>' + ok.map(s => `<option value="${esc(s.name)}"${s === want ? ' selected' : ''}>${esc(s.name)}${s.height ? ' (' + s.height + 'p)' : ''}</option>`).join('');
+    };
     af.elements.stream.onchange = () => { pickSub(); showFor(); }; pickSub();
     af.onsubmit = async ev => {
       ev.preventDefault();
