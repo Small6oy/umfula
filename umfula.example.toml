@@ -24,6 +24,13 @@ write_timeout_secs = 10
 # Status page and JSON API. Set to "" to turn it off.
 listen = "0.0.0.0:8555"
 
+# Motion for HomeKit (sensor, class sensors, HKSV). Optional; nothing
+# connects until a HomeKit client asks. Each stream picks its source on the page.
+# [motion]
+# mqtt = "192.0.2.5:1883"                   # cameras' detections (Thingino camdet-pub)
+# topic = "thingino/{camera}/detections"    # the default
+# frigate = "http://192.0.2.6:5000"         # Frigate's API port without login
+
 # One table per stream. Clients play rtsp://<this host>:8554/<name>.
 [streams.front-door]
 source = "rtsp://user:password@192.0.2.10:554/ch0"

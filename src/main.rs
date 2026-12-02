@@ -12,6 +12,7 @@ mod http;
 mod hub;
 mod matter;
 mod media;
+mod motion;
 mod onvif;
 mod outputs;
 mod rtp;
@@ -118,6 +119,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let set_aside = saved.replaced.keys().cloned().collect();
     let hub = hub::Hub::start(&cfg, &saved.streams, &set_aside);
+    let motion = motion::Motion::new(cfg.motion.clone(), &saved.motion);
     let outputs = cfg
         .data_dir
         .as_ref()
@@ -127,7 +129,7 @@ async fn main() -> anyhow::Result<()> {
         });
     let clients = std::sync::Arc::new(clients::Clients::load(
         cfg.data_dir.as_deref(),
-        cfg.data_dir.as_ref().map(|d| homekit::HomeKit::new(hub.clone(), Some(d.clone()))),
+        cfg.data_dir.as_ref().map(|d| homekit::HomeKit::new(hub.clone(), Some(d.clone()), motion.clone())),
         cfg.data_dir.as_ref().map(|d| matter::Matter::new(hub.clone(), Some(d.clone()), outputs.as_ref().map(|o| o.snapshots.clone()))),
         outputs.clone(),
     )?);
@@ -155,6 +157,7 @@ async fn main() -> anyhow::Result<()> {
             config_streams: std::sync::Arc::new(cfg.streams.clone()),
             saved: std::sync::Arc::new(tokio::sync::Mutex::new(saved)),
             outputs,
+            motion,
         };
         tokio::spawn(http::serve(cfg.http.listen.clone(), app))
     };

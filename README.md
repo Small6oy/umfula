@@ -201,6 +201,7 @@ HomeKit details:
 - Each HomeKit client keeps its pairing in `data_dir/clients/<id>/`. Removing the client deletes it; add it again and pair again.
 - umfula advertises the camera on the network itself (mDNS), so HomeKit needs host networking in Docker, like camera discovery.
 - The image needs the connector programs in `connectors/bin/` at build time (see `connectors/README.md`); without them the page shows HomeKit as not installed.
+- **Motion** (the motion sensor, Person/Vehicle/Animal sensors and HKSV recording) comes from what already detects objects, not from umfula looking at the pictures. Set `[motion]` in the config: `mqtt` for cameras that publish their detections (Thingino cameras with camdet-pub, `thingino/<camera>/detections`), `frigate` for Frigate's tracked objects. Each stream's **Motion** section picks the source: automatic (the camera when it publishes, else Frigate), the camera, Frigate, or off, with another camera name if it differs from the stream's. Only moving objects count: a parked car is not motion. Nothing connects until a HomeKit client asks, and the connections close a minute after the last one stops. While umfula listens to a camera it keeps `thingino/<camera>/consumer/umfula` = `online` (retained, `offline` as its MQTT will), so the camera publishes only while someone uses it.
 
 ## Editing sources and clients
 

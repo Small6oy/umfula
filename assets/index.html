@@ -596,6 +596,21 @@ function convLines(conv) {
 }
 // What an output can take whatever the owner picks (WebRTC asks each browser).
 const OUTPUT_NEEDS = { homekit: 'Apple Home takes H.264 only: other video is converted.', matter: 'The Matter camera app takes H.264 only: other video is converted.', hls: 'HLS here takes H.264 and AAC: other formats are converted.', webrtc: 'Each browser says what it plays (H.264, often H.265; Opus or G.711): other formats are converted.' };
+// Motion for HomeKit (sensor and HKSV): where it comes from and what it says now.
+function motionSection(s) {
+  const m = s.motion || {}, ch = m.choice || 'auto';
+  const [base, name = ''] = ch.split(':');
+  const from = m.source === 'camera' ? "the camera's detections" : m.source === 'frigate' ? 'Frigate' : '';
+  const now = !m.in_use ? 'Not in use: no HomeKit client of this stream is asking.'
+    : !m.source ? 'No motion source answers, so HomeKit shows the sensor as not responding.'
+    : m.source === 'starting' ? 'Connecting to the motion source…'
+    : `From ${from}: ${m.motion ? 'moving' + (m.classes && m.classes.length ? ' (' + m.classes.join(', ') + ')' : '') : 'nothing moving'}.`;
+  const opt = (v, t) => `<option value="${v}"${base === v ? ' selected' : ''}>${t}</option>`;
+  return `<h3>Motion</h3><div style="margin-bottom:6px">${m.in_use && m.motion ? '<span class="dot live" style="display:inline-block;vertical-align:middle"></span> ' : ''}${esc(now)}</div>
+    <form id="motionform" data-stream="${esc(s.name)}" class="keep"><div class="grid2"><label>Source<select name="source">${opt('auto', 'Automatic: the camera, else Frigate')}${opt('camera', "The camera's detections")}${opt('frigate', 'Frigate')}${opt('off', 'Off')}</select></label><label>Camera name (if not ${esc(s.name)})<input name="name" value="${esc(name)}" placeholder="${esc(s.name)}" maxlength="64" autocomplete="off"></label></div><div class="actions"><button class="btn" type="submit">Save</button></div><div id="msg"></div></form>
+    <div class="dim" style="font-size:12px">For HomeKit's motion sensor and recording (HKSV). Only moving objects count, so a parked car is not motion. Nothing connects until a HomeKit client asks.</div>`;
+}
+
 function formatSection(g) {
   const a = g.added;
   const target = a ? 'ac:' + a.id : g.key;
@@ -833,6 +848,7 @@ function renderDetail() {
       <h3>In and out, last 2 minutes</h3>${chart('s:' + s.name, true, 'In', 'Out')}
       <h3>Clients</h3>${s.client_list.length ? `<table><tr><th>Client</th><th class="n">Rate</th><th class="n">Sent</th><th class="n">Dropped</th></tr>${clientRows(s.client_list, false)}</table>` : '<div class="dim">Nobody is watching this stream.</div>'}
       ${(s.conversions || []).length ? `<h3>Conversions</h3>${s.conversions.map(c => `<div style="margin-bottom:8px"><span class="dot ${esc(c.state)}" style="display:inline-block;vertical-align:middle"></span> <b>${esc(describeSpec(c.spec))}</b> <span class="dim">· ${c.clients} ${c.clients === 1 ? 'client' : 'clients'}${c.video_kbps ? ' · video ' + c.video_kbps + ' kbit/s' + (s.video_kbps ? ' (camera ' + s.video_kbps + ')' : '') : ''}</span><div style="margin:2px 0 0 14px">${c.plan ? convLines(c) : '<span class="dim">starts when a client connects</span>'}</div>${c.last_error ? `<div class="err">${esc(c.last_error)}</div>` : ''}<div class="dim" style="font-size:12px">Any player: <code>${esc(playUrl(s.name) + '?' + specQuery(c.spec))}</code></div></div>`).join('')}` : ''}
+      ${data.motion_sources ? motionSection(s) : ''}
       ${data.snapshots ? snapSection(s) : ''}
       <h3>Stream</h3><dl><dt>Tracks</dt><dd>${s.tracks.length ? s.tracks.map(esc).join(', ') : 'not known yet'}</dd><dt>Received</dt><dd>${fmtSize(s.bytes)} in ${s.frames} frames</dd><dt>Source connects</dt><dd>${s.connects}</dd><dt>Dropped for slow clients</dt><dd>${s.dropped}</dd><dt>Defined in</dt><dd>${s.adopted ? (s.replaced_config ? 'adopted from this page, in place of the config-file stream of this name (removing it brings that one back)' : 'adopted from this page') : 'the config file'}</dd>${s.linked_camera ? `<dt>Same camera as</dt><dd>${esc(s.linked_camera)}, through ${esc(s.source_host)}</dd>` : ''}</dl>${linkBox(s)}
       <h3>Added clients</h3>${(data.clients || []).filter(a => a.stream === s.name).map(a => `<div><button class="rowbtn" data-sel="client" data-id="${esc(model.clients.find(g => g.added && g.added.id === a.id)?.id || 'ac:' + a.id)}">${esc(a.name)}</button> <span class="dim">${esc(outLabel(a.output))}</span></div>`).join('') || '<div class="dim">None.</div>'}
@@ -963,6 +979,13 @@ function wire(el) {
     b.textContent = 'Checking the source…';
     const r = await post('POST', '/api/sources', { name: fd.get('name').trim(), url: fd.get('url').trim(), username: fd.get('username') || undefined, password: fd.get('password') || undefined, on_demand: !!fd.get('on_demand') });
     if (r.ok) await reopen({ type: 'stream', id: r.j.added }); else say(f, r.j, 'The source could not be added.');
+  });
+  const mf = el.querySelector('#motionform'); if (mf) mf.oninput = mf.onchange = () => { formState = formState || {}; };
+  once('#motionform', async (f, fd) => {
+    const kind = fd.get('source'), name = (fd.get('name') || '').trim();
+    const source = (kind === 'camera' || kind === 'frigate') && name ? kind + ':' + name : kind;
+    const r = await post('POST', '/api/motion', { stream: f.dataset.stream, source });
+    if (r.ok) { formState = null; await reopen(selected); } else say(f, r.j, 'The motion source could not be saved.');
   });
   // The panel keeps redrawing until the format is being changed.
   // Touching the format form at all (even opening a dropdown, which Safari does not focus) keeps it from refreshing.

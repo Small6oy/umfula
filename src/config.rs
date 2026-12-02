@@ -21,6 +21,26 @@ pub struct Config {
     pub data_dir: Option<std::path::PathBuf>,
     #[serde(default)]
     pub streams: BTreeMap<String, StreamConfig>,
+    /// Where motion comes from for HomeKit (see `motion.rs`).
+    #[serde(default)]
+    pub motion: MotionConfig,
+}
+
+/// `[motion]`: where umfula takes motion from. Nothing connects until a
+/// connector asks for motion.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MotionConfig {
+    /// MQTT broker the cameras publish their detections on, `host:port`.
+    #[serde(default)]
+    pub mqtt: Option<String>,
+    /// The detections topic, `{camera}` = the camera's name
+    /// (default `thingino/{camera}/detections`).
+    #[serde(default)]
+    pub topic: Option<String>,
+    /// Frigate's API without login, e.g. `http://172.18.0.41:5000`.
+    #[serde(default)]
+    pub frigate: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
