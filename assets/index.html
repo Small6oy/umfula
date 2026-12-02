@@ -178,6 +178,15 @@
   details.keep { border: 1px solid var(--line); border-radius: 10px; padding: 8px 11px; }
   details.keep[open] { padding-bottom: 12px; }
   details.keep > summary { font-weight: 500; color: var(--text); }
+  /* The link in Add client is the result of the form: make it stand out. */
+  #linkrows .lk { grid-template-columns: 1fr; gap: 8px; padding: 12px; border: 1px solid color-mix(in srgb, var(--flow) 55%, var(--line)); border-left: 4px solid var(--flow); background: color-mix(in srgb, var(--flow) 10%, var(--raised)); }
+  #linkrows .lk b { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--flow); }
+  #linkrows .lk code { margin-top: 3px; font-size: 14px; font-weight: 600; color: var(--text); user-select: all; -webkit-user-select: all; }
+  #linkrows .lk span { justify-content: flex-start; gap: 8px; }
+  #linkrows .lk .btn { padding: 6px 14px; font-size: 13px; }
+  #linkrows .lk .copybtn { background: var(--flow); border-color: var(--flow); color: #fff; font-weight: 600; }
+  #linkrows .lk .copybtn:hover { filter: brightness(1.1); }
+  .lk code { user-select: all; -webkit-user-select: all; }
 </style>
 </head>
 <body>
