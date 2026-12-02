@@ -276,3 +276,57 @@ pub fn qr_svg_for(payload: &str) -> Option<String> {
             .build(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything that reads bytes a controller sent must cope with nonsense:
+    /// cut-off, random and hostile input may be refused but never panics.
+    #[test]
+    fn parsers_survive_random_input() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Real messages to mangle, so the input gets past the first byte.
+        let seeds: Vec<Vec<u8>> = vec![
+            opack::Value::dict(vec![("protocol", opack::Value::Str("dataSend".into())), ("id", opack::Value::Int(70000)), ("d", opack::Value::Data(vec![1; 40]))]).encode(),
+            vec![0xEF, 0x41, b'a', 0xDF, 0x09, 0xA0, 0x03, 0x03],
+            {
+                let mut w = tlv::Writer::new();
+                w.u8(6, 1).put(3, &[9; 300]).put(1, b"id").sep(0xFF).u16(4, 7);
+                w.done()
+            },
+            b"PUT /characteristics HTTP/1.1\r\nContent-Length: 5\r\n\r\n{\"a\"}".to_vec(),
+        ];
+        for round in 0..20_000 {
+            let mut buf = seeds[round % seeds.len()].clone();
+            match next() % 4 {
+                0 => buf.truncate(next() as usize % (buf.len() + 1)),
+                1 => {
+                    for _ in 0..1 + next() % 4 {
+                        let i = next() as usize % buf.len();
+                        buf[i] = next() as u8;
+                    }
+                }
+                2 => buf = (0..next() % 64).map(|_| next() as u8).collect(),
+                _ => {
+                    let i = next() as usize % buf.len();
+                    buf.insert(i, next() as u8);
+                }
+            }
+            let _ = tlv::parse(&buf);
+            let _ = opack::decode(&buf);
+            let _ = recorder::selected_lengths(&buf);
+            let _ = server::take_request(&mut buf.clone());
+            let _ = hds::split(&buf);
+            if let Some(items) = tlv::parse(&buf) {
+                let _ = tlv::get_uint(&items, 3);
+            }
+        }
+    }
+}

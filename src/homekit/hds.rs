@@ -361,7 +361,7 @@ async fn serve(ds: &Arc<DataStreams>, conn: TcpStream) -> String {
 }
 
 /// Header and message of a payload.
-fn split(plain: &[u8]) -> Option<(Value, Value)> {
+pub(super) fn split(plain: &[u8]) -> Option<(Value, Value)> {
     let hl = *plain.first()? as usize;
     let header = opack::decode(plain.get(1..1 + hl)?)?.0;
     let rest = &plain[1 + hl..];
