@@ -127,7 +127,7 @@ async fn handle(
     // not fit, it gets the converted stream, described as converted.
     let converts = known.as_deref().is_some_and(|i| crate::convert::plan(i, want, state.measured()).changes());
     let known = if converts {
-        match hub.subscribe_want(name, want, nowhere(), &format!("{label} (checking)")) {
+        match hub.subscribe_want(name, want, nowhere(), &format!("{label} (checking)")).await {
             Some(mut s) => s.wait_info(Duration::from_secs(12)).await,
             None => None,
         }
@@ -154,7 +154,7 @@ async fn handle(
             line = lines.next_line() => match line?.as_deref().map(str::trim) {
                 None => return Ok(()),
                 Some("PLAY") if sub.is_none() => {
-                    sub = hub.subscribe_want(name, want, nowhere(), label);
+                    sub = hub.subscribe_want(name, want, nowhere(), label).await;
                     let Some(s) = sub.as_mut() else {
                         return send(&mut wr, END, 0, 0, b"stream removed").await;
                     };

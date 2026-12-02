@@ -212,6 +212,7 @@ impl WebRtc {
         let mut sub = self
             .hub
             .subscribe_want(&cfg.stream, &want, nowhere(), &format!("WebRTC: {} (checking)", cfg.name))
+            .await
             .ok_or_else(|| Refused(404, format!("no stream {}", cfg.stream)))?;
         let info = sub
             .wait_info(Duration::from_secs(12))

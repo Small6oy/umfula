@@ -525,16 +525,46 @@ impl Hub {
 
     /// Subscribes to `base` as `want` accepts it: the stream itself when it
     /// already fits (or when `want` accepts anything), else its conversion.
-    pub fn subscribe_want(&self, base: &str, want: &Want, peer: SocketAddr, user_agent: &str) -> Option<Subscription> {
+    /// A conversion is named after what it changes, so clients that need the
+    /// same changes share it. That needs the stream's tracks (and for caps,
+    /// its size and bitrate): a stream not seen yet is asked first.
+    pub async fn subscribe_want(&self, base: &str, want: &Want, peer: SocketAddr, user_agent: &str) -> Option<Subscription> {
         if want.is_any() {
             return self.subscribe(base, peer, user_agent);
         }
         let st = self.get(base)?;
-        if let Some(info) = st.info_now()
-            && !convert::plan(&info, want, st.measured()).changes()
-        {
+        if st.derive.is_some() {
             return self.subscribe(base, peer, user_agent);
         }
+        let mut checking = None;
+        let info = match st.info_now() {
+            Some(i) => Some(i),
+            None => {
+                let mut s = self.subscribe(base, SocketAddr::from(([0, 0, 0, 0], 0)), "umfula (checking the format)")?;
+                let i = s.wait_info(Duration::from_secs(st.cfg.stall_secs.max(5) + 5)).await;
+                checking = Some(s);
+                i
+            }
+        };
+        let canon = match info {
+            Some(info) => {
+                // Size and bitrate show a few seconds after a stream starts.
+                let caps = want.max_height.is_some() || want.max_kbps.is_some();
+                let until = Instant::now() + Duration::from_secs(4);
+                while caps && Instant::now() < until && (st.measured().height.is_none() || st.measured().video_kbps.is_none()) {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                let plan = convert::plan(&info, want, st.measured());
+                if !plan.changes() {
+                    return self.subscribe(base, peer, user_agent);
+                }
+                convert::canonical(&plan, want)
+            }
+            // Not answering: the conversion waits for it like any client would.
+            None => want.clone(),
+        };
+        drop(checking);
+        let want = &canon;
         let name = convert::derived_name(base, want);
         {
             let mut streams = self.streams.write().unwrap();

@@ -298,6 +298,27 @@ impl Plan {
     }
 }
 
+/// The want that names a conversion: only what the plan actually changes.
+/// Clients whose wants lead to the same changes share one conversion (HLS's
+/// "H.264 + AAC" and a player's "H.264" on an H.265 + AAC camera are the
+/// same work).
+pub fn canonical(plan: &Plan, want: &Want) -> Want {
+    let mut w = Want::default();
+    for s in &plan.steps {
+        match s {
+            Step::Video { to, max_height, .. } => {
+                w.video = vec![*to];
+                w.max_height = *max_height;
+                w.max_kbps = want.max_kbps;
+            }
+            Step::Audio { to, .. } => w.audio = vec![*to],
+            Step::Drop { .. } => w.no_audio = true,
+            Step::Copy => {}
+        }
+    }
+    w
+}
+
 /// What the base stream is like, beyond its tracks: picture height (from
 /// the SPS, when known) and the video bitrate measured lately.
 #[derive(Debug, Clone, Copy, Default)]
@@ -706,6 +727,22 @@ mod tests {
         assert!(matches!(p.steps[0], Step::Drop { .. }));
         let g722 = StreamInfo { tracks: vec![track("audio", Codec::Passthrough, "G722/8000", 8000)] };
         assert!(matches!(plan(&g722, &Want::parse("aac").unwrap(), Measured::default()).steps[0], Step::Drop { .. }));
+    }
+
+    #[test]
+    fn same_work_same_conversion() {
+        let info = StreamInfo {
+            tracks: vec![track("video", Codec::H265, "H265/90000", 90000), track("audio", Codec::Aac, "MPEG4-GENERIC/16000/1", 16000)],
+        };
+        let m = Measured { height: Some(1440), video_kbps: Some(2000) };
+        let hls = Want::parse("h264.aac").unwrap();
+        let player = Want::parse("h264").unwrap();
+        let a = canonical(&plan(&info, &hls, m), &hls);
+        let b = canonical(&plan(&info, &player, m), &player);
+        assert_eq!(a, b);
+        assert_eq!(a.spec(), "h264");
+        let c = Want::parse("h264+h265.720p.opus").unwrap();
+        assert_eq!(canonical(&plan(&info, &c, m), &c).spec(), "h265.720p.opus");
     }
 
     #[test]

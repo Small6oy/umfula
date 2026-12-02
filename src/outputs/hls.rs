@@ -283,6 +283,7 @@ async fn run(hub: &Hub, cfg: &ClientConfig, s: &Session) -> anyhow::Result<()> {
     // HLS here takes H.264 and AAC: anything else comes from a conversion.
     let mut sub = hub
         .subscribe_want(&cfg.stream, &cfg.want(), SocketAddr::from(([127, 0, 0, 1], 0)), &label)
+        .await
         .ok_or_else(|| anyhow::anyhow!("no stream {}", cfg.stream))?;
     let info = match sub.stream.info_now() {
         Some(i) => i,
