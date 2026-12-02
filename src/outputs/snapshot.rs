@@ -1,7 +1,7 @@
 //! Snapshots: one JPEG of a stream, on request (`/snapshot/<stream>.jpg`).
 //!
 //! umfula does not decode video, so each snapshot runs `umfula-snap` (a
-//! small Rust helper that decodes with FFmpeg's libavcodec, see
+//! small all-Rust helper with pure-Rust H.264/H.265 decoders, see
 //! connectors/snap) once: it gets the hub's cached frames since the last key
 //! frame and returns the newest picture.
 //! Nothing runs between requests. A picture is reused for a couple of
