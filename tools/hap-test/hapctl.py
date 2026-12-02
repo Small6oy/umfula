@@ -5,6 +5,7 @@
   hapctl.py dump   <name>            print /accessories as JSON
   hapctl.py get    <name> aid.iid..  read characteristics
   hapctl.py put    <name> aid.iid=value ..
+  hapctl.py events <name> <seconds> aid.iid..   subscribe and print the notifications that arrive
   hapctl.py pairings <name>          list pairings
   hapctl.py unpair <name>            remove our pairing
   hapctl.py record <name> <seconds>  recording (HomeKit Secure Video): switch it on, open a data stream, ask for a
@@ -570,6 +571,12 @@ async def main():
         elif cmd == "record":
             d = await find(c, name, device_id=p.pairing_data.get("AccessoryPairingID"))
             await record(p, int(rest[0]), d.description.address)
+        elif cmd == "events":
+            ids = parse_ids(rest[1:])
+            p.dispatcher_connect(lambda data: print("event:", {f"{k[0]}.{k[1]}": v.get("value") for k, v in data.items()}, flush=True))
+            await p.subscribe(ids)
+            print("subscribed to", rest[1:], flush=True)
+            await asyncio.sleep(int(rest[0]))
         elif cmd == "pairings":
             print(json.dumps(await p.list_pairings(), indent=1))
         elif cmd == "unpair":
