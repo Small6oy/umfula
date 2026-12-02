@@ -430,10 +430,13 @@ fn new_passcode() -> u32 {
 
 /// True once a controller has commissioned the camera: the SDK keeps fabric entries ("f/<index>/...") in its
 /// key-value store.
+/// The Rust connector (rs-matter) keeps its fabrics in "kvs.d/k_0001", written at commissioning.
 fn commissioned(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("kvs"))
-        .map(|s| s.lines().any(|l| l.starts_with("f/") || l.starts_with("f%2F")))
-        .unwrap_or(false)
+    let rs_matter = std::fs::metadata(dir.join("kvs.d").join("k_0001")).is_ok_and(|m| m.len() > 0);
+    rs_matter
+        || std::fs::read_to_string(dir.join("kvs"))
+            .map(|s| s.lines().any(|l| l.starts_with("f/") || l.starts_with("f%2F")))
+            .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -496,6 +499,12 @@ mod tests {
         assert!(!commissioned(&dir));
         std::fs::write(dir.join("kvs"), "[Default]\nf/1/n=AAA\n").unwrap();
         assert!(commissioned(&dir));
+        std::fs::remove_file(dir.join("kvs")).unwrap();
+        std::fs::create_dir_all(dir.join("kvs.d")).unwrap();
+        std::fs::write(dir.join("kvs.d").join("k_0101"), b"x").unwrap();
+        assert!(!commissioned(&dir), "rs-matter before commissioning");
+        std::fs::write(dir.join("kvs.d").join("k_0001"), b"fabrics").unwrap();
+        assert!(commissioned(&dir), "rs-matter after");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
