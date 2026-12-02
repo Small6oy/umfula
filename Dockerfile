@@ -54,7 +54,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         busybox-static file \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /umfula /out/usr/local/bin/umfula
-# Connector programs (HomeKit: rhkd), started only for clients that use them. See connectors/README.md.
+# Connector programs (Matter: chip-camera-app), started only for clients that use them. See connectors/README.md.
 COPY connectors/bin/ /out/usr/local/libexec/umfula/bin/
 COPY --from=snap /umfula-snap /out/usr/local/libexec/umfula/bin/umfula-snap
 COPY --from=conv /umfula-conv /out/usr/local/libexec/umfula/bin/umfula-conv

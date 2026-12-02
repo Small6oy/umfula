@@ -783,9 +783,9 @@ function homekitSection(a) {
   return `<h3>Apple Home</h3><div class="status"><span class="dot ${h.running ? (h.paired ? 'live' : 'checking') : 'closed'}"></span>${esc(h.running ? (h.paired ? 'Paired' : 'Waiting to be paired') : 'Not running')}</div>
     ${!h.paired && h.setup_code ? `<div class="dim" style="margin-top:6px">In the Home app: Add Accessory, then scan this code with the iPhone camera. Or choose More options, pick <b>${esc(a.name)}</b> and type the number.</div>
     <div style="display:flex;gap:14px;align-items:center;margin-top:8px"><img src="/api/clients/${encodeURIComponent(a.id)}/qr.svg" width="132" height="132" alt="HomeKit setup QR code for ${esc(a.name)}" style="border-radius:8px;background:#fff;flex:none">${code}</div>` : ''}
-    <dl style="margin-top:8px">${a.sub ? `<dt>Live view, small</dt><dd><button class="rowbtn" data-sel="stream" data-id="${esc(a.sub)}">${esc(a.sub)}</button></dd>` : ''}<dt>Process</dt><dd>${h.running ? 'rhkd, pid ' + esc(h.pid) + (h.port ? ', HomeKit port ' + esc(h.port) : '') : 'stopped'}${h.restarts ? ' · restarted ' + esc(h.restarts) + '×' : ''}</dd>
+    <dl style="margin-top:8px">${a.sub ? `<dt>Live view, small</dt><dd><button class="rowbtn" data-sel="stream" data-id="${esc(a.sub)}">${esc(a.sub)}</button></dd>` : ''}<dt>HomeKit port</dt><dd>${h.running ? esc(h.port || '') : 'not listening'}</dd>
     ${h.last_error ? `<dt>Last error</dt><dd class="err" style="margin:0">${esc(h.last_error)}</dd>` : ''}${h.paired && h.setup_code ? `<dt>Setup code</dt><dd><code>${esc(h.setup_code)}</code></dd>` : ''}</dl>
-    <div class="dim" style="font-size:12px;margin-top:6px">Video is passed through as the camera sends it (H.264 only, no sound yet). Removing this client also removes its pairing.</div>`;
+    <div class="dim" style="font-size:12px;margin-top:6px">Video goes out as the camera sends it when that is H.264 (converted otherwise); sound is converted to Opus for live view. Recording uses the main stream, and keeps it open while recording is on in Home. Removing this client also removes its pairing.</div>`;
 }
 function rtcState(w) {
   const n = (w.viewers || []).length;

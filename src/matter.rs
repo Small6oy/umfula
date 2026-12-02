@@ -2,7 +2,7 @@
 //!
 //! The process is the Matter SDK's camera example (connectedhomeip `examples/camera-app/linux`) with umfula's
 //! changes (`connectors/matter/`): instead of capturing and encoding, it reads the camera's own H.264 from
-//! umfula's media socket (`media.rs`, the protocol rhkd uses) and serves it to Matter controllers over WebRTC.
+//! umfula's media socket (`media.rs`) and serves it to Matter controllers over WebRTC.
 //! The SDK advertises itself on the network (its own minimal mDNS), so umfula only starts and watches it.
 //!
 //! Resource rule: nothing here runs until a Matter client is added. Each added client gets its own process,
@@ -249,7 +249,7 @@ impl Matter {
             allowed.push(sub.clone());
             rings.push_str(&format!(",sub={sub}"));
         }
-        let media = tokio::spawn(crate::media::serve(listener, self.hub.clone(), allowed, label.to_string(), self.snapshots.clone(), c.want(), None));
+        let media = tokio::spawn(crate::media::serve(listener, self.hub.clone(), allowed, label.to_string(), self.snapshots.clone(), c.want()));
         let _media = AbortOnDrop(media);
 
         let mut child = Command::new(self.bin_dir.join(BINARY))

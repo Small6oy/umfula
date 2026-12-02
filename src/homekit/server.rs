@@ -42,21 +42,15 @@ pub struct Characteristic {
     pub perms: &'static [&'static str],
     /// (min, max, step) for numbers.
     pub range: Option<(i64, i64, i64)>,
-    pub unit: Option<&'static str>,
 }
 
 impl Characteristic {
     pub const fn new(iid: u64, ty: &'static str, format: &'static str, perms: &'static [&'static str]) -> Self {
-        Self { iid, ty, format, perms, range: None, unit: None }
+        Self { iid, ty, format, perms, range: None }
     }
 
     pub const fn range(mut self, min: i64, max: i64, step: i64) -> Self {
         self.range = Some((min, max, step));
-        self
-    }
-
-    pub const fn unit(mut self, unit: &'static str) -> Self {
-        self.unit = Some(unit);
         self
     }
 
@@ -79,9 +73,7 @@ pub struct Ctx<'a> {
     pub session: u64,
     /// The key material of this connection (the data stream derives its keys from it).
     pub shared: &'a [u8; 32],
-    pub peer: SocketAddr,
     pub local: SocketAddr,
-    pub admin: bool,
 }
 
 pub type Picture<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>>;
@@ -178,9 +170,6 @@ impl Server {
                             v["minValue"] = json!(min);
                             v["maxValue"] = json!(max);
                             v["minStep"] = json!(step);
-                        }
-                        if let Some(u) = c.unit {
-                            v["unit"] = json!(u);
                         }
                         v
                     })
@@ -380,12 +369,10 @@ impl Connection {
                     if iids.is_empty() || self.verified.is_none() {
                         continue;
                     }
-                    let ctx = self.ctx();
-                    let list: Vec<Value> = iids
-                        .iter()
-                        .filter_map(|iid| Some(json!({ "aid": AID, "iid": iid, "value": self.server.accessory.read(*iid, &ctx).ok()? })))
-                        .collect();
-                    drop(ctx);
+                    let list: Vec<Value> = {
+                        let ctx = self.ctx();
+                        iids.iter().filter_map(|iid| Some(json!({ "aid": AID, "iid": iid, "value": self.server.accessory.read(*iid, &ctx).ok()? }))).collect()
+                    };
                     let msg = Response::json("200 OK", &json!({ "characteristics": list })).bytes("EVENT/1.0");
                     if let Err(e) = self.send(msg).await {
                         return format!("write: {e}");
@@ -403,13 +390,7 @@ impl Connection {
     fn ctx(&self) -> Ctx<'_> {
         static NONE: [u8; 32] = [0; 32];
         let v = self.verified.as_ref();
-        Ctx {
-            session: self.session,
-            shared: v.map(|v| &v.shared).unwrap_or(&NONE),
-            peer: self.peer,
-            local: self.local,
-            admin: v.is_some_and(|v| v.controller.admin),
-        }
+        Ctx { session: self.session, shared: v.map(|v| &v.shared).unwrap_or(&NONE), local: self.local }
     }
 
     async fn handle(&mut self, req: Request) -> (Response, Option<Verified>) {
@@ -535,9 +516,6 @@ impl Connection {
                             v["minValue"] = json!(min);
                             v["maxValue"] = json!(max);
                             v["minStep"] = json!(step);
-                        }
-                        if let Some(u) = c.unit {
-                            v["unit"] = json!(u);
                         }
                     }
                     if perms {

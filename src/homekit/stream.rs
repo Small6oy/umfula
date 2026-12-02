@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use tokio::net::UdpSocket;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info};
@@ -25,6 +26,9 @@ const REFUSED_END: Duration = Duration::from_secs(1);
 /// ...but not in the first seconds, while the controller may still be opening its port.
 const PROBATION: Duration = Duration::from_secs(10);
 const SR_INTERVAL: Duration = Duration::from_secs(1);
+/// Pacing of a frame's packets: a pause after every so many.
+const PACE_PACKETS: usize = 4;
+const PACE_PAUSE: Duration = Duration::from_millis(2);
 
 pub struct Params {
     pub stream: String,
@@ -39,8 +43,23 @@ pub struct Params {
     pub video_ssrc: u32,
     pub payload_type: u8,
     pub mtu: u16,
-    /// Bound so the controller has a port to send audio reports to; no audio is sent yet.
     pub audio_sock: std::net::UdpSocket,
+    /// Sound, when the controller asked for Opus and the stream can give it.
+    pub audio: Option<AudioParams>,
+    /// The microphone is muted in Home: no sound is sent.
+    pub muted: Arc<AtomicBool>,
+}
+
+pub struct AudioParams {
+    pub dst: SocketAddr,
+    pub key: [u8; 16],
+    pub salt: [u8; 14],
+    pub ssrc: u32,
+    pub payload_type: u8,
+    /// How much sound the controller wants per packet, in ms.
+    pub packet_ms: u8,
+    /// HomeKit counts Opus RTP time at the negotiated sample rate (16 kHz), not Opus's usual 48 kHz.
+    pub clock_hz: u32,
 }
 
 /// A running live view. Dropping it stops it.
@@ -48,7 +67,6 @@ pub struct Stream {
     task: tokio::task::JoinHandle<()>,
     finished: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
-    pub name: String,
 }
 
 impl Stream {
@@ -57,7 +75,6 @@ impl Stream {
         p.audio_sock.set_nonblocking(true)?;
         let finished = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
-        let name = p.stream.clone();
         let (f, pa) = (finished.clone(), paused.clone());
         let task = tokio::spawn(async move {
             let label = p.label.clone();
@@ -65,7 +82,7 @@ impl Stream {
             info!(client = %label, "HomeKit live view ended: {why}");
             f.store(true, Ordering::Relaxed);
         });
-        Ok(Stream { task, finished, paused, name })
+        Ok(Stream { task, finished, paused })
     }
 
     /// True when it ended by itself (the controller went away, the stream ended).
@@ -195,6 +212,88 @@ pub fn sender_report(ssrc: u32, rtp_ts: u32, packets: u32, octets: u32, now: Sys
     p
 }
 
+/// Samples (at 48 kHz) in one Opus frame, from its first byte (RFC 6716, 3.1).
+pub fn opus_frame_samples(toc: u8) -> u32 {
+    let config = toc >> 3;
+    match config {
+        0..=11 => [480, 960, 1920, 2880][(config & 3) as usize],
+        12..=15 => [480, 960][(config & 1) as usize],
+        _ => [120, 240, 480, 960][(config & 3) as usize],
+    }
+}
+
+/// Several Opus frames of one kind as a single packet (RFC 6716, 3.2: one
+/// frame as it is, more with "code 3" and each length but the last).
+pub fn pack_opus(frames: &[Bytes]) -> Option<Vec<u8>> {
+    let first = frames.first()?;
+    if frames.len() == 1 {
+        return Some(first.to_vec());
+    }
+    // Only plain single-frame packets can be joined.
+    if frames.iter().any(|f| f.is_empty() || f[0] & 3 != 0 || f[0] & 0xFC != first[0] & 0xFC) || frames.len() > 48 {
+        return None;
+    }
+    let mut out = vec![first[0] & 0xFC | 3, 0x80 | frames.len() as u8];
+    for f in &frames[..frames.len() - 1] {
+        let l = f.len() - 1;
+        if l < 252 {
+            out.push(l as u8);
+        } else {
+            out.extend([(252 + ((l - 252) & 3)) as u8, ((l - 252) >> 2) as u8]);
+        }
+    }
+    for f in frames {
+        out.extend(&f[1..]);
+    }
+    Some(out)
+}
+
+/// The sound side of a live view.
+struct AudioOut {
+    track: usize,
+    srtp: Srtp,
+    p: AudioParams,
+    seq: u16,
+    next_ts: u32,
+    packets: u32,
+    octets: u32,
+    /// Frames waiting to fill a packet, and how many samples (48 kHz) they hold.
+    pending: Vec<Bytes>,
+    pending_samples: u32,
+    last_sent: Option<Instant>,
+}
+
+impl AudioOut {
+    /// Takes one Opus frame; returns a packet once enough sound for one is there.
+    fn push(&mut self, frame: &Bytes) -> Option<Vec<u8>> {
+        if frame.is_empty() {
+            return None;
+        }
+        self.pending_samples += opus_frame_samples(frame[0]);
+        self.pending.push(frame.clone());
+        if self.pending_samples < self.p.packet_ms.max(20) as u32 * 48 {
+            return None;
+        }
+        let frames = std::mem::take(&mut self.pending);
+        let samples = std::mem::take(&mut self.pending_samples);
+        let payload = pack_opus(&frames)?;
+        let mut pkt = Vec::with_capacity(12 + payload.len() + srtp::TAG);
+        pkt.extend([0x80, self.p.payload_type & 0x7F]);
+        pkt.extend(self.seq.to_be_bytes());
+        pkt.extend(self.next_ts.to_be_bytes());
+        pkt.extend(self.p.ssrc.to_be_bytes());
+        pkt.extend(&payload);
+        self.seq = self.seq.wrapping_add(1);
+        // Each packet follows the last by exactly the sound it carries.
+        self.next_ts = self.next_ts.wrapping_add((samples as u64 * self.p.clock_hz as u64 / 48_000) as u32);
+        self.packets = self.packets.wrapping_add(1);
+        self.octets = self.octets.wrapping_add(payload.len() as u32);
+        self.last_sent = Some(Instant::now());
+        self.srtp.protect_rtp(&mut pkt);
+        Some(pkt)
+    }
+}
+
 fn refused(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::ConnectionRefused
 }
@@ -220,7 +319,27 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>) -> String {
     if t.codec != Codec::H264 {
         return format!("{} is not H.264 and was not converted", p.stream);
     }
-    info!(client = %p.label, stream = %sub.stream.name, to = %p.video_dst, "HomeKit live view started");
+    // Sound: the stream's Opus track, when the controller asked for Opus.
+    let opus = info.tracks.iter().position(|t| !t.is_video() && t.rtpmap.as_deref().is_some_and(|r| r.to_ascii_lowercase().starts_with("opus/")));
+    let mut sound = match (p.audio, opus) {
+        (Some(a), Some(track)) => match audio.connect(a.dst).await {
+            Ok(()) => Some(AudioOut {
+                track,
+                srtp: Srtp::new(&a.key, &a.salt),
+                p: a,
+                seq: rand::random(),
+                next_ts: rand::random(),
+                packets: 0,
+                octets: 0,
+                pending: Vec::new(),
+                pending_samples: 0,
+                last_sent: None,
+            }),
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    info!(client = %p.label, stream = %sub.stream.name, to = %p.video_dst, sound = sound.is_some(), "HomeKit live view started");
     let mut srtp = Srtp::new(&p.video_key, &p.video_salt);
     let mut pk = Packetizer::new(p.payload_type, p.video_ssrc, rand::random(), p.mtu);
     if let Some((sps, pps)) = t.fmtp.as_deref().and_then(crate::h264::parameter_sets_from_fmtp) {
@@ -283,6 +402,12 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>) -> String {
                             refused_since.get_or_insert_with(Instant::now);
                         }
                     }
+                    if let Some(a) = sound.as_mut() && let Some(at) = a.last_sent {
+                        let now_ts = a.next_ts.wrapping_add((at.elapsed().as_micros() as u64 * a.p.clock_hz as u64 / 1_000_000) as u32);
+                        let mut sr = sender_report(a.p.ssrc, now_ts, a.packets, a.octets, SystemTime::now());
+                        a.srtp.protect_rtcp(&mut sr);
+                        let _ = audio.send(&sr).await;
+                    }
                     None
                 }
                 _ = sub.info.changed() => return "the stream changed its format".into(),
@@ -290,6 +415,19 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>) -> String {
         };
         let Some(item) = item else { continue };
         let Item::Frame { track: tr, timestamp, key, data } = &*item else { continue };
+        if let Some(a) = sound.as_mut() && *tr == a.track {
+            // Sound starts with the picture, and stops while muted or paused.
+            if need_key || paused.load(Ordering::Relaxed) || p.muted.load(Ordering::Relaxed) {
+                a.pending.clear();
+                a.pending_samples = 0;
+                continue;
+            }
+            if let Some(pkt) = a.push(data) {
+                sub.client.bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+                let _ = audio.send(&pkt).await;
+            }
+            continue;
+        }
         if *tr != track {
             continue;
         }
@@ -307,7 +445,13 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>) -> String {
         last_frame = Some((ts, Instant::now()));
         sub.client.frames.fetch_add(1, Ordering::Relaxed);
         sub.client.playing.store(true, Ordering::Relaxed);
-        for mut pkt in packets {
+        for (n, mut pkt) in packets.into_iter().enumerate() {
+            // A key frame is hundreds of packets, and the start of a view sends the cached pictures
+            // on top: sent in one go they overrun Wi-Fi and receive buffers. A short pause every
+            // few packets keeps it to about 20 Mbit/s.
+            if n % PACE_PACKETS == PACE_PACKETS - 1 {
+                tokio::time::sleep(PACE_PAUSE).await;
+            }
             srtp.protect_rtp(&mut pkt);
             sub.client.bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
             match video.send(&pkt).await {
@@ -354,6 +498,35 @@ mod tests {
         assert_eq!(out[0][12..], sps);
         // An ordinary frame does not.
         assert_eq!(pk.frame(&[&[0x41, 1, 2]], 27000).len(), 1);
+    }
+
+    #[test]
+    fn opus_frames_are_measured_and_joined() {
+        // SILK wideband 20 ms (config 9), CELT fullband 20 ms (config 31), CELT 10 ms (config 30).
+        assert_eq!(opus_frame_samples(9 << 3), 960);
+        assert_eq!(opus_frame_samples(31 << 3), 960);
+        assert_eq!(opus_frame_samples(30 << 3), 480);
+        let toc = 31 << 3;
+        let (a, b) = (Bytes::from(vec![toc, 1, 2, 3]), Bytes::from(vec![toc, 4, 5]));
+        assert_eq!(pack_opus(std::slice::from_ref(&a)).unwrap(), a.to_vec());
+        // Code 3, variable sizes, two frames; the first frame's length (3); then both bodies.
+        assert_eq!(pack_opus(&[a.clone(), b]).unwrap(), vec![toc | 3, 0x82, 3, 1, 2, 3, 4, 5]);
+        let long = Bytes::from(std::iter::once(toc).chain(std::iter::repeat_n(7, 300)).collect::<Vec<u8>>());
+        let joined = pack_opus(&[long, a.clone()]).unwrap();
+        assert_eq!(&joined[..4], &[toc | 3, 0x82, 252, 12], "300 = 252 + 0 + 4 * 12");
+        assert!(pack_opus(&[a, Bytes::from(vec![9 << 3, 1])]).is_none(), "different kinds do not join");
+    }
+
+    #[test]
+    fn sound_packets_follow_each_other_by_their_length() {
+        let p = AudioParams { dst: "127.0.0.1:9".parse().unwrap(), key: [1; 16], salt: [2; 14], ssrc: 7, payload_type: 110, packet_ms: 40, clock_hz: 16_000 };
+        let mut a = AudioOut { track: 1, srtp: Srtp::new(&p.key, &p.salt), p, seq: 100, next_ts: 5000, packets: 0, octets: 0, pending: Vec::new(), pending_samples: 0, last_sent: None };
+        let frame = Bytes::from(vec![31 << 3, 9, 9]);
+        assert!(a.push(&frame).is_none(), "20 ms is half a packet");
+        let pkt = a.push(&frame).expect("40 ms fill one");
+        assert_eq!(&pkt[..12], &[0x80, 110, 0, 100, 0, 0, 0x13, 0x88, 0, 0, 0, 7]);
+        assert_eq!(a.next_ts, 5000 + 640, "40 ms at 16 kHz");
+        assert_eq!(a.seq, 101);
     }
 
     #[test]

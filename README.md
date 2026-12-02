@@ -158,13 +158,13 @@ Whatever connects shows on the map by itself, by address and program, for as lon
 | Output | State |
 |---|---|
 | RTSP | Available. Gives the play URL; served by the built-in RTSP server. |
-| Apple HomeKit | Available. The stream becomes a camera in Apple Home: the page shows a setup code to enter in the Home app. Live view only for now: video passes through as the camera sends it (H.264; no sound, no re-encoding). Optionally a smaller stream of the same camera for phones and remote viewing. |
+| Apple HomeKit | Available. The stream becomes a camera in Apple Home: the page shows a setup code to enter in the Home app. Live view with sound, snapshots, a motion sensor and recordings (HomeKit Secure Video). Video passes through as the camera sends it when that is H.264 and is converted otherwise; sound is converted to Opus for live view, and recordings carry the camera's AAC sound when it is 16 kHz mono. Optionally a smaller stream of the same camera for phones and remote viewing. |
 | WebRTC (browser) | Available. A live view page (`/play/<id>`) for any browser, and a WHEP endpoint (`/whep/<id>`, RFC 9725) for WHEP players. Video as the camera sends it (H.264 everywhere; H.265 where the browser can decode it); sound only when the camera sends G.711 or Opus. |
 | HLS (browser, iPhone, TV) | Available. A player page (`/hls/<id>`) and a Low-Latency HLS playlist (`/hls/<id>/index.m3u8`) over plain HTTP, for Safari, Apple TV, VLC, hls.js or any HLS player, and for browsers that cannot get UDP through to umfula. H.265 unless the client (or the `@h264` link) asks for H.264; AAC sound. A camera that sends the other codec is converted. |
 | ONVIF camera | Available. The stream becomes an ONVIF Profile S camera with its own port and login, found by ONVIF discovery: for NVRs that add cameras over ONVIF (UniFi Protect, Home Assistant, Synology, Blue Iris). Optionally a smaller stream as the second profile. |
 | Matter | Available. The stream becomes a Matter 1.5 camera: the page shows a QR code and a manual pairing code. Live view over WebRTC with sound, and snapshots; video passes through as the camera sends it (H.264), sound is the camera's audio as Opus (umfula converts AAC while someone watches). Controllers: Home Assistant 2026.11+ (with the matter.js Matter Server), SmartThings; Apple, Google and Alexa have no Matter camera support yet. |
 
-**An output costs nothing until a client uses it.** RTSP starts nothing extra. Each HomeKit client runs its own [rhkd](https://github.com/Small6oy/thingino-homekit) process (about 3 MB of memory, no CPU while idle), started when the client is added and stopped when it is removed; with no HomeKit client there is no process, no open port and no mDNS responder. rhkd reads video over a Unix socket in the data folder, and only while Home is watching.
+**An output costs nothing until a client uses it.** RTSP starts nothing extra. HomeKit runs inside umfula (`src/homekit`, Rust): each HomeKit client is one listening port and its pairing in `data_dir/clients/<id>/`, opened when the client is added and closed when it is removed; with no HomeKit client there is no open port and no mDNS responder. Video is read only while Home is watching, with one exception: while recording (HomeKit Secure Video) is switched on in Home, the client's main stream is kept open so a recording can start a few seconds before the motion.
 
 Each Matter client runs its own Matter SDK camera program (`chip-camera-app`, built from `connectors/matter/`; about 9 MB), with its own Matter port from 5560 up and its state in `data_dir/clients/<id>/`. Removing the client removes the camera from every controller. It uses the SDK's test vendor ID and certificates: the controller has to accept development devices (the Matter Server's `--enable-test-net-dcl`).
 
@@ -203,7 +203,8 @@ HomeKit details:
 
 - Each HomeKit client keeps its pairing in `data_dir/clients/<id>/`. Removing the client deletes it; add it again and pair again.
 - umfula advertises the camera on the network itself (mDNS), so HomeKit needs host networking in Docker, like camera discovery.
-- The image needs the connector programs in `connectors/bin/` at build time (see `connectors/README.md`); without them the page shows HomeKit as not installed.
+- HomeKit is part of umfula itself (`src/homekit`, Rust); nothing extra is needed in the image. Live sound needs the conversion helper (`umfula-conv`, in the image by default).
+- **Recording** (HomeKit Secure Video) is switched on in the Home app. While it is on, umfula keeps the client's main stream open and holds its last seconds in memory, so a recording can start before the motion that caused it.
 - **Motion** (the motion sensor, Person/Vehicle/Animal sensors and HKSV recording) comes from what already detects objects, not from umfula looking at the pictures. Set `[motion]` in the config: `mqtt` for cameras that publish their detections (Thingino cameras with camdet-pub, `thingino/<camera>/detections`), `frigate` for Frigate's tracked objects. Each stream's **Motion** section picks the source: automatic (the camera when it publishes, else Frigate), the camera, Frigate, or off, with another camera name if it differs from the stream's. Only moving objects count: a parked car is not motion. Nothing connects until a HomeKit client asks, and the connections close a minute after the last one stops. While umfula listens to a camera it keeps `thingino/<camera>/consumer/umfula` = `online` (retained, `offline` as its MQTT will), so the camera publishes only while someone uses it.
 
 ## Editing sources and clients
@@ -285,7 +286,6 @@ umfula is a restreamer, not an NVR: it will not record or keep footage. Point an
 
 1. Server-side authentication: a login for RTSP (and RTSPS), to come with moving the cameras onto their own network.
 2. UDP towards clients.
-3. Snapshots for HomeKit (rhkd fetching `/snapshot/`).
 
 ## How it is built
 

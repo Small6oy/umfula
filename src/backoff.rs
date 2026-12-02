@@ -1,4 +1,4 @@
-//! Restart delay for the connector programs (rhkd, chip-camera-app): it
+//! Restart delay for the connector programs (chip-camera-app): it
 //! doubles while a program keeps failing and starts over once a run has
 //! lasted a while, so one exit after a long healthy run is restarted quickly
 //! instead of waiting the delay a crash loop days ago left behind.
