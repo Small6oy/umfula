@@ -40,6 +40,9 @@ pub struct Saved {
     /// (a restreamer): stream name -> camera instance name.
     #[serde(default)]
     pub links: BTreeMap<String, String>,
+    /// Motion source per stream (`motion::Choice::spec`); missing = auto.
+    #[serde(default)]
+    pub motion: BTreeMap<String, String>,
 }
 
 /// 0.3 and 0.4 saved `replaced` as a list of names (same name on both sides).

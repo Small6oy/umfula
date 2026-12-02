@@ -4,6 +4,9 @@
 //! protocol is the one `umfula_ring.c` in rhkd speaks:
 //!
 //! - connector: `OPEN <stream>\n`, umfula answers INFO (or END);
+//! - connector, on a connection of its own: `MOTION\n`; umfula answers one
+//!   line, rvd's `ivs-status` reply for the client's main stream (see
+//!   `motion.rs`), or an empty line when it has no motion source;
 //! - connector: `PLAY\n` / `STOP\n` start and stop frames;
 //! - connector: `SNAP <width> <quality>\n` asks for one JPEG of the stream
 //!   now (width 0 = the camera's size, quality 1-100); umfula answers
@@ -46,15 +49,17 @@ pub async fn serve(
     label: String,
     snapshots: Option<Arc<Snapshots>>,
     want: crate::convert::Want,
+    motion: Option<Arc<crate::motion::Motion>>,
 ) {
     loop {
         let Ok((conn, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
-        let (hub, allowed, label, snapshots, want) = (hub.clone(), allowed.clone(), label.clone(), snapshots.clone(), want.clone());
+        let (hub, allowed, label, snapshots, want, motion) =
+            (hub.clone(), allowed.clone(), label.clone(), snapshots.clone(), want.clone(), motion.clone());
         tokio::spawn(async move {
-            if let Err(e) = handle(conn, &hub, &allowed, &label, snapshots.as_deref(), &want).await {
+            if let Err(e) = handle(conn, &hub, &allowed, &label, snapshots.as_deref(), &want, motion.as_deref()).await {
                 debug!(client = %label, "media connection ended: {e}");
             }
         });
@@ -103,10 +108,18 @@ async fn handle(
     label: &str,
     snapshots: Option<&Snapshots>,
     want: &crate::convert::Want,
+    motion: Option<&crate::motion::Motion>,
 ) -> std::io::Result<()> {
     let (rd, mut wr) = conn.into_split();
     let mut lines = BufReader::new(rd).lines();
     let Some(first) = lines.next_line().await? else { return Ok(()) };
+    if first.trim() == "MOTION" {
+        let reply = match (motion, allowed.first()) {
+            (Some(m), Some(stream)) => m.query(stream).map(|r| r.line()).unwrap_or_default(),
+            _ => String::new(),
+        };
+        return wr.write_all(format!("{reply}\n").as_bytes()).await;
+    }
     let Some(name) = first.strip_prefix("OPEN ").map(str::trim) else {
         return send(&mut wr, END, 0, 0, b"expected OPEN").await;
     };

@@ -41,6 +41,8 @@ pub struct App {
     pub saved: Arc<tokio::sync::Mutex<Saved>>,
     /// WebRTC and ONVIF routes (need data_dir, like every added client).
     pub outputs: Option<Arc<crate::outputs::Outputs>>,
+    /// Motion for HomeKit (camera detections or Frigate).
+    pub motion: Arc<crate::motion::Motion>,
 }
 
 /// How long sources are watched side by side to see whether they are the same.
@@ -68,6 +70,7 @@ pub async fn serve(listen: String, app: App) -> anyhow::Result<()> {
         .route("/api/sources", post(add_source))
         .route("/api/labels", post(set_label))
         .route("/api/client-format", post(set_client_format))
+        .route("/api/motion", post(set_motion))
 
         .route("/api/clients", post(add_client))
         .route("/api/clients/{id}/qr.svg", get(client_qr))
@@ -207,6 +210,7 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
                 "client_list": clients,
                 "tracks": snap.tracks,
                 "conversions": conversions,
+                "motion": app.motion.status(&s.name),
                 "video_kbps": s.video_kbps.load(Ordering::Relaxed),
                 "height": s.height.load(Ordering::Relaxed),
                 "frames": s.frames.load(Ordering::Relaxed),
@@ -263,6 +267,7 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
         "client_labels": client_labels,
         "client_formats": client_formats,
         "converter": crate::converter::available(),
+        "motion_sources": app.motion.configured(),
         "streams": list,
         "cameras": cameras,
         "outputs": app.clients.outputs_json(),
@@ -951,6 +956,37 @@ async fn set_client_format(State(app): State<App>, Json(req): Json<ClientFormatR
     let kicked = app.hub.kick(|c| c.peer.ip().to_string() == ip && c.user_agent == ua && c.tag.get().is_none());
     Json(json!({ "client": req.client, "format": (!want.is_any()).then(|| want.spec()), "wants": want.describe(), "reconnecting": kicked }))
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct MotionRequest {
+    stream: String,
+    /// auto, camera, frigate, off, `camera:<name>` or `frigate:<name>`.
+    #[serde(default)]
+    source: String,
+}
+
+async fn set_motion(State(app): State<App>, Json(req): Json<MotionRequest>) -> Response {
+    let Some(dir) = app.data_dir.clone() else {
+        return error(StatusCode::CONFLICT, "editing is off: set data_dir in the config file");
+    };
+    if !app.hub.contains(&req.stream) {
+        return error(StatusCode::NOT_FOUND, "no such stream");
+    }
+    let choice = match crate::motion::Choice::parse(&req.source) {
+        Ok(c) => c,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    let mut saved = app.saved.lock().await;
+    match app.motion.set_choice(&req.stream, choice) {
+        Some(spec) => saved.motion.insert(req.stream.clone(), spec),
+        None => saved.motion.remove(&req.stream),
+    };
+    saved.streams = app.hub.adopted();
+    if let Err(e) = store::save(&dir, &saved) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, format!("not saved: {e:#}"));
+    }
+    Json(json!({ "stream": req.stream, "motion": app.motion.status(&req.stream) })).into_response()
 }
 
 async fn set_label(State(app): State<App>, Json(req): Json<LabelRequest>) -> Response {

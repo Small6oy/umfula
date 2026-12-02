@@ -49,10 +49,11 @@ pub struct HomeKit {
     bin_dir: PathBuf,
     running: Mutex<HashMap<String, Running>>,
     mdns: OnceLock<Option<ServiceDaemon>>,
+    motion: Arc<crate::motion::Motion>,
 }
 
 impl HomeKit {
-    pub fn new(hub: Arc<Hub>, data_dir: Option<PathBuf>) -> Arc<Self> {
+    pub fn new(hub: Arc<Hub>, data_dir: Option<PathBuf>, motion: Arc<crate::motion::Motion>) -> Arc<Self> {
         let bin_dir = std::env::var_os("UMFULA_CONNECTORS")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/usr/local/libexec/umfula/bin"));
@@ -62,6 +63,7 @@ impl HomeKit {
             bin_dir,
             running: Mutex::new(HashMap::new()),
             mdns: OnceLock::new(),
+            motion,
         })
     }
 
@@ -240,7 +242,18 @@ impl HomeKit {
             allowed.push(sub.clone());
             rings.push_str(&format!(",sub={sub}"));
         }
-        let media = tokio::spawn(crate::media::serve(listener, self.hub.clone(), allowed, label.to_string(), None, c.want()));
+        let media = tokio::spawn(crate::media::serve(
+            listener,
+            self.hub.clone(),
+            allowed,
+            label.to_string(),
+            None,
+            c.want(),
+            Some(self.motion.clone()),
+        ));
+        // rhkd's class sensors (one per motion class); motion itself comes over the media socket.
+        let conf = dir.join("raptor.conf");
+        std::fs::write(&conf, crate::motion::raptor_conf()).with_context(|| format!("writing {}", conf.display()))?;
         let _media = AbortOnDrop(media);
 
         let mut child = Command::new(self.bin_dir.join("rhkd"))
@@ -251,6 +264,7 @@ impl HomeKit {
             .env("RHKD_LOG_LEVEL", std::env::var("UMFULA_HOMEKIT_LOG").unwrap_or_else(|_| "2".into()))
             .env("UMFULA_SOCK", &sock)
             .env("UMFULA_RINGS", rings)
+            .env("RHKD_RAPTOR_CONF", &conf)
             .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
