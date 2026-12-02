@@ -376,6 +376,7 @@ impl Conn {
         let mut sub = self
             .hub
             .subscribe_want(&base, &want, self.peer, user_agent)
+            .await
             .ok_or((404, "Not Found"))?;
         self.asked = Some(name.to_string());
         if let Some(tag) = tag {
