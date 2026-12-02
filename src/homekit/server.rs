@@ -73,6 +73,7 @@ pub struct Ctx<'a> {
     pub session: u64,
     /// The key material of this connection (the data stream derives its keys from it).
     pub shared: &'a [u8; 32],
+    pub peer: SocketAddr,
     pub local: SocketAddr,
 }
 
@@ -390,7 +391,7 @@ impl Connection {
     fn ctx(&self) -> Ctx<'_> {
         static NONE: [u8; 32] = [0; 32];
         let v = self.verified.as_ref();
-        Ctx { session: self.session, shared: v.map(|v| &v.shared).unwrap_or(&NONE), local: self.local }
+        Ctx { session: self.session, shared: v.map(|v| &v.shared).unwrap_or(&NONE), peer: self.peer, local: self.local }
     }
 
     async fn handle(&mut self, req: Request) -> (Response, Option<Verified>) {

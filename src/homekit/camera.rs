@@ -212,6 +212,8 @@ pub struct Camera {
     events: broadcast::Sender<Event>,
     snapshots: Option<Arc<Snapshots>>,
     state: Mutex<State>,
+    /// A controller is paired (kept here so the motion loop need not look at the store).
+    paired: std::sync::atomic::AtomicBool,
     /// Set once the data stream (recording) part exists.
     pub data_stream: Option<Arc<super::hds::DataStreams>>,
 }
@@ -234,8 +236,14 @@ impl Camera {
         let state = State { slots: [slot(), slot()], mic_muted: Arc::default(), opmode, recording, motion: None, classes: [false; CLASSES.len()] };
         Arc::new_cyclic(|me: &std::sync::Weak<Camera>| {
             let data_stream = Some(super::hds::DataStreams::new(me.clone(), format!("HomeKit: {}", cfg.name)));
-            Self { hub, cfg, store, events, snapshots, state: Mutex::new(state), data_stream }
+            let paired = std::sync::atomic::AtomicBool::new(store.is_paired());
+            Self { hub, cfg, store, events, snapshots, state: Mutex::new(state), paired, data_stream }
         })
+    }
+
+    /// The accessory was paired or unpaired.
+    pub fn set_paired(&self, paired: bool) {
+        self.paired.store(paired, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn raise(&self, iid: u64, except: Option<u64>) {
@@ -316,8 +324,8 @@ impl Camera {
 
     fn end_slot(&self, st: &mut State, i: usize, why: &str) {
         let slot = &mut st.slots[i];
-        if slot.stream.take().is_some() {
-            info!(client = %self.cfg.name, "HomeKit live view {i} ended ({why})");
+        if let Some(s) = slot.stream.take() {
+            info!(client = %self.cfg.name, "HomeKit live view {i} ended ({why}), {} video packets sent", s.packets());
         }
         slot.pending = None;
         slot.session = None;
@@ -406,14 +414,20 @@ impl Camera {
         w.put(1, &sid).u8(2, SETUP_OK).put(3, &a.0).put(4, &vs.0).put(5, &aus.0).u32(6, video_ssrc).u32(7, audio_ssrc);
         let slot = &mut st.slots[i];
         slot.setup_response = w.done();
+        // A link-local IPv6 address only means something on one network interface: the one the
+        // controller's own connection came in on.
+        let scoped = |port: u16| match (ip, ctx.peer) {
+            (IpAddr::V6(v6), SocketAddr::V6(peer)) if v6.is_unicast_link_local() => SocketAddr::V6(std::net::SocketAddrV6::new(v6, port, 0, peer.scope_id())),
+            _ => SocketAddr::new(ip, port),
+        };
         slot.pending = Some(Pending {
             video_sock,
             audio_sock,
-            video_dst: SocketAddr::new(ip, vport),
+            video_dst: scoped(vport),
             video_key: key,
             video_salt: salt,
             video_ssrc,
-            audio_dst: SocketAddr::new(ip, aport),
+            audio_dst: scoped(aport),
             audio_key,
             audio_salt,
             audio_ssrc,
@@ -883,7 +897,7 @@ pub async fn follow_motion(cam: Arc<Camera>, motion: Arc<Motion>) {
     loop {
         tick.tick().await;
         // Nobody to tell: do not wake the motion source.
-        if !cam.store.is_paired() {
+        if !cam.paired.load(std::sync::atomic::Ordering::Relaxed) {
             continue;
         }
         let reply = motion.query(&cam.cfg.stream);

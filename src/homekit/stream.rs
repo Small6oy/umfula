@@ -67,6 +67,7 @@ pub struct Stream {
     task: tokio::task::JoinHandle<()>,
     finished: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    sent: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Stream {
@@ -75,19 +76,25 @@ impl Stream {
         p.audio_sock.set_nonblocking(true)?;
         let finished = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
-        let (f, pa) = (finished.clone(), paused.clone());
+        let sent = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (f, pa, se) = (finished.clone(), paused.clone(), sent.clone());
         let task = tokio::spawn(async move {
             let label = p.label.clone();
-            let why = run(hub, p, pa).await;
+            let why = run(hub, p, pa, se).await;
             info!(client = %label, "HomeKit live view ended: {why}");
             f.store(true, Ordering::Relaxed);
         });
-        Ok(Stream { task, finished, paused })
+        Ok(Stream { task, finished, paused, sent })
     }
 
     /// True when it ended by itself (the controller went away, the stream ended).
     pub fn finished(&self) -> bool {
         self.finished.load(Ordering::Relaxed)
+    }
+
+    /// Video packets sent so far.
+    pub fn packets(&self) -> u32 {
+        self.sent.load(Ordering::Relaxed)
     }
 
     /// Suspend and Resume: no media while paused, the session stays.
@@ -298,7 +305,7 @@ fn refused(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::ConnectionRefused
 }
 
-async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>) -> String {
+async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>, sent: Arc<std::sync::atomic::AtomicU32>) -> String {
     let nowhere = SocketAddr::from(([0, 0, 0, 0], 0));
     let (Ok(video), Ok(audio)) = (UdpSocket::from_std(p.video_sock), UdpSocket::from_std(p.audio_sock)) else {
         return "the UDP sockets could not be used".into();
@@ -455,7 +462,9 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>) -> String {
             srtp.protect_rtp(&mut pkt);
             sub.client.bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
             match video.send(&pkt).await {
-                Ok(_) => {}
+                Ok(_) => {
+                    sent.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(e) if refused(&e) => {
                     refused_since.get_or_insert_with(Instant::now);
                 }
