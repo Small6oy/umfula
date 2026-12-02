@@ -418,6 +418,32 @@ edit("examples/camera-app/linux/include/pushav-clip-recorder.h", [
      "    int mUmfulaAudioRate = 48000;   // UMFULA-CMAF: the audio time base the writer gets (1/rate)\n"),
 ], marker="UMFULA-CMAF")
 
+# Video streams up to the real sensor size (UMFULA-SENSORMAX). The example's streams stop at 1080p, but under umfula
+# the sensor size is the camera's (2560x1440 on ours), and a controller that asks for a stream up to the sensor size
+# (as the certification tests do) found no compatible stream: VideoStreamAllocate failed with DYNAMIC_CONSTRAINT_ERROR.
+# The streams that reach 1080p now reach the sensor size; the 720p one stays as it is.
+edit(cpp, [
+    ("""    mVideoStreams.push_back(videoStream3);
+}
+""", """    mVideoStreams.push_back(videoStream3);
+
+    if (UmfulaVideoSource::Enabled()) // UMFULA-SENSORMAX
+    {
+        const VideoSensorParamsStruct & sensor = GetVideoSensorParams();
+        for (VideoStream & stream : mVideoStreams)
+        {
+            auto & maxRes = stream.videoStreamParams.maxResolution;
+            if (maxRes.width == kMaxResolutionWidth && maxRes.height == kMaxResolutionHeight)
+            {
+                maxRes.width  = std::max<uint16_t>(maxRes.width, sensor.sensorWidth);
+                maxRes.height = std::max<uint16_t>(maxRes.height, sensor.sensorHeight);
+            }
+        }
+    }
+}
+"""),
+], marker="UMFULA-SENSORMAX")
+
 # Video only while somebody watches. The SDK starts a video stream when a controller allocates it and stops it only
 # on deallocation; Home Assistant keeps its allocation, so the camera would pull from umfula around the clock. Under
 # umfula the stream is opened at allocation and plays only while a transport (WebRTC session, push recording) is

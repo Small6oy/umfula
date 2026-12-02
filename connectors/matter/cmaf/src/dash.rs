@@ -6,8 +6,10 @@
 //! - `#__<n>__#.init`, `#__<n>__#segment_<NNNN>.m4s` per representation `n`
 //!   (video first, then audio), each written as `<name>.tmp` and renamed, so
 //!   a file is complete once it exists without its `.tmp`;
-//! - `index.mpd`, static, with the SegmentTemplate line the recorder
-//!   rewrites, renewed after each segment.
+//! - `index.mpd`, with the SegmentTemplate line the recorder rewrites:
+//!   dynamic (live) after each segment, static once the clip ends, as
+//!   FFmpeg wrote it (a push-AV server takes a static MPD only after the
+//!   segments).
 //!
 //! Segments are cut at the first video key frame at least the segment
 //! duration after the segment's start (audio is cut with it); audio-only
@@ -125,6 +127,9 @@ pub struct Writer {
     /// Start of the segment being written, in ms.
     seg_start_ms: Option<i64>,
     longest_segment_ms: i64,
+    last_segment_ms: i64,
+    /// When the first sample was written (the MPD's availabilityStartTime).
+    available_at: Option<std::time::SystemTime>,
 }
 
 impl Writer {
@@ -137,7 +142,16 @@ impl Writer {
         if cfg.has_audio {
             tracks.push(Track::new(false, tracks.len(), &cfg));
         }
-        Ok(Writer { dir: dir.to_path_buf(), cfg, tracks, seq: 0, seg_start_ms: None, longest_segment_ms: 0 })
+        Ok(Writer {
+            dir: dir.to_path_buf(),
+            cfg,
+            tracks,
+            seq: 0,
+            seg_start_ms: None,
+            longest_segment_ms: 0,
+            last_segment_ms: 0,
+            available_at: None,
+        })
     }
 
     /// One video access unit (Annex-B) or Opus packet; `pts` in the stream's
@@ -162,6 +176,7 @@ impl Writer {
                     Some(VideoCfg { sps: sps.to_vec(), pps: pps.to_vec(), width: self.cfg.width, height: self.cfg.height });
             }
             let start = *self.seg_start_ms.get_or_insert(at_ms);
+            self.available_at.get_or_insert_with(std::time::SystemTime::now);
             if key && at_ms - start >= self.cfg.segment_ms as i64 && self.tracks[ti].held.is_some() {
                 self.tracks[ti].release_held(Some(at), &mut self.seq, chunk_ms);
                 self.cut(at_ms)?;
@@ -174,6 +189,7 @@ impl Writer {
                 return Ok(()); // audio waits for the first video key frame
             }
             let start = *self.seg_start_ms.get_or_insert(at_ms);
+            self.available_at.get_or_insert_with(std::time::SystemTime::now);
             if !self.cfg.has_video && at_ms - start >= self.cfg.segment_ms as i64 {
                 self.cut(at_ms)?;
             }
@@ -190,6 +206,7 @@ impl Writer {
     fn cut(&mut self, at_ms: i64) -> std::io::Result<()> {
         if let Some(start) = self.seg_start_ms {
             self.longest_segment_ms = self.longest_segment_ms.max(at_ms - start);
+            self.last_segment_ms = at_ms - start;
         }
         for i in 0..self.tracks.len() {
             self.tracks[i].flush_run(&mut self.seq);
@@ -207,7 +224,7 @@ impl Writer {
             write_atomic(&self.dir.join(name), &file)?;
         }
         self.seg_start_ms = Some(at_ms);
-        self.write_mpd()
+        self.write_mpd(false)
     }
 
     fn write_init(&mut self, i: usize) -> std::io::Result<()> {
@@ -246,6 +263,9 @@ impl Writer {
         if self.tracks.iter().any(|t| !t.run.is_empty() || !t.seg.is_empty()) {
             self.cut(end_ms)?;
         }
+        if self.available_at.is_some() {
+            self.write_mpd(true)?;
+        }
         Ok(())
     }
 
@@ -253,12 +273,13 @@ impl Writer {
         self.tracks.iter().map(|t| (t.end * 1000 / t.scale as u64) as i64).max().unwrap_or(0)
     }
 
-    fn write_mpd(&self) -> std::io::Result<()> {
-        write_atomic(&self.dir.join("index.mpd"), self.mpd().as_bytes())
+    fn write_mpd(&self, last: bool) -> std::io::Result<()> {
+        write_atomic(&self.dir.join("index.mpd"), self.mpd(last).as_bytes())
     }
 
-    /// The MPD in the form FFmpeg 6.1's DASH muxer writes it.
-    pub fn mpd(&self) -> String {
+    /// The MPD in the form FFmpeg 6.1's DASH muxer writes it: dynamic while
+    /// recording, static (`last`) when the clip has ended.
+    pub fn mpd(&self, last: bool) -> String {
         let dur_ms = self.duration_ms();
         let seg_ms = self.cfg.segment_ms as i64;
         let max_seg = self.longest_segment_ms.max(seg_ms);
@@ -269,10 +290,20 @@ impl Writer {
         m.push_str("\txmlns:xlink=\"http://www.w3.org/1999/xlink\"\n");
         m.push_str("\txsi:schemaLocation=\"urn:mpeg:DASH:schema:MPD:2011 http://standards.iso.org/ittf/PubliclyAvailableStandards/MPEG-DASH_schema_files/DASH-MPD.xsd\"\n");
         m.push_str("\tprofiles=\"urn:mpeg:dash:profile:isoff-live:2011\"\n");
-        m.push_str("\ttype=\"static\"\n");
-        m.push_str(&format!("\tmediaPresentationDuration=\"{}\"\n", duration(dur_ms)));
+        if last {
+            m.push_str("\ttype=\"static\"\n");
+            m.push_str(&format!("\tmediaPresentationDuration=\"{}\"\n", duration(dur_ms)));
+        } else {
+            m.push_str("\ttype=\"dynamic\"\n");
+            m.push_str("\tminimumUpdatePeriod=\"PT500S\"\n");
+            m.push_str(&format!("\tsuggestedPresentationDelay=\"PT{}S\"\n", self.last_segment_ms / 1000));
+            if let Some(at) = self.available_at {
+                m.push_str(&format!("\tavailabilityStartTime=\"{}\"\n", utc(at)));
+            }
+            m.push_str(&format!("\tpublishTime=\"{}\"\n", utc(std::time::SystemTime::now())));
+        }
         m.push_str(&format!("\tmaxSegmentDuration=\"{}\"\n", duration(max_seg)));
-        m.push_str(&format!("\tminBufferTime=\"{}\">\n", duration(2 * max_seg)));
+        m.push_str(&format!("\tminBufferTime=\"{}\">\n", duration(2 * self.last_segment_ms.max(seg_ms))));
         m.push_str("\t<ProgramInformation>\n\t</ProgramInformation>\n");
         m.push_str("\t<ServiceDescription id=\"0\">\n\t</ServiceDescription>\n");
         m.push_str("\t<Period id=\"0\" start=\"PT0.0S\">\n");
@@ -339,6 +370,24 @@ fn duration(ms: i64) -> String {
     }
     out.push_str(&format!("{}.{}S", s / 1000, s % 1000 / 100));
     out
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ` (UTC), as FFmpeg's format_date writes it.
+fn utc(t: std::time::SystemTime) -> String {
+    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let (secs, ms) = (d.as_secs() as i64, d.subsec_millis());
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{ms:03}Z", rem / 3600, rem / 60 % 60, rem % 60)
 }
 
 fn gcd(a: u32, b: u32) -> u32 {
@@ -495,8 +544,36 @@ mod tests {
         let mpd = std::fs::read_to_string(dir.join("index.mpd")).unwrap();
         assert!(mpd.contains(r##"initialization="#__$RepresentationID$__#.init" media="#__$RepresentationID$__#segment_$Number%04d$.m4s" startNumber="1""##));
         assert!(mpd.contains("codecs=\"avc1.640033\"") && mpd.contains("codecs=\"opus\""));
-        assert!(mpd.contains("mediaPresentationDuration=\"PT2.5S\""), "{mpd}");
+        assert!(mpd.contains("type=\"static\"") && mpd.contains("mediaPresentationDuration=\"PT2.5S\""), "{mpd}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mpd_is_dynamic_while_recording() {
+        let dir = tmpdir("dynamic");
+        let cfg = Config { has_video: true, width: 640, height: 360, frame_rate: 10, segment_ms: 1000, ..Default::default() };
+        let mut w = Writer::new(&dir, cfg).unwrap();
+        for i in 0..15i64 {
+            let key = i % 5 == 0;
+            let au = if key { key_au() } else { vec![0, 0, 0, 1, 0x41, 9] };
+            w.write(true, &au, i * 9000, key).unwrap();
+        }
+        let live = std::fs::read_to_string(dir.join("index.mpd")).unwrap();
+        assert!(live.contains("type=\"dynamic\"") && live.contains("minimumUpdatePeriod=\"PT500S\""), "{live}");
+        assert!(live.contains("availabilityStartTime=\"20") && live.contains("publishTime=\"20"));
+        assert!(!live.contains("mediaPresentationDuration"));
+        w.finish().unwrap();
+        let done = std::fs::read_to_string(dir.join("index.mpd")).unwrap();
+        assert!(done.contains("type=\"static\"") && !done.contains("availabilityStartTime"), "{done}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utc_dates() {
+        let at = |s: u64| std::time::UNIX_EPOCH + std::time::Duration::from_millis(s);
+        assert_eq!(utc(at(0)), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc(at(951_782_400_123)), "2000-02-29T00:00:00.123Z");
+        assert_eq!(utc(at(1_796_178_175_549)), "2026-12-02T02:22:55.549Z");
     }
 
     #[test]
