@@ -141,6 +141,7 @@ impl Server {
             let this = self.clone();
             tokio::spawn(async move {
                 let session = this.next_session.fetch_add(1, Ordering::Relaxed);
+                debug!(%peer, session, "HomeKit connection opened");
                 let mut c = Connection::new(this.clone(), conn, peer, session);
                 let why = c.run().await;
                 debug!(%peer, session, "HomeKit connection closed: {why}");
@@ -418,6 +419,7 @@ impl Connection {
             ("POST", "/pair-verify") if self.verified.is_none() => {
                 let (body, verified) = self.verify.handle(&req.body, &server.store, &server.identity);
                 let verified = verified.map(|v| {
+                    debug!(peer = %self.peer, session = self.session, controller = %String::from_utf8_lossy(&v.controller.id), "HomeKit controller verified");
                     let (out, inp) = Sealer::pair(&v.shared);
                     Verified { out, inp, shared: v.shared, controller: v.controller }
                 });
