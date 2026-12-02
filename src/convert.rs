@@ -358,8 +358,10 @@ fn plan_video(t: &Track, want: &Want, m: Measured) -> Step {
 /// source's own rate adjusted for the codec and size change.
 fn target_kbps(from: VideoCodec, to: VideoCodec, want: &Want, m: Measured) -> u32 {
     let source = m.video_kbps.unwrap_or(2000).max(200) as f64;
+    // Measured on .5's UHD 630 (2026-12-02): its hardware H.265 is no better
+    // per bit than its H.264 (25.5 vs 26.2 dB at 3 Mbit/s, 1440p), so going
+    // to H.265 keeps the source's rate; a smaller stream takes a bitrate cap.
     let codec = match (from, to) {
-        (VideoCodec::H264, VideoCodec::H265) => 0.6,
         (VideoCodec::H265, VideoCodec::H264) => 1.5,
         _ => 1.0,
     };
@@ -670,6 +672,9 @@ mod tests {
         assert!(!p.changes());
         let p = plan(&info, &Want::parse("h264").unwrap(), Measured { height: Some(1440), video_kbps: Some(2000) });
         assert!(matches!(p.steps[0], Step::Video { to: VideoCodec::H264, kbps: 3000, .. }));
+        let info264 = StreamInfo { tracks: vec![track("video", Codec::H264, "H264/90000", 90000)] };
+        let p265 = plan(&info264, &Want::parse("h265").unwrap(), Measured { height: Some(1440), video_kbps: Some(2000) });
+        assert!(matches!(p265.steps[0], Step::Video { to: VideoCodec::H265, kbps: 2000, .. }));
         assert_eq!(p.steps[1], Step::Copy);
         let p = plan(&info, &Want::parse("opus").unwrap(), Measured::default());
         assert_eq!(p.steps[0], Step::Copy);
