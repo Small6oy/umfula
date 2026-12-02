@@ -6,8 +6,9 @@ Programs umfula starts for some client outputs, one process per added client. Th
 |---|---|---|
 | `umfula-snap` | Snapshots (`/snapshot/<stream>.jpg`, ONVIF snapshots, HLS poster) | `snap/` here: Rust (scaling and JPEG in Rust, decoding with FFmpeg's libavcodec via ffmpeg-next), built by the Dockerfile. Runs once per snapshot request. |
 | `umfula-conv` | Conversion of a stream (another video or audio codec, a smaller size) for clients that need it | `conv/` here: Rust. Video on the GPU through a small static FFmpeg (`conv/build-ffmpeg.sh`: VA-API decode, `scale_vaapi`, `h264_vaapi` / `hevc_vaapi`, the only C); audio all in Rust (AAC-LC with syom, Opus with rusty-opus, G.711 by table, rubato for the sample rate). Built by the Dockerfile. One process per converted stream, only while a client of it is receiving. Needs `/dev/dri/renderD128` and the render group in the container (see compose); without them video conversion fails with "no VA-API hardware encoder", audio conversion still works. |
+| `umfula-matter` | Matter camera (one process per Matter client) | `matter-rs/` here: Rust. Matter from rs-matter 0.5.1 (project-chip, Apache-2.0; `rs-matter-dm` vendored with snapshot support, `matter-rs/vendor/PATCHES.md`), WebRTC from str0m. Video, sound (Opus) and snapshots come from umfula's media socket. Started with the options chip-camera-app took; its state is in `data_dir/clients/<id>/kvs.d`. Built by the Dockerfile. |
 
-`bin/` is not in git: it holds `chip-camera-app` (Matter, built from `matter/`). Without it the image still builds, and the page shows Matter as not installed. HomeKit needs no program here: it is part of umfula (`src/homekit`).
+`bin/` is not in git and no longer needed: the Matter SDK's `chip-camera-app` (built from `matter/`) was the Matter connector before `umfula-matter`. HomeKit needs no program here: it is part of umfula (`src/homekit`).
 
 ## umfula-conv protocol
 
