@@ -128,6 +128,8 @@ impl WebRtc {
             return Err(Refused(503, format!("already {MAX_VIEWERS} viewers on this client")));
         }
         let info = self.stream_info(&cfg).await?;
+        // What this browser can play; a stream that does not fit is converted.
+        let (stream, info) = self.converted(&cfg, info, offer).await?;
         let mut plan = Plan::of(&info).ok_or_else(|| Refused(415, format!("{} has no H.264 or H.265 video", cfg.stream)))?;
 
         let offer = SdpOffer::from_sdp_string(offer).map_err(|e| Refused(400, format!("bad SDP offer: {e}")))?;
@@ -174,7 +176,7 @@ impl WebRtc {
         let Some(entry) = map.get_mut(id) else { return Err(Refused(404, "client removed".into())) };
         let task = tokio::spawn(async move {
             let label = format!("WebRTC: {}", cfg.name);
-            match run(&this.hub, &cfg.stream, &label, rtc, socket, plan, from).await {
+            match run(&this.hub, &stream, &label, rtc, socket, plan, from).await {
                 Ok(()) => debug!(client = %cfg.name, "viewer left"),
                 Err(e) => debug!(client = %cfg.name, "viewer session ended: {e}"),
             }
@@ -185,6 +187,37 @@ impl WebRtc {
         entry.viewers.insert(session.clone(), Viewer { from, since: Instant::now(), task: task.abort_handle() });
         info!(client = %entry.cfg.name, viewer = %from, "WebRTC viewer joining");
         Ok((session, answer))
+    }
+
+    /// The stream to send this viewer and what it carries: the stream
+    /// itself, or its conversion when the browser cannot play it as it is.
+    async fn converted(&self, cfg: &ClientConfig, info: Arc<StreamInfo>, offer: &str) -> Result<(String, Arc<StreamInfo>), Refused> {
+        use crate::convert::{AudioCodec, VideoCodec, Want};
+        let up = offer.to_ascii_uppercase();
+        let mut can = Want::default();
+        can.video.push(VideoCodec::H264);
+        if up.contains("H265/90000") {
+            can.video.push(VideoCodec::H265);
+        }
+        for (name, codec) in [("OPUS/48000", AudioCodec::Opus), ("PCMU/8000", AudioCodec::Pcmu), ("PCMA/8000", AudioCodec::Pcma)] {
+            if up.contains(name) {
+                can.audio.push(codec);
+            }
+        }
+        let want = Want::merge(&can, &cfg.own_want());
+        let measured = self.hub.get(&cfg.stream).map(|s| s.measured()).unwrap_or_default();
+        if !crate::convert::plan(&info, &want, measured).changes() {
+            return Ok((cfg.stream.clone(), info));
+        }
+        let mut sub = self
+            .hub
+            .subscribe_want(&cfg.stream, &want, nowhere(), &format!("WebRTC: {} (checking)", cfg.name))
+            .ok_or_else(|| Refused(404, format!("no stream {}", cfg.stream)))?;
+        let info = sub
+            .wait_info(Duration::from_secs(12))
+            .await
+            .ok_or_else(|| Refused(504, format!("the conversion of {} did not start: {}", cfg.stream, sub.stream.snapshot().last_error.unwrap_or_default())))?;
+        Ok((sub.stream.name.clone(), info))
     }
 
     /// What the stream carries; asks the source when it was never seen.

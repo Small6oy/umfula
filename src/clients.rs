@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::info;
 
+use crate::convert::{AudioCodec, VideoCodec, Want};
 use crate::homekit::HomeKit;
 use crate::matter::Matter;
 use crate::outputs::Outputs;
@@ -110,6 +111,10 @@ pub struct ClientConfig {
     /// on a small screen or a slow link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub: Option<String>,
+    /// What the client accepts (`convert::Want::spec`, e.g. `h265.aac`);
+    /// none = the stream as the camera sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
     /// Seconds since 1970.
     pub created: u64,
 }
@@ -125,8 +130,30 @@ impl ClientConfig {
             output: output.to_string(),
             address: None,
             sub: None,
+            format: None,
             created: 0,
         }
+    }
+
+    /// What the owner chose for this client.
+    pub fn own_want(&self) -> Want {
+        self.format.as_deref().and_then(|f| Want::parse(f).ok()).unwrap_or_default()
+    }
+
+    /// What this client gets: its output's fixed needs with the owner's choice.
+    pub fn want(&self) -> Want {
+        Want::merge(&output_want(&self.output), &self.own_want())
+    }
+}
+
+/// What an output can take at all. WebRTC decides per viewer, from what the
+/// browser offers.
+pub fn output_want(output: &str) -> Want {
+    match output {
+        // rhkd (HomeKit) and the Matter camera app take H.264 only.
+        "homekit" | "matter" => Want::video(&[VideoCodec::H264]),
+        "hls" => Want { video: vec![VideoCodec::H264], audio: vec![AudioCodec::Aac], ..Default::default() },
+        _ => Want::default(),
     }
 }
 
@@ -224,6 +251,17 @@ impl Clients {
         )
     }
 
+    /// Added RTSP and ONVIF clients that asked for a format, by id (their
+    /// play URLs carry `?client=<id>`).
+    pub fn tag_wants(&self) -> Vec<(String, Want)> {
+        self.list()
+            .into_iter()
+            .filter(|c| matches!(c.output.as_str(), "rtsp" | "onvif"))
+            .map(|c| (c.id.clone(), c.want()))
+            .filter(|(_, w)| !w.is_any())
+            .collect()
+    }
+
     pub fn enabled(&self) -> bool {
         self.dir.is_some()
     }
@@ -281,6 +319,7 @@ impl Clients {
             // The address matches an RTSP-playing client to its connection on the page.
             address: if matches!(out.id, "rtsp" | "onvif") { address } else { None },
             sub: if matches!(out.id, "homekit" | "matter" | "onvif") { sub.filter(|s| s != stream) } else { None },
+            format: None,
             created: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         };
         let mut next = list.clone();
@@ -314,6 +353,7 @@ impl Clients {
         name: Option<&str>,
         stream: Option<&str>,
         address: Option<Option<String>>,
+        format: Option<Option<String>>,
     ) -> Result<ClientConfig, String> {
         let Some(dir) = &self.dir else {
             return Err("adding clients is off: set data_dir in the config file".into());
@@ -345,6 +385,15 @@ impl Clients {
             }
             new.address = address;
         }
+        if let Some(format) = format {
+            new.format = match format.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+                None => None,
+                Some(f) => {
+                    let w = Want::parse(f)?;
+                    (!w.is_any()).then(|| w.spec())
+                }
+            };
+        }
         if new == old {
             return Ok(new);
         }
@@ -352,7 +401,7 @@ impl Clients {
         next[pos] = new.clone();
         save(dir, &next).map_err(|e| format!("not saved: {e:#}"))?;
         *list = next;
-        if new.stream != old.stream || new.name != old.name {
+        if new.stream != old.stream || new.name != old.name || new.format != old.format {
             self.restart(&old, &new);
         }
         info!(client = %new.name, stream = %new.stream, "client changed");

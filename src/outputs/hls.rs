@@ -280,12 +280,16 @@ impl Session {
 /// Feeds the stream into the client's muxer until nobody is watching.
 async fn run(hub: &Hub, cfg: &ClientConfig, s: &Session) -> anyhow::Result<()> {
     let label = format!("HLS: {}", cfg.name);
+    // HLS here takes H.264 and AAC: anything else comes from a conversion.
     let mut sub = hub
-        .subscribe(&cfg.stream, SocketAddr::from(([127, 0, 0, 1], 0)), &label)
+        .subscribe_want(&cfg.stream, &cfg.want(), SocketAddr::from(([127, 0, 0, 1], 0)), &label)
         .ok_or_else(|| anyhow::anyhow!("no stream {}", cfg.stream))?;
     let info = match sub.stream.info_now() {
         Some(i) => i,
-        None => sub.wait_info(Duration::from_secs(10)).await.ok_or_else(|| anyhow::anyhow!("{} did not answer", cfg.stream))?,
+        None => sub.wait_info(Duration::from_secs(14)).await.ok_or_else(|| {
+            let why = sub.stream.snapshot().last_error.unwrap_or_default();
+            anyhow::anyhow!("{} did not answer{}", sub.stream.name, if why.is_empty() { String::new() } else { format!(": {why}") })
+        })?,
     };
     let (vi, vtrack) = video::video_track(&info).ok_or_else(|| anyhow::anyhow!("{} has no video", cfg.stream))?;
     if vtrack.codec != Codec::H264 {

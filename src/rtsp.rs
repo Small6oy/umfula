@@ -194,6 +194,8 @@ struct Conn {
     write_timeout: Duration,
     session_id: String,
     sub: Option<Subscription>,
+    /// The stream name the client asked for (its subscription may be a conversion of it).
+    asked: Option<String>,
     info: Option<Arc<StreamInfo>>,
     tracks: Vec<Option<TrackOut>>,
     playing: bool,
@@ -213,6 +215,7 @@ enum Event {
     Read(usize),
     Item(Result<Arc<Item>, RecvError>),
     TracksChanged,
+    Kicked,
 }
 
 impl Conn {
@@ -223,6 +226,7 @@ impl Conn {
             write_timeout,
             session_id: format!("{:016x}", rand::random::<u64>()),
             sub: None,
+            asked: None,
             info: None,
             tracks: Vec::new(),
             playing: false,
@@ -264,6 +268,7 @@ impl Conn {
                     n = rd.read_buf(&mut buf) => Event::Read(n?),
                     item = sub.rx.recv() => Event::Item(item),
                     _ = sub.info.changed() => Event::TracksChanged,
+                    _ = sub.client.kick.notified() => Event::Kicked,
                 }
             };
             match event {
@@ -281,6 +286,7 @@ impl Conn {
                 }
                 Event::Item(Err(RecvError::Closed)) => bail!("stream ended"),
                 Event::TracksChanged => bail!("source changed its tracks"),
+                Event::Kicked => bail!("client settings changed on the page"),
             }
         }
     }
@@ -342,18 +348,36 @@ impl Conn {
         name: &str,
         user_agent: &str,
         tag: Option<String>,
+        url: &str,
     ) -> Result<(), (u16, &'static str)> {
         if let Some(sub) = &self.sub {
-            return if sub.stream.name == name {
+            return if self.asked.as_deref() == Some(name) || sub.stream.name == name {
                 Ok(())
             } else {
                 Err((400, "Bad Request"))
             };
         }
+        // What the client gets: a format in the URL (`cam@h265` or
+        // `?video=h265`), else what was set for it on the page, else the
+        // stream as it is.
+        let query = url.split_once('?').map(|(_, q)| q.split('#').next().unwrap_or("")).unwrap_or("");
+        let (base, want) = match crate::convert::split_derived(name) {
+            Some((base, Ok(w))) => (base.to_string(), w),
+            Some((_, Err(_))) => return Err((404, "Not Found")),
+            None => match crate::convert::Want::from_query(query) {
+                Some(Ok(w)) => (name.to_string(), w),
+                Some(Err(_)) => return Err((400, "Bad Request")),
+                None => (name.to_string(), self.hub.want_for(tag.as_deref(), self.peer.ip(), user_agent)),
+            },
+        };
+        if !self.hub.contains(&base) {
+            return Err((404, "Not Found"));
+        }
         let mut sub = self
             .hub
-            .subscribe(name, self.peer, user_agent)
+            .subscribe_want(&base, &want, self.peer, user_agent)
             .ok_or((404, "Not Found"))?;
+        self.asked = Some(name.to_string());
         if let Some(tag) = tag {
             let _ = sub.client.tag.set(tag);
         }
@@ -385,7 +409,7 @@ impl Conn {
                     .into(),
             )),
             "DESCRIBE" => match self
-                .attach(&name, req.header("User-Agent").unwrap_or(""), parse_client_tag(&req.url))
+                .attach(&name, req.header("User-Agent").unwrap_or(""), parse_client_tag(&req.url), &req.url)
                 .await
             {
                 Ok(()) => {
@@ -464,7 +488,7 @@ impl Conn {
         track: Option<usize>,
         req: &Request,
     ) -> Result<String, (u16, &'static str)> {
-        self.attach(name, req.header("User-Agent").unwrap_or(""), parse_client_tag(&req.url))
+        self.attach(name, req.header("User-Agent").unwrap_or(""), parse_client_tag(&req.url), &req.url)
             .await?;
         let info = self.info.clone().ok_or((500, "Internal Server Error"))?;
         // A single-track stream may be set up without a track in the URL.

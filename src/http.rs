@@ -67,6 +67,7 @@ pub async fn serve(listen: String, app: App) -> anyhow::Result<()> {
         .route("/api/streams/{name}", delete(remove).patch(edit_stream))
         .route("/api/sources", post(add_source))
         .route("/api/labels", post(set_label))
+        .route("/api/client-format", post(set_client_format))
 
         .route("/api/clients", post(add_client))
         .route("/api/clients/{id}/qr.svg", get(client_qr))
@@ -104,9 +105,9 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
 /// rates from two polls and `uptime_ms`.
 async fn streams(State(app): State<App>) -> impl IntoResponse {
     let all = app.hub.streams();
-    let (links, replaced, origins, labels, client_labels) = {
+    let (links, replaced, origins, labels, client_labels, client_formats) = {
         let saved = app.saved.lock().await;
-        (saved.links.clone(), saved.replaced.clone(), saved.origins.clone(), saved.labels.clone(), saved.client_labels.clone())
+        (saved.links.clone(), saved.replaced.clone(), saved.origins.clone(), saved.labels.clone(), saved.client_labels.clone(), saved.client_formats.clone())
     };
     let found = app.discovery.list();
     let can_edit = app.data_dir.is_some();
@@ -114,24 +115,58 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
         .iter()
         .map(|s| {
             let snap = s.snapshot();
-            let clients: Vec<Value> = s
+            let client_json = |c: &crate::hub::ClientStats, conv: Option<&Value>| {
+                let mut v = json!({
+                    "id": c.id,
+                    "ip": c.peer.ip().to_string(),
+                    "port": c.peer.port(),
+                    "user_agent": c.user_agent,
+                    "client": c.tag.get(),
+                    "connected_secs": c.connected.elapsed().as_secs(),
+                    "playing": c.playing.load(Ordering::Relaxed),
+                    "bytes": c.bytes.load(Ordering::Relaxed),
+                    "frames": c.frames.load(Ordering::Relaxed),
+                    "dropped": c.dropped.load(Ordering::Relaxed),
+                });
+                if let Some(conv) = conv {
+                    v["converted"] = conv.clone();
+                }
+                v
+            };
+            // A conversion's own subscription is not a client; its clients are,
+            // and they show on this stream with what they get.
+            let mut clients: Vec<Value> = s
                 .client_list()
                 .iter()
-                .map(|c| {
-                    json!({
-                        "id": c.id,
-                        "ip": c.peer.ip().to_string(),
-                        "port": c.peer.port(),
-                        "user_agent": c.user_agent,
-                        "client": c.tag.get(),
-                        "connected_secs": c.connected.elapsed().as_secs(),
-                        "playing": c.playing.load(Ordering::Relaxed),
-                        "bytes": c.bytes.load(Ordering::Relaxed),
-                        "frames": c.frames.load(Ordering::Relaxed),
-                        "dropped": c.dropped.load(Ordering::Relaxed),
-                    })
-                })
+                .filter(|c| !(c.peer.port() == 0 && c.user_agent.starts_with(crate::converter::SUBSCRIBER)))
+                .map(|c| client_json(c, None))
                 .collect();
+            let mut conversions: Vec<Value> = Vec::new();
+            for d in app.hub.derived_of(&s.name) {
+                let Some(derive) = &d.derive else { continue };
+                let dsnap = d.snapshot();
+                let plan = d.plan.lock().unwrap().clone();
+                let conv = json!({
+                    "stream": d.name,
+                    "spec": derive.want.spec(),
+                    "wants": derive.want.describe(),
+                    "converts": plan.as_ref().and_then(|p| p["converts"].as_bool()).unwrap_or(false),
+                    "plan": plan,
+                    "state": dsnap.state.as_str(),
+                    "last_error": dsnap.last_error,
+                });
+                for c in d.client_list() {
+                    clients.push(client_json(&c, Some(&conv)));
+                }
+                let mut entry = conv.clone();
+                entry["clients"] = json!(dsnap.clients);
+                entry["tracks"] = json!(dsnap.tracks);
+                entry["video_kbps"] = json!(d.video_kbps.load(Ordering::Relaxed));
+                entry["frames"] = json!(d.frames.load(Ordering::Relaxed));
+                entry["bytes"] = json!(d.bytes.load(Ordering::Relaxed));
+                entry["dropped"] = json!(d.dropped.load(Ordering::Relaxed));
+                conversions.push(entry);
+            }
             json!({
                 "name": s.name,
                 "source": s.source_display,
@@ -157,6 +192,9 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
                 "clients": snap.clients,
                 "client_list": clients,
                 "tracks": snap.tracks,
+                "conversions": conversions,
+                "video_kbps": s.video_kbps.load(Ordering::Relaxed),
+                "height": s.height.load(Ordering::Relaxed),
                 "frames": s.frames.load(Ordering::Relaxed),
                 "video_frames": s.video_frames.load(Ordering::Relaxed),
                 "bytes": s.bytes.load(Ordering::Relaxed),
@@ -209,6 +247,8 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
         "adopt_enabled": app.data_dir.is_some(),
         "labels": labels,
         "client_labels": client_labels,
+        "client_formats": client_formats,
+        "converter": crate::converter::available(),
         "streams": list,
         "cameras": cameras,
         "outputs": app.clients.outputs_json(),
@@ -834,6 +874,59 @@ struct LabelRequest {
 
 /// Names an RTSP source on the map. Cameras found on the network keep the
 /// name they announce.
+/// Tells the hub what RTSP clients accept: added clients by id, and
+/// clients that just connect by address and program.
+pub fn sync_wants(app: &App, saved: &store::Saved) {
+    let by_peer = saved
+        .client_formats
+        .iter()
+        .filter_map(|(k, f)| crate::convert::Want::parse(f).ok().map(|w| (k.clone(), w)))
+        .collect();
+    app.hub.set_wants(app.clients.tag_wants(), by_peer);
+}
+
+#[derive(Deserialize)]
+struct ClientFormatRequest {
+    /// `ip\nuser agent` of a client that just connects.
+    client: String,
+    /// `h265.720p.aac`; empty or missing = as the camera sends it.
+    #[serde(default)]
+    format: Option<String>,
+}
+
+/// Sets what a client that just connects (no added client) accepts. Its
+/// connections are asked to reconnect, so the change applies at once.
+async fn set_client_format(State(app): State<App>, Json(req): Json<ClientFormatRequest>) -> Response {
+    let Some(dir) = app.data_dir.clone() else {
+        return error(StatusCode::CONFLICT, "editing is off: set data_dir in the config file");
+    };
+    if req.client.is_empty() || req.client.len() > 200 || !req.client.contains('\n') {
+        return error(StatusCode::BAD_REQUEST, "not a client");
+    }
+    let want = match req.format.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+        None => crate::convert::Want::default(),
+        Some(f) => match crate::convert::Want::parse(f) {
+            Ok(w) => w,
+            Err(e) => return error(StatusCode::BAD_REQUEST, e),
+        },
+    };
+    let mut saved = app.saved.lock().await;
+    if want.is_any() {
+        saved.client_formats.remove(&req.client);
+    } else {
+        saved.client_formats.insert(req.client.clone(), want.spec());
+    }
+    saved.streams = app.hub.adopted();
+    if let Err(e) = store::save(&dir, &saved) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, format!("not saved: {e:#}"));
+    }
+    sync_wants(&app, &saved);
+    let (ip, ua) = req.client.split_once('\n').unwrap_or(("", ""));
+    let kicked = app.hub.kick(|c| c.peer.ip().to_string() == ip && c.user_agent == ua && c.tag.get().is_none());
+    Json(json!({ "client": req.client, "format": (!want.is_any()).then(|| want.spec()), "wants": want.describe(), "reconnecting": kicked }))
+        .into_response()
+}
+
 async fn set_label(State(app): State<App>, Json(req): Json<LabelRequest>) -> Response {
     let Some(dir) = app.data_dir.clone() else {
         return error(StatusCode::CONFLICT, "editing is off: set data_dir in the config file");
@@ -870,6 +963,9 @@ struct EditClientRequest {
     /// Present and empty clears the address.
     #[serde(default)]
     address: Option<String>,
+    /// What the client accepts (`h265.720p.aac`); present and empty = as is.
+    #[serde(default)]
+    format: Option<String>,
 }
 
 /// Changes an added client's name, stream or address. Its output type is
@@ -888,8 +984,18 @@ async fn edit_client(
     let address = req
         .address
         .map(|a| Some(a.trim().to_string()).filter(|a| !a.is_empty()));
-    match app.clients.update(&id, req.name.as_deref(), req.stream.as_deref(), address) {
-        Ok(c) => Json(json!({ "client": c })).into_response(),
+    let format_changed = req.format.is_some();
+    match app.clients.update(&id, req.name.as_deref(), req.stream.as_deref(), address, req.format.map(Some)) {
+        Ok(c) => {
+            if format_changed {
+                sync_wants(&app, &_guard);
+                let kicked = app.hub.kick(|s| s.tag.get().map(String::as_str) == Some(id.as_str()));
+                if kicked > 0 {
+                    info!(client = %c.name, kicked, "client format changed: connections asked to reconnect");
+                }
+            }
+            Json(json!({ "client": c, "want": c.want().describe() })).into_response()
+        }
         Err(e) => error(StatusCode::CONFLICT, e),
     }
 }

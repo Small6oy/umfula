@@ -39,15 +39,22 @@ const NOPICTURE: u8 = 5;
 /// Serves one connector. `allowed` are the streams it may open; `label` is
 /// how its subscriptions appear on the status page. `snapshots` answers
 /// SNAP (None: SNAP gets NOPICTURE).
-pub async fn serve(listener: UnixListener, hub: Arc<Hub>, allowed: Vec<String>, label: String, snapshots: Option<Arc<Snapshots>>) {
+pub async fn serve(
+    listener: UnixListener,
+    hub: Arc<Hub>,
+    allowed: Vec<String>,
+    label: String,
+    snapshots: Option<Arc<Snapshots>>,
+    want: crate::convert::Want,
+) {
     loop {
         let Ok((conn, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
-        let (hub, allowed, label, snapshots) = (hub.clone(), allowed.clone(), label.clone(), snapshots.clone());
+        let (hub, allowed, label, snapshots, want) = (hub.clone(), allowed.clone(), label.clone(), snapshots.clone(), want.clone());
         tokio::spawn(async move {
-            if let Err(e) = handle(conn, &hub, &allowed, &label, snapshots.as_deref()).await {
+            if let Err(e) = handle(conn, &hub, &allowed, &label, snapshots.as_deref(), &want).await {
                 debug!(client = %label, "media connection ended: {e}");
             }
         });
@@ -89,7 +96,14 @@ fn describe(info: &StreamInfo) -> Option<(usize, String)> {
     Some((i, format!("codec={codec} width={w} height={h}\n")))
 }
 
-async fn handle(conn: UnixStream, hub: &Hub, allowed: &[String], label: &str, snapshots: Option<&Snapshots>) -> std::io::Result<()> {
+async fn handle(
+    conn: UnixStream,
+    hub: &Hub,
+    allowed: &[String],
+    label: &str,
+    snapshots: Option<&Snapshots>,
+    want: &crate::convert::Want,
+) -> std::io::Result<()> {
     let (rd, mut wr) = conn.into_split();
     let mut lines = BufReader::new(rd).lines();
     let Some(first) = lines.next_line().await? else { return Ok(()) };
@@ -108,6 +122,17 @@ async fn handle(conn: UnixStream, hub: &Hub, allowed: &[String], label: &str, sn
             Some(mut s) => s.wait_info(Duration::from_secs(7)).await,
             None => None,
         },
+    };
+    // The connector takes only some formats (H.264): when the stream does
+    // not fit, it gets the converted stream, described as converted.
+    let converts = known.as_deref().is_some_and(|i| crate::convert::plan(i, want, state.measured()).changes());
+    let known = if converts {
+        match hub.subscribe_want(name, want, nowhere(), &format!("{label} (checking)")) {
+            Some(mut s) => s.wait_info(Duration::from_secs(12)).await,
+            None => None,
+        }
+    } else {
+        known
     };
     let Some((track, line)) = known.as_deref().and_then(describe) else {
         return send(&mut wr, END, 0, 0, b"no H.264 or H.265 video").await;
@@ -129,7 +154,7 @@ async fn handle(conn: UnixStream, hub: &Hub, allowed: &[String], label: &str, sn
             line = lines.next_line() => match line?.as_deref().map(str::trim) {
                 None => return Ok(()),
                 Some("PLAY") if sub.is_none() => {
-                    sub = hub.subscribe(name, nowhere(), label);
+                    sub = hub.subscribe_want(name, want, nowhere(), label);
                     let Some(s) = sub.as_mut() else {
                         return send(&mut wr, END, 0, 0, b"stream removed").await;
                     };

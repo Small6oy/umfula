@@ -343,16 +343,29 @@ impl Ctx<'_> {
     fn profile(&self, token: &'static str, name: &'static str, stream: &str) -> Profile {
         let info = self.this.hub.get(stream).and_then(|s| s.info_now());
         let video = info.as_ref().and_then(|i| i.tracks.iter().find(|t| t.is_video()).cloned());
-        let codec = match video.as_ref().map(|t| t.codec) {
+        let mut codec = match video.as_ref().map(|t| t.codec) {
             Some(Codec::H265) => "H265",
             _ => "H264",
         };
-        let (width, height) = video
+        let (mut width, mut height) = video
             .as_ref()
             .filter(|t| t.codec == Codec::H264)
             .and_then(|t| t.fmtp.as_deref())
             .and_then(crate::h264::size_from_fmtp)
             .unwrap_or(if token == "Profile_1" { (1920, 1080) } else { (640, 360) });
+        // What the client was set to receive (its RTSP URL carries its id,
+        // so the stream it plays is converted to this).
+        let want = self.d.cfg.want();
+        if let Some(first) = want.video.first() {
+            let have = if codec == "H265" { crate::convert::VideoCodec::H265 } else { crate::convert::VideoCodec::H264 };
+            if !want.video.contains(&have) {
+                codec = if *first == crate::convert::VideoCodec::H265 { "H265" } else { "H264" };
+            }
+        }
+        if let Some(max) = want.max_height.filter(|m| *m < height) {
+            width = (width * max / height.max(1) + 1) & !1;
+            height = max;
+        }
         Profile { token, name, stream: stream.to_string(), codec, width, height }
     }
 
@@ -812,6 +825,7 @@ mod tests {
                 output: "onvif".into(),
                 address: None,
                 sub: Some("cam_sub".into()),
+                format: None,
                 created: 0,
             },
             login: Login { username: "umfula".into(), password: "secret".into(), port: 8600 },

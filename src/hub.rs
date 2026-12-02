@@ -7,8 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -23,6 +23,7 @@ use tokio::sync::{Notify, broadcast, watch};
 use tracing::{debug, info, warn};
 
 use crate::config::{Config, StreamConfig};
+use crate::convert::{self, Want};
 use crate::sdp;
 
 /// How umfula re-packetises a track.
@@ -183,6 +184,8 @@ pub struct ClientStats {
     pub frames: AtomicU64,
     /// Queue items this client lost by being too slow.
     pub dropped: AtomicU64,
+    /// Asks the connection to end, so the client reconnects with new settings.
+    pub kick: Notify,
 }
 
 pub struct StreamState {
@@ -206,6 +209,22 @@ pub struct StreamState {
     pub connects: AtomicU64,
     pub dropped: AtomicU64,
     clients: Mutex<BTreeMap<u64, Arc<ClientStats>>>,
+    /// Set for a derived stream: `<base>@<spec>`, the base stream converted
+    /// (where needed) into what `want` accepts.
+    pub derive: Option<Derive>,
+    /// What the conversion does per track, for the page (derived streams).
+    pub plan: Mutex<Option<serde_json::Value>>,
+    /// Video bitrate lately (kbit/s, 0 = not known yet) and picture height
+    /// from the last key frame's SPS (0 = not known).
+    pub video_kbps: AtomicU32,
+    pub height: AtomicU32,
+    hub: Weak<Hub>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Derive {
+    pub base: String,
+    pub want: Want,
 }
 
 /// A point-in-time view of one stream for the status API.
@@ -221,6 +240,30 @@ impl StreamState {
     /// The track description, if the source has been seen.
     pub fn info_now(&self) -> Option<Arc<StreamInfo>> {
         self.info.borrow().clone()
+    }
+
+    /// Publishes a new track description (a change ends current clients).
+    pub(crate) fn set_info(&self, info: Arc<StreamInfo>) -> bool {
+        let same = self.info.borrow().as_ref().is_some_and(|old| **old == *info);
+        if !same {
+            self.info.send_replace(Some(info));
+        }
+        !same
+    }
+
+    pub(crate) fn clear_key_cache(&self) {
+        self.key_cache.lock().unwrap().clear();
+    }
+
+    /// What the conversion plan needs to know about this (base) stream.
+    pub fn measured(&self) -> convert::Measured {
+        let k = self.video_kbps.load(Ordering::Relaxed);
+        let h = self.height.load(Ordering::Relaxed);
+        convert::Measured { height: (h > 0).then_some(h), video_kbps: (k > 0).then_some(k) }
+    }
+
+    pub fn hub(&self) -> Option<Arc<Hub>> {
+        self.hub.upgrade()
     }
 
     /// The time between the last two video key frames, once seen.
@@ -255,7 +298,7 @@ impl StreamState {
 
     /// Hands one item to every client. The cache is updated under the same
     /// lock, so `Subscription::start_live` sees each item exactly once.
-    fn publish(&self, item: Item, video: bool) {
+    pub(crate) fn publish(&self, item: Item, video: bool) {
         let item = Arc::new(item);
         let mut cache = self.key_cache.lock().unwrap();
         if video && let Item::Frame { key: true, timestamp, .. } = &*item {
@@ -268,7 +311,7 @@ impl StreamState {
         let _ = self.tx.send(item);
     }
 
-    fn set_state(&self, state: SourceState) {
+    pub(crate) fn set_state(&self, state: SourceState) {
         let mut st = self.status.lock().unwrap();
         st.state = state;
         match state {
@@ -280,7 +323,7 @@ impl StreamState {
         }
     }
 
-    fn set_error(&self, err: String) {
+    pub(crate) fn set_error(&self, err: String) {
         let mut st = self.status.lock().unwrap();
         st.state = SourceState::Retrying;
         st.live_since = None;
@@ -333,9 +376,13 @@ pub struct Hub {
     streams: RwLock<BTreeMap<String, Entry>>,
     pub started: Instant,
     next_client: AtomicU64,
+    me: Weak<Hub>,
+    /// What RTSP clients accept, set on the page: by added client id (its
+    /// `?client=` tag) and by `ip\nuser agent` for clients that just connect.
+    wants: RwLock<(std::collections::HashMap<String, Want>, std::collections::HashMap<String, Want>)>,
 }
 
-fn spawn_stream(name: &str, cfg: &StreamConfig, adopted: bool) -> Entry {
+fn spawn_stream(hub: &Weak<Hub>, name: &str, cfg: &StreamConfig, adopted: bool, derive: Option<Derive>) -> Entry {
     let (tx, _) = broadcast::channel(cfg.queue_frames);
     let (info, _) = watch::channel(None);
     let state = Arc::new(StreamState {
@@ -363,6 +410,11 @@ fn spawn_stream(name: &str, cfg: &StreamConfig, adopted: bool) -> Entry {
         connects: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
         clients: Mutex::new(BTreeMap::new()),
+        derive,
+        plan: Mutex::new(None),
+        video_kbps: AtomicU32::new(0),
+        height: AtomicU32::new(0),
+        hub: hub.clone(),
     });
     let task = tokio::spawn(run_source(state.clone()));
     Entry { state, task }
@@ -377,34 +429,125 @@ impl Hub {
         adopted: &BTreeMap<String, StreamConfig>,
         set_aside: &BTreeSet<String>,
     ) -> Arc<Self> {
-        let mut streams = BTreeMap::new();
-        for (name, sc) in &cfg.streams {
-            if set_aside.contains(name) {
-                info!(stream = %name, "config stream set aside: the status page manages it");
-                continue;
+        Arc::new_cyclic(|hub| {
+            let mut streams = BTreeMap::new();
+            for (name, sc) in &cfg.streams {
+                if set_aside.contains(name) {
+                    info!(stream = %name, "config stream set aside: the status page manages it");
+                    continue;
+                }
+                streams.insert(name.clone(), spawn_stream(hub, name, sc, false, None));
             }
-            streams.insert(name.clone(), spawn_stream(name, sc, false));
-        }
-        for (name, sc) in adopted {
-            if streams.contains_key(name) {
-                warn!(stream = %name, "adopted stream ignored: the config file defines this name");
-                continue;
+            for (name, sc) in adopted {
+                if streams.contains_key(name) {
+                    warn!(stream = %name, "adopted stream ignored: the config file defines this name");
+                    continue;
+                }
+                streams.insert(name.clone(), spawn_stream(hub, name, sc, true, None));
             }
-            streams.insert(name.clone(), spawn_stream(name, sc, true));
-        }
-        Arc::new(Self {
-            streams: RwLock::new(streams),
-            started: Instant::now(),
-            next_client: AtomicU64::new(1),
+            Self {
+                streams: RwLock::new(streams),
+                started: Instant::now(),
+                next_client: AtomicU64::new(1),
+                me: hub.clone(),
+                wants: RwLock::new(Default::default()),
+            }
         })
     }
 
+    /// The streams the owner set up (derived streams left out).
     pub fn streams(&self) -> Vec<Arc<StreamState>> {
-        self.streams.read().unwrap().values().map(|e| e.state.clone()).collect()
+        self.streams.read().unwrap().values().filter(|e| e.state.derive.is_none()).map(|e| e.state.clone()).collect()
+    }
+
+    /// The conversions of one stream that exist now.
+    pub fn derived_of(&self, base: &str) -> Vec<Arc<StreamState>> {
+        self.streams
+            .read()
+            .unwrap()
+            .values()
+            .filter(|e| e.state.derive.as_ref().is_some_and(|d| d.base == base))
+            .map(|e| e.state.clone())
+            .collect()
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.streams.read().unwrap().contains_key(name)
+        self.streams.read().unwrap().get(name).is_some_and(|e| e.state.derive.is_none())
+    }
+
+    /// Ends the conversions of a stream that is going away or changing.
+    fn drop_derived(streams: &mut BTreeMap<String, Entry>, base: &str) {
+        let names: Vec<String> = streams
+            .iter()
+            .filter(|(_, e)| e.state.derive.as_ref().is_some_and(|d| d.base == base))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in names {
+            if let Some(e) = streams.remove(&n) {
+                e.task.abort();
+                e.state.info.send_replace(None);
+            }
+        }
+    }
+
+    /// Sets what RTSP clients accept, by client id and by `ip\nuser agent`.
+    pub fn set_wants(&self, by_tag: Vec<(String, Want)>, by_peer: Vec<(String, Want)>) {
+        *self.wants.write().unwrap() = (by_tag.into_iter().collect(), by_peer.into_iter().collect());
+    }
+
+    /// What an RTSP client accepts: its added client's choice (by tag), else
+    /// the one set for its address and program.
+    pub fn want_for(&self, tag: Option<&str>, peer: std::net::IpAddr, user_agent: &str) -> Want {
+        let w = self.wants.read().unwrap();
+        if let Some(t) = tag
+            && let Some(want) = w.0.get(t)
+        {
+            return want.clone();
+        }
+        let ua: String = user_agent.chars().filter(|c| !c.is_control()).take(80).collect();
+        w.1.get(&format!("{peer}\n{ua}")).cloned().unwrap_or_default()
+    }
+
+    /// Ends the connections that match, on every stream and conversion, so
+    /// they reconnect and pick up changed settings. Returns how many.
+    pub fn kick(&self, matches: impl Fn(&ClientStats) -> bool) -> usize {
+        let mut n = 0;
+        for e in self.streams.read().unwrap().values() {
+            for c in e.state.client_list() {
+                if c.peer.port() != 0 && matches(&c) {
+                    c.kick.notify_one();
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Subscribes to `base` as `want` accepts it: the stream itself when it
+    /// already fits (or when `want` accepts anything), else its conversion.
+    pub fn subscribe_want(&self, base: &str, want: &Want, peer: SocketAddr, user_agent: &str) -> Option<Subscription> {
+        if want.is_any() {
+            return self.subscribe(base, peer, user_agent);
+        }
+        let st = self.get(base)?;
+        if let Some(info) = st.info_now()
+            && !convert::plan(&info, want, st.measured()).changes()
+        {
+            return self.subscribe(base, peer, user_agent);
+        }
+        let name = convert::derived_name(base, want);
+        {
+            let mut streams = self.streams.write().unwrap();
+            if !streams.contains_key(&name) {
+                let mut cfg = st.cfg.clone();
+                cfg.on_demand = true;
+                cfg.idle_secs = cfg.idle_secs.max(10);
+                let derive = Derive { base: base.to_string(), want: want.clone() };
+                streams.insert(name.clone(), spawn_stream(&self.me, &name, &cfg, false, Some(derive)));
+                info!(stream = %name, "conversion set up");
+            }
+        }
+        self.subscribe(&name, peer, user_agent)
     }
 
     /// The adopted streams, as they are saved.
@@ -424,7 +567,7 @@ impl Hub {
         if streams.contains_key(name) {
             return Err(format!("a stream named {name} already exists"));
         }
-        streams.insert(name.to_string(), spawn_stream(name, cfg, true));
+        streams.insert(name.to_string(), spawn_stream(&self.me, name, cfg, true, None));
         info!(stream = %name, "stream adopted");
         Ok(())
     }
@@ -437,7 +580,8 @@ impl Hub {
             old.task.abort();
             old.state.info.send_replace(None);
         }
-        streams.insert(name.to_string(), spawn_stream(name, cfg, adopted));
+        Self::drop_derived(&mut streams, name);
+        streams.insert(name.to_string(), spawn_stream(&self.me, name, cfg, adopted, None));
         info!(stream = %name, "stream source changed");
     }
 
@@ -448,9 +592,12 @@ impl Hub {
     /// Drops a stream of any kind and disconnects its clients. Used when a
     /// stream is renamed or a config stream is set aside.
     pub fn drop_stream(&self, name: &str) -> bool {
-        let Some(entry) = self.streams.write().unwrap().remove(name) else {
+        let mut streams = self.streams.write().unwrap();
+        Self::drop_derived(&mut streams, name);
+        let Some(entry) = streams.remove(name) else {
             return false;
         };
+        drop(streams);
         entry.task.abort();
         entry.state.info.send_replace(None);
         info!(stream = %name, "stream dropped");
@@ -468,6 +615,7 @@ impl Hub {
             Some(_) => {}
         }
         let entry = streams.remove(name).expect("checked above");
+        Self::drop_derived(&mut streams, name);
         entry.task.abort();
         // Clients watch the track description; a change ends them.
         entry.state.info.send_replace(None);
@@ -488,6 +636,7 @@ impl Hub {
             bytes: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            kick: Notify::new(),
         });
         st.clients.lock().unwrap().insert(client.id, client.clone());
         st.subscribers.fetch_add(1, Ordering::Relaxed);
@@ -559,7 +708,10 @@ async fn run_source(st: Arc<StreamState>) {
         st.set_state(SourceState::Connecting);
         let started = Instant::now();
         let connects_before = st.connects.load(Ordering::Relaxed);
-        let ended = run_session(&st, &mut clocks).await;
+        let ended = match &st.derive {
+            Some(d) => crate::converter::run(&st, d).await,
+            None => run_session(&st, &mut clocks).await,
+        };
         // Old frames must not reach a client that joins after a reconnect.
         st.key_cache.lock().unwrap().clear();
         match ended {
@@ -839,6 +991,8 @@ async fn run_session(st: &Arc<StreamState>, clocks: &mut Vec<TrackClock>) -> any
     let mut last_item = Instant::now();
     let mut unwatched_since: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut video_bytes: u64 = 0;
+    let mut rate = RateMeter::default();
     loop {
         tokio::select! {
             item = demuxed.next() => {
@@ -870,17 +1024,24 @@ async fn run_session(st: &Arc<StreamState>, clocks: &mut Vec<TrackClock>) -> any
                     _ => continue,
                 };
                 let mut video = false;
-                if let Item::Frame { data, track, .. } = &out {
+                if let Item::Frame { data, track, key, .. } = &out {
                     st.frames.fetch_add(1, Ordering::Relaxed);
                     video = info.tracks[*track].is_video();
                     if video {
                         st.video_frames.fetch_add(1, Ordering::Relaxed);
+                        video_bytes += data.len() as u64;
+                        if *key && let Some(h) = convert::height_of(info.tracks[*track].codec, data) {
+                            st.height.store(h, Ordering::Relaxed);
+                        }
                     }
                     st.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 }
                 st.publish(out, video);
             }
             _ = tick.tick() => {
+                if let Some(k) = rate.add(std::mem::take(&mut video_bytes)) {
+                    st.video_kbps.store(k, Ordering::Relaxed);
+                }
                 if last_item.elapsed() >= stall {
                     bail!("no data for {} s", stall.as_secs());
                 }
@@ -894,6 +1055,26 @@ async fn run_session(st: &Arc<StreamState>, clocks: &mut Vec<TrackClock>) -> any
                 }
             }
         }
+    }
+}
+
+/// Video bitrate over the last 8 seconds, from bytes counted each second.
+#[derive(Default)]
+pub(crate) struct RateMeter {
+    window: std::collections::VecDeque<u64>,
+}
+
+impl RateMeter {
+    /// Adds one second of bytes; the rate once 3 seconds are in.
+    pub(crate) fn add(&mut self, bytes: u64) -> Option<u32> {
+        self.window.push_back(bytes);
+        if self.window.len() > 8 {
+            self.window.pop_front();
+        }
+        (self.window.len() >= 3).then(|| {
+            let total: u64 = self.window.iter().sum();
+            (total * 8 / 1000 / self.window.len() as u64) as u32
+        })
     }
 }
 

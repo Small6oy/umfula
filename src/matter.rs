@@ -247,7 +247,7 @@ impl Matter {
             allowed.push(sub.clone());
             rings.push_str(&format!(",sub={sub}"));
         }
-        let media = tokio::spawn(crate::media::serve(listener, self.hub.clone(), allowed, label.to_string(), self.snapshots.clone()));
+        let media = tokio::spawn(crate::media::serve(listener, self.hub.clone(), allowed, label.to_string(), self.snapshots.clone(), c.want()));
         let _media = AbortOnDrop(media);
 
         let mut child = Command::new(self.bin_dir.join(BINARY))
