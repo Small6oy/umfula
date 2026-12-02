@@ -83,10 +83,11 @@ Per-stream settings:
 | `stall_secs` | `10` | Reconnect when the camera sends nothing for this long. |
 | `queue_frames` | `256` | Frames buffered per client before a slow client starts losing frames. |
 | `key_frame_cache` | `true` | Keep the video since the camera's last key frame and send it first to a new client, so the picture starts at once. See below. |
+| `key_frame_cache_max_secs` | `4` | The oldest cached key frame a new client starts from. Past this it waits for the next key frame. `0` = no limit. |
 
 Stream names may use letters, digits, `-`, `_` and `.`.
 
-**Key-frame cache.** Video can only start at a key frame, and cameras send one every one to several seconds. With the cache on, a client that joins a stream that is already running gets the frames since the last key frame straight away, then live video. The cost is memory for those frames (one key-frame interval per connected source, at most 8 MB) and a start that is behind live by up to one key-frame interval in players that do not catch up. Turn it off for a stream where the lowest delay matters more than a fast start. It does not help the first client of an on-demand stream, which still waits for the camera to connect.
+**Key-frame cache.** Video can only start at a key frame, and cameras send one every one to several seconds. With the cache on, a client that joins a stream that is already running gets the frames since the last key frame straight away, then live video. The cost is memory for those frames (one key-frame interval per connected source, at most 8 MB) and a start that is behind live by up to one key-frame interval in players that do not catch up. To keep that delay small, a client is only given the cache while its key frame is at most `key_frame_cache_max_secs` old (4 s by default); later in a long key-frame interval it waits for the next key frame instead, so a live view starts at most 4 s behind. HLS always takes the whole cache: it becomes the first segment. Turn the cache off for a stream where the lowest delay matters more than a fast start. It does not help the first client of an on-demand stream, which still waits for the camera to connect.
 
 ## Status page
 

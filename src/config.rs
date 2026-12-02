@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -74,6 +75,7 @@ impl StreamConfig {
             stall_secs: default_stall(),
             queue_frames: default_queue(),
             key_frame_cache: default_true(),
+            key_frame_cache_max_secs: default_key_cache_age(),
         }
     }
 }
@@ -134,6 +136,21 @@ pub struct StreamConfig {
     /// picture at once instead of waiting for the camera's next key frame.
     #[serde(default = "default_true")]
     pub key_frame_cache: bool,
+    /// The oldest cached key frame a new live client is started from, in
+    /// seconds. Past this it waits for the next key frame instead, so a live
+    /// view starts at most this far behind (players pace by timestamps and do
+    /// not catch up). 0 = no limit. HLS always takes the cache (it makes the
+    /// first segment at once).
+    #[serde(default = "default_key_cache_age")]
+    pub key_frame_cache_max_secs: f64,
+}
+
+impl StreamConfig {
+    /// `key_frame_cache_max_secs` as a limit; None = no limit.
+    pub fn key_cache_max_age(&self) -> Option<Duration> {
+        let s = self.key_frame_cache_max_secs;
+        (s.is_finite() && s > 0.0).then(|| Duration::from_secs_f64(s))
+    }
 }
 
 fn default_rtsp_listen() -> String {
@@ -145,6 +162,10 @@ fn default_http_listen() -> String {
 fn default_write_timeout() -> u64 {
     10
 }
+fn default_key_cache_age() -> f64 {
+    4.0
+}
+
 fn default_true() -> bool {
     true
 }
