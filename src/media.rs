@@ -4,6 +4,8 @@
 //! protocol is the one `umfula_ring.c` in rhkd speaks:
 //!
 //! - connector: `OPEN <stream>\n`, umfula answers INFO (or END);
+//!   `OPEN <stream> audio\n` opens the stream's AAC track instead (rhkd's
+//!   `audio3` ring, which its HKSV recorder takes as is);
 //! - connector, on a connection of its own: `MOTION\n`; umfula answers one
 //!   line, rvd's `ivs-status` reply for the client's main stream (see
 //!   `motion.rs`), or an empty line when it has no motion source;
@@ -13,8 +15,9 @@
 //!   PICTURE or NOPICTURE and the connection stays usable;
 //! - umfula: messages of a 16-byte header (type u8, flags u8, 0 u16,
 //!   length u32 BE, timestamp in µs i64 BE) and a payload.
-//!   Type 1 INFO `codec=h264 width=W height=H\n`, 2 FRAME (Annex-B access
-//!   unit, flags bit 0 = key frame), 3 END (reason text), 4 PICTURE (a
+//!   Type 1 INFO `codec=h264 width=W height=H\n` (audio: `codec=aac
+//!   profile=2 rate=16000 channels=1 samples=1024\n`), 2 FRAME (Annex-B access
+//!   unit, flags bit 0 = key frame; audio: one raw AAC access unit), 3 END (reason text), 4 PICTURE (a
 //!   JPEG), 5 NOPICTURE (reason text).
 //!
 //! OPEN does not hold the stream: umfula answers from what it knows, and only
@@ -84,8 +87,8 @@ async fn send(w: &mut (impl AsyncWriteExt + Unpin), kind: u8, flags: u8, ts: i64
     w.write_all(body).await
 }
 
-/// The video track and its description line.
-fn describe(info: &StreamInfo) -> Option<(usize, String)> {
+/// The video track, its description line and its RTP clock rate.
+fn describe(info: &StreamInfo) -> Option<(usize, String, u32)> {
     let (i, t) = info.tracks.iter().enumerate().find(|(_, t)| t.is_video())?;
     let codec = match t.codec {
         Codec::H264 => "h264",
@@ -98,7 +101,32 @@ fn describe(info: &StreamInfo) -> Option<(usize, String)> {
         .and_then(crate::h264::size_from_fmtp)
         .filter(|_| t.codec == Codec::H264)
         .unwrap_or((0, 0));
-    Some((i, format!("codec={codec} width={w} height={h}\n")))
+    Some((i, format!("codec={codec} width={w} height={h}\n"), 90_000))
+}
+
+/// The AAC track and its description line, from the AudioSpecificConfig in
+/// the SDP (`config=`): object type (2 = AAC-LC), sample rate and channels.
+/// rhkd decides whether it can use it (HKSV takes AAC-LC 16 kHz mono).
+fn describe_audio(info: &StreamInfo) -> Option<(usize, String, u32)> {
+    let (i, t) = info.tracks.iter().enumerate().find(|(_, t)| !t.is_video() && t.codec == Codec::Aac)?;
+    let (aot, rate, channels) = asc(t.fmtp.as_deref()?)?;
+    let samples = 1024; // AAC-LC frames; 960-sample framing is not signalled in RTP SDPs
+    Some((i, format!("codec=aac profile={aot} rate={rate} channels={channels} samples={samples}\n"), t.clock_rate))
+}
+
+/// (object type, sample rate, channels) from an fmtp's `config=` hex.
+fn asc(fmtp: &str) -> Option<(u8, u32, u8)> {
+    const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+    let hex = fmtp.split(';').find_map(|p| {
+        let (k, v) = p.trim().split_once('=')?;
+        k.trim().eq_ignore_ascii_case("config").then(|| v.trim())
+    })?;
+    let b0 = u8::from_str_radix(hex.get(0..2)?, 16).ok()?;
+    let b1 = u8::from_str_radix(hex.get(2..4)?, 16).ok()?;
+    let aot = b0 >> 3;
+    let idx = ((b0 & 7) << 1 | b1 >> 7) as usize;
+    let channels = (b1 >> 3) & 0xf;
+    Some((aot, *RATES.get(idx)?, channels))
 }
 
 async fn handle(
@@ -120,8 +148,12 @@ async fn handle(
         };
         return wr.write_all(format!("{reply}\n").as_bytes()).await;
     }
-    let Some(name) = first.strip_prefix("OPEN ").map(str::trim) else {
+    let Some(rest) = first.strip_prefix("OPEN ").map(str::trim) else {
         return send(&mut wr, END, 0, 0, b"expected OPEN").await;
+    };
+    let (name, audio) = match rest.rsplit_once(' ') {
+        Some((n, "audio")) => (n.trim(), true),
+        _ => (rest, false),
     };
     if !allowed.iter().any(|a| a == name) {
         return send(&mut wr, END, 0, 0, b"stream not allowed for this client").await;
@@ -147,14 +179,18 @@ async fn handle(
     } else {
         known
     };
-    let Some((track, line)) = known.as_deref().and_then(describe) else {
-        return send(&mut wr, END, 0, 0, b"no H.264 or H.265 video").await;
+    let described = known.as_deref().and_then(if audio { describe_audio } else { describe });
+    let Some((track, line, rate)) = described else {
+        let why: &[u8] = if audio { b"no AAC audio" } else { b"no H.264 or H.265 video" };
+        return send(&mut wr, END, 0, 0, why).await;
     };
     send(&mut wr, INFO, 0, 0, line.as_bytes()).await?;
+    let label = if audio { format!("{label} (audio)") } else { label.to_string() };
+    let label = label.as_str();
 
     let mut sub: Option<Subscription> = None;
-    let mut clock = Clock::default();
-    let mut need_key = true;
+    let mut clock = Clock::new(rate);
+    let mut need_key = !audio;
     let mut out = Vec::new();
     loop {
         let next = async {
@@ -172,11 +208,11 @@ async fn handle(
                         return send(&mut wr, END, 0, 0, b"stream removed").await;
                     };
                     info!(client = %label, stream = %name, "connector started watching");
-                    need_key = true;
-                    clock = Clock::default();
+                    need_key = !audio;
+                    clock = Clock::new(rate);
                     // Start from the cached key frame (and what followed it), so the picture comes at once.
                     for item in s.start_live() {
-                        forward(&mut wr, &item, track, &mut need_key, &mut clock, &mut out, &sub).await?;
+                        forward(&mut wr, &item, track, audio, &mut need_key, &mut clock, &mut out, &sub).await?;
                     }
                 }
                 Some("STOP") => {
@@ -198,13 +234,13 @@ async fn handle(
             },
             item = next => match item {
                 Some(Ok(item)) => {
-                    forward(&mut wr, &item, track, &mut need_key, &mut clock, &mut out, &sub).await?;
+                    forward(&mut wr, &item, track, audio, &mut need_key, &mut clock, &mut out, &sub).await?;
                 }
                 Some(Err(RecvError::Lagged(n))) => {
                     if let Some(c) = &sub {
                         c.client.dropped.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
                     }
-                    need_key = true;
+                    need_key = !audio;
                 }
                 Some(Err(RecvError::Closed)) | None => {
                     return send(&mut wr, END, 0, 0, b"stream ended").await;
@@ -222,12 +258,14 @@ fn snap_args(cmd: &str) -> (u32, u8) {
     (width, quality)
 }
 
-/// Sends one hub item to the connector if it is a frame of the video track.
-/// Before the first key frame, frames are skipped.
+/// Sends one hub item to the connector if it is a frame of its track. Video
+/// goes as Annex-B and starts at a key frame; audio (`raw`) goes as it is.
+#[allow(clippy::too_many_arguments)]
 async fn forward(
     wr: &mut (impl AsyncWriteExt + Unpin),
     item: &Item,
     track: usize,
+    raw: bool,
     need_key: &mut bool,
     clock: &mut Clock,
     out: &mut Vec<u8>,
@@ -239,9 +277,13 @@ async fn forward(
     }
     *need_key = false;
     out.clear();
-    for nal in crate::rtp::nal_units(data) {
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(nal);
+    if raw {
+        out.extend_from_slice(data);
+    } else {
+        for nal in crate::rtp::nal_units(data) {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(nal);
+        }
     }
     if let Some(c) = sub {
         c.client.frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -251,16 +293,28 @@ async fn forward(
     send(wr, FRAME, *key as u8, clock.map(*timestamp), out).await
 }
 
-/// Maps 90 kHz RTP time to µs on CLOCK_MONOTONIC_RAW, the clock rhkd uses
-/// for its RTCP sender reports. The first frame is "now".
-#[derive(Default)]
+/// Maps RTP time (`rate` Hz: 90 kHz video, the sample rate for audio) to µs
+/// on CLOCK_MONOTONIC_RAW, the clock rhkd uses for its RTCP sender reports.
+/// The first frame is "now". rhkd lines audio up with video by itself (its
+/// recorder estimates each ring's offset from when frames arrive).
 struct Clock {
+    rate: i64,
     base: Option<(i64, u32)>,
     last: u32,
     ext: i64,
 }
 
+impl Default for Clock {
+    fn default() -> Self {
+        Self::new(90_000)
+    }
+}
+
 impl Clock {
+    fn new(rate: u32) -> Self {
+        Self { rate: rate.max(1) as i64, base: None, last: 0, ext: 0 }
+    }
+
     fn map(&mut self, rtp: u32) -> i64 {
         let Some((base_us, _)) = self.base else {
             self.base = Some((monotonic_raw_us(), rtp));
@@ -270,7 +324,7 @@ impl Clock {
         };
         self.ext += rtp.wrapping_sub(self.last) as i32 as i64;
         self.last = rtp;
-        base_us + self.ext * 1_000_000 / 90_000
+        base_us + self.ext * 1_000_000 / self.rate
     }
 }
 
@@ -293,6 +347,21 @@ mod tests {
         assert_eq!(c.map(start.wrapping_add(9000)), t0 + 100_000, "wraps past u32::MAX");
         assert_eq!(c.map(start.wrapping_add(18000)), t0 + 200_000);
         assert_eq!(c.map(start.wrapping_add(9000)), t0 + 100_000, "a late frame maps back");
+    }
+
+    #[test]
+    fn audio_clock_uses_the_sample_rate() {
+        let mut c = Clock::new(16_000);
+        let t0 = c.map(1000);
+        assert_eq!(c.map(1000 + 1024), t0 + 64_000, "one AAC frame at 16 kHz is 64 ms");
+    }
+
+    #[test]
+    fn audio_specific_config() {
+        let f = "profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=1408";
+        assert_eq!(asc(f), Some((2, 16000, 1)));
+        assert_eq!(asc("config=1210"), Some((2, 44100, 2)));
+        assert_eq!(asc("mode=AAC-hbr"), None);
     }
 
     #[test]
