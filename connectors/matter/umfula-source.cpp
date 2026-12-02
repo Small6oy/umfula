@@ -68,7 +68,7 @@ bool ReadMessage(int fd, uint8_t & type, uint8_t & flags, int64_t & tsUs, std::v
 }
 
 // Connects and opens a stream; returns the socket (with the INFO text) or -1.
-int Open(const std::string & stream, std::string & info)
+int Open(const std::string & stream, std::string & info, const char * kind = nullptr)
 {
     const char * path = getenv("UMFULA_SOCK");
     if (path == nullptr || stream.empty() || strlen(path) >= sizeof(sockaddr_un::sun_path))
@@ -84,7 +84,7 @@ int Open(const std::string & stream, std::string & info)
     uint8_t type = 0, flags = 0;
     int64_t ts = 0;
     std::vector<uint8_t> body;
-    if (connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) != 0 || !SendLine(fd, "OPEN " + stream + "\n") ||
+    if (connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) != 0 || !SendLine(fd, "OPEN " + stream + (kind ? std::string(" ") + kind : std::string()) + "\n") ||
         !ReadMessage(fd, type, flags, ts, body) || type != kInfo)
     {
         if (type == kEnd)
@@ -222,24 +222,26 @@ bool UmfulaVideoSource::Describe(const char * ring, std::string & codec, uint16_
     return true;
 }
 
-bool UmfulaVideoSource::Start(const char * ring, Sink sink, bool play)
+bool UmfulaVideoSource::Start(const char * ring, Sink sink, bool play, const char * kind)
 {
     Stop();
     std::string info, stream = StreamFor(ring);
-    mFd = Open(stream, info);
+    mFd = Open(stream, info, kind);
     if (mFd < 0)
     {
-        ChipLogError(Camera, "umfula: cannot open %s (%s)", ring, stream.c_str());
+        ChipLogError(Camera, "umfula: cannot open %s (%s%s%s)", ring, stream.c_str(), kind ? " " : "", kind ? kind : "");
         return false;
     }
-    if (info.rfind("codec=h264", 0) != 0)
+    const char * want = kind ? "codec=opus" : "codec=h264";
+    if (info.rfind(want, 0) != 0)
     {
-        ChipLogError(Camera, "umfula: %s is not H.264 (%s); Matter live view needs H.264", stream.c_str(), info.c_str());
+        ChipLogError(Camera, "umfula: %s is not %s (%s)", stream.c_str(), kind ? "Opus sound" : "H.264 (Matter live view needs H.264)",
+                     info.c_str());
         close(mFd);
         mFd = -1;
         return false;
     }
-    mStream  = stream;
+    mStream  = kind ? stream + " (" + kind + ")" : stream;
     mPlaying = false;
     if (play && !SendLine(mFd, "PLAY\n"))
     {

@@ -5,6 +5,8 @@
  * from umfula over a Unix socket, the same protocol umfula's HomeKit connector (rhkd) uses:
  *
  *   app -> "OPEN <stream>\n"       umfula -> INFO "codec=h264 width=W height=H\n" (or END)
+ *   app -> "OPEN <stream> opus\n"  the stream's sound as Opus (umfula converts while playing): INFO
+ *                                  "codec=opus rate=48000 channels=1\n", FRAME = one Opus packet
  *   app -> "PLAY\n" / "STOP\n"     frames start / stop
  *   umfula -> 16-byte header (u8 type, u8 flags, u16 0, u32 length BE, i64 timestamp_us BE) + payload;
  *             type 2 FRAME = Annex-B access unit (flags bit 0 = key frame), 3 END = stream gone.
@@ -53,8 +55,9 @@ public:
     UmfulaVideoSource(const UmfulaVideoSource &)             = delete;
     UmfulaVideoSource & operator=(const UmfulaVideoSource &) = delete;
 
-    // Opens the stream; frames flow from the start only when `play` is true.
-    bool Start(const char * ring, Sink sink, bool play = true);
+    // Opens the stream; frames flow from the start only when `play` is true. `kind` "opus" opens the stream's
+    // sound as Opus packets instead of its video (the key-frame flag is then meaningless).
+    bool Start(const char * ring, Sink sink, bool play = true, const char * kind = nullptr);
     // Starts (PLAY) or pauses (STOP) the frames; does nothing when already in that state.
     void SetPlaying(bool play);
     void Stop();

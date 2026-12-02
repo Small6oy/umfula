@@ -572,4 +572,108 @@ edit("src/inet/TCPEndPointImplSockets.cpp", [
     if (res == CHIP_NO_ERROR && reuseAddr)"""),
 ], marker="UMFULA-TCPREUSE")
 
+# Sound (UMFULA-AUDIO). The example takes sound from a microphone through GStreamer, which is gone here (gst-off), so
+# under umfula it had none, and Home Assistant's AudioStreamAllocate failed with DYNAMIC_CONSTRAINT_ERROR: HA asks for
+# the most the capabilities advertise (Opus, 8 channels, 48 kHz, 32-bit) and no stream offered 32-bit. Under umfula the
+# camera advertises what umfula delivers, the camera's sound as Opus mono 48 kHz (converted from its AAC while
+# playing, `OPEN <stream> opus` on the media socket), and offers one matching stream. Its packets go to
+# DistributeAudio like the GStreamer pipeline's did, and flow only while a transport is registered for the audio
+# stream (as video, UMFULA-DEMAND).
+edit("examples/camera-app/linux/include/camera-device.h", [
+    ('    std::mutex mUmfulaMutex; // UMFULA-DEMAND: guards mUmfulaVideo',
+     '    std::mutex mUmfulaMutex; // UMFULA-DEMAND: guards mUmfulaVideo\n'
+     '    std::map<uint16_t, std::unique_ptr<UmfulaVideoSource>> mUmfulaAudio; // UMFULA-AUDIO: guarded by mUmfulaMutex'),
+], marker="UMFULA-AUDIO")
+
+edit(cpp, [
+    ("""AudioCapabilitiesStruct & CameraDevice::GetMicrophoneCapabilities()
+{""",
+     """AudioCapabilitiesStruct & CameraDevice::GetMicrophoneCapabilities()
+{
+    if (UmfulaVideoSource::Enabled()) // UMFULA-AUDIO: what umfula delivers
+    {
+        static std::array<AudioCodecEnum, 1> umfulaCodecs = { AudioCodecEnum::kOpus };
+        static std::array<uint32_t, 1> umfulaRates       = { 48000 };
+        static std::array<uint8_t, 1> umfulaDepths       = { 16 };
+        static AudioCapabilitiesStruct umfulaCapabilities = { 1, chip::Span<AudioCodecEnum>(umfulaCodecs),
+                                                              chip::Span<uint32_t>(umfulaRates), chip::Span<uint8_t>(umfulaDepths) };
+        return umfulaCapabilities;
+    }"""),
+    ("""void CameraDevice::InitializeAudioStreams()
+{""",
+     """void CameraDevice::InitializeAudioStreams()
+{
+    if (UmfulaVideoSource::Enabled()) // UMFULA-AUDIO: one stream, as the capabilities say
+    {
+        AudioStream umfulaStream = { { 1 /* Id */, StreamUsageEnum::kLiveView, AudioCodecEnum::kOpus, 1 /* mono */,
+                                       48000 /* SampleRate */, 32000 /* BitRate */, 16 /* BitDepth */, 0 /* RefCount */ },
+                                     false,
+                                     nullptr };
+        mAudioStreams.push_back(umfulaStream);
+        return;
+    }"""),
+    ("""    if (UmfulaVideoSource::Enabled())
+    {
+        ChipLogProgress(Camera, "Audio stream %u: no audio under umfula yet", streamID);
+        return CameraError::SUCCESS;
+    }""",
+     """    if (UmfulaVideoSource::Enabled()) // UMFULA-AUDIO
+    {
+        bool watched = mMediaController.GetTransportForAudioStream(streamID) != nullptr;
+        auto source  = std::make_unique<UmfulaVideoSource>();
+        bool ok      = source->Start(
+            "main",
+            [this, streamID](const uint8_t * data, size_t size, int64_t ts, bool) {
+                mMediaController.DistributeAudio(data, size, streamID, ts);
+            },
+            watched, "opus");
+        if (!ok)
+        {
+            // Video works without sound: the allocation stands, the stream stays silent.
+            ChipLogError(Camera, "Audio stream %u: umfula has no sound for this camera", streamID);
+            return CameraError::SUCCESS;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mUmfulaMutex);
+            mUmfulaAudio[streamID] = std::move(source);
+        }
+        UmfulaDemandChanged(); // a transport may have registered while the source was opening
+        return CameraError::SUCCESS;
+    }"""),
+    ("""    if (UmfulaVideoSource::Enabled())
+    {
+        return CameraError::SUCCESS;
+    }
+
+    GstElement * audioPipeline = reinterpret_cast<GstElement *>(it->audioContext);""",
+     """    if (UmfulaVideoSource::Enabled()) // UMFULA-AUDIO
+    {
+        std::unique_ptr<UmfulaVideoSource> source;
+        {
+            std::lock_guard<std::mutex> lock(mUmfulaMutex);
+            if (auto u = mUmfulaAudio.find(streamID); u != mUmfulaAudio.end())
+            {
+                source = std::move(u->second);
+                mUmfulaAudio.erase(u);
+            }
+        }
+        source.reset(); // stops the source, outside the lock
+        return CameraError::SUCCESS;
+    }
+
+    GstElement * audioPipeline = reinterpret_cast<GstElement *>(it->audioContext);"""),
+    ("""    for (auto & entry : mUmfulaVideo)
+    {
+        entry.second->SetPlaying(mMediaController.GetTransportForVideoStream(entry.first) != nullptr);
+    }""",
+     """    for (auto & entry : mUmfulaVideo)
+    {
+        entry.second->SetPlaying(mMediaController.GetTransportForVideoStream(entry.first) != nullptr);
+    }
+    for (auto & entry : mUmfulaAudio) // UMFULA-AUDIO
+    {
+        entry.second->SetPlaying(mMediaController.GetTransportForAudioStream(entry.first) != nullptr);
+    }"""),
+], marker="UMFULA-AUDIO")
+
 print("applied")
