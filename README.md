@@ -6,7 +6,7 @@ A small RTSP restreamer written in Rust. It connects to each camera once and ser
 
 *umfula* is isiNdebele for "river": one source, many channels.
 
-> **Status: early (0.11).** It relays H.264, H.265 and common audio over RTSP, and on to WebRTC, HLS, ONVIF, HomeKit and Matter clients; it takes JPEG snapshots of any stream, finds Thingino cameras on the network, and shows a live map of cameras and clients. It does no recording or transcoding. See [Limits](#limits) and [Roadmap](#roadmap).
+> **Status: early (0.12).** It relays H.264, H.265 and common audio over RTSP, and on to WebRTC, HLS, ONVIF, HomeKit and Matter clients; it takes JPEG snapshots of any stream, finds Thingino cameras on the network, and shows a live map of cameras and clients. It converts video and sound only for a client that asks for something the camera does not send, and only while that client watches. It does no recording. See [Limits](#limits) and [Roadmap](#roadmap).
 
 ## What it does
 
@@ -132,7 +132,8 @@ Things to know:
 
 - **Discovery costs nothing while nobody is looking.** It serves only the status page and API, so it runs while they are in use and stops a minute after the last request: no mDNS thread, no ONVIF probes, no checks of the cameras' RTSP port. The cameras found so far are kept, so the page shows them at once when it is opened again. A browser tab in the background does not count as looking: the page stops asking while it is hidden.
 - mDNS only reaches the local network segment, and in Docker it needs host networking.
-- An adopted stream stores the camera's IP address. Give cameras a fixed address, or remove and adopt again after it changes.
+- An adopted stream stores the camera's IP address. Give cameras a fixed address, or un-adopt and adopt again after it changes.
+- **Un-adopt** (on the camera's panel) removes every stream adopted from the camera in one go; a config-file stream it replaced comes back, with its clients. Clients added for a stream that would go have to be removed first: then nothing changes. A single stream is removed from its own panel.
 - `data_dir/adopted.json` holds camera passwords in plain text, readable by the service user only.
 - Streams in the config file cannot be changed from the page.
 
@@ -146,7 +147,8 @@ Every stream always has these links, shown under **Ways to watch** in its detail
 |---|---|
 | RTSP | `rtsp://host:8554/<stream>` |
 | WebRTC page and WHEP URL | `http://host:8555/play/<stream>`, `/whep/<stream>` |
-| HLS page and playlist | `http://host:8555/hls/<stream>`, `/hls/<stream>/index.m3u8` |
+| HLS page and playlist (H.265) | `http://host:8555/hls/<stream>`, `/hls/<stream>/index.m3u8` |
+| HLS page and playlist (H.264) | `http://host:8555/hls/<stream>@h264`, `/hls/<stream>@h264/index.m3u8` |
 | Snapshot | `http://host:8555/snapshot/<stream>.jpg` |
 
 Whatever connects shows on the map by itself, by address and program, for as long as it is connected. Open it to give it a name; the name is saved for that address and program.
@@ -158,9 +160,9 @@ Whatever connects shows on the map by itself, by address and program, for as lon
 | RTSP | Available. Gives the play URL; served by the built-in RTSP server. |
 | Apple HomeKit | Available. The stream becomes a camera in Apple Home: the page shows a setup code to enter in the Home app. Live view only for now: video passes through as the camera sends it (H.264; no sound, no re-encoding). Optionally a smaller stream of the same camera for phones and remote viewing. |
 | WebRTC (browser) | Available. A live view page (`/play/<id>`) for any browser, and a WHEP endpoint (`/whep/<id>`, RFC 9725) for WHEP players. Video as the camera sends it (H.264 everywhere; H.265 where the browser can decode it); sound only when the camera sends G.711 or Opus. |
-| HLS (browser, iPhone, TV) | Available. A player page (`/hls/<id>`) and a Low-Latency HLS playlist (`/hls/<id>/index.m3u8`) over plain HTTP, for Safari, Apple TV, VLC, hls.js or any HLS player, and for browsers that cannot get UDP through to umfula. H.264 only; sound when the camera sends AAC. |
+| HLS (browser, iPhone, TV) | Available. A player page (`/hls/<id>`) and a Low-Latency HLS playlist (`/hls/<id>/index.m3u8`) over plain HTTP, for Safari, Apple TV, VLC, hls.js or any HLS player, and for browsers that cannot get UDP through to umfula. H.265 unless the client (or the `@h264` link) asks for H.264; AAC sound. A camera that sends the other codec is converted. |
 | ONVIF camera | Available. The stream becomes an ONVIF Profile S camera with its own port and login, found by ONVIF discovery: for NVRs that add cameras over ONVIF (UniFi Protect, Home Assistant, Synology, Blue Iris). Optionally a smaller stream as the second profile. |
-| Matter | Available. The stream becomes a Matter 1.5 camera: the page shows a QR code and a manual pairing code. Live view over WebRTC and snapshots; video passes through as the camera sends it (H.264; no sound yet). Controllers: Home Assistant 2026.11+ (with the matter.js Matter Server), SmartThings; Apple, Google and Alexa have no Matter camera support yet. |
+| Matter | Available. The stream becomes a Matter 1.5 camera: the page shows a QR code and a manual pairing code. Live view over WebRTC with sound, and snapshots; video passes through as the camera sends it (H.264), sound is the camera's audio as Opus (umfula converts AAC while someone watches). Controllers: Home Assistant 2026.11+ (with the matter.js Matter Server), SmartThings; Apple, Google and Alexa have no Matter camera support yet. |
 
 **An output costs nothing until a client uses it.** RTSP starts nothing extra. Each HomeKit client runs its own [rhkd](https://github.com/Small6oy/thingino-homekit) process (about 3 MB of memory, no CPU while idle), started when the client is added and stopped when it is removed; with no HomeKit client there is no process, no open port and no mDNS responder. rhkd reads video over a Unix socket in the data folder, and only while Home is watching.
 
@@ -179,8 +181,8 @@ WebRTC details:
 HLS details:
 
 - Segments are fragmented MP4 that start at the camera's key frames, so a segment is one group of pictures and the target duration follows the camera's key-frame interval (a camera that sends a key frame every 2 s gives 2 s segments; past 12 s a segment is cut without one). Each segment is split into parts of about half a second (LL-HLS, with blocking playlist reloads and preload hints).
-- Players that support LL-HLS (hls.js, which the page uses, and Safari) stay one to three seconds behind live; others play whole segments and run further behind. The first playlist waits for one whole segment, so a new viewer starts within one key-frame interval, sooner with the key-frame cache.
-- Video must be H.264 (H.265 HLS is not built yet). AAC sound (what Thingino cameras send) is included; other audio is left out.
+- Players that support LL-HLS (hls.js, which the page uses, and Safari) stay one to three seconds behind live; others play whole segments and run further behind. The first playlist needs one whole segment: the first segment closes as soon as the key-frame cache has been muxed and it holds a second (the next one then starts without a key frame, once), so a new viewer gets the playlist in about a second on a running stream instead of waiting for the camera's next key frame.
+- Video is H.265 (`hvc1`, the parameter sets in the init segment) by default and H.264 (`avc1`) on request: `/hls/<stream>@h264`, or an added HLS client's format. umfula converts when the camera sends the other one (on the GPU, only while someone watches). All Thingino cameras send H.264 today, so the default H.265 is a conversion; use `@h264` to pass the camera's video through. The page switches to `@h264` by itself in a browser that cannot play H.265 (Firefox; Chrome without hardware decoding). Sound is AAC (converted when the camera sends something else).
 - The page shows a snapshot while the video loads, offers sound on/off, and jumps back to live when it falls behind.
 
 Snapshots:
@@ -265,6 +267,7 @@ Sources and clients can be changed from their details panel. What a form offers 
 | `PATCH /api/clients/<id>` | Change an added client: any of `name`, `stream`, `address`. |
 | `POST /api/link` | Record that a stream shows a discovered camera: `{stream, instance}`; `instance: null` forgets it. |
 | `DELETE /api/streams/<name>` | Remove an adopted stream. |
+| `DELETE /api/cameras/<instance>` | Un-adopt a camera: removes every stream adopted from it (config-file streams it replaced come back) and forgets links to it. All or nothing; refused while a stream that would go has added clients. |
 | `POST /api/clients` | Add a client. JSON body: `name`, `stream`, `output` (`rtsp`), optional `address`. |
 | `DELETE /api/clients/<id>` | Remove an added client. |
 | `GET /healthz` | Answers `ok`. |
@@ -273,7 +276,7 @@ Sources and clients can be changed from their details panel. What a form offers 
 
 - **No authentication on the server side.** Anyone who can reach the RTSP port can play every stream, and anyone who can reach the status page can adopt or remove cameras. Run it on a trusted network only.
 - **TCP only towards clients.** A client that asks for UDP gets `461 Unsupported Transport`; ffmpeg and most players then retry over TCP if allowed to.
-- **RTSP, WebRTC (LAN), HLS, ONVIF, HomeKit and Matter out.** No RTMP or SRT. WebRTC has no STUN/TURN, so it needs UDP to umfula (LAN or VPN); HLS works without. HLS is H.264 only.
+- **RTSP, WebRTC (LAN), HLS, ONVIF, HomeKit and Matter out.** No RTMP or SRT. WebRTC has no STUN/TURN, so it needs UDP to umfula (LAN or VPN); HLS works without.
 - **No back channel** (two-way audio) and no ONVIF metadata tracks.
 
 ## Roadmap
@@ -282,8 +285,7 @@ umfula is a restreamer, not an NVR: it will not record or keep footage. Point an
 
 1. Server-side authentication: a login for RTSP (and RTSPS), to come with moving the cameras onto their own network.
 2. UDP towards clients.
-3. Re-encoding per client (sound for WebRTC and HomeKit, H.265 to H.264, size caps), running only while a client that asked for it is receiving.
-4. H.265 for HLS; snapshots for HomeKit (rhkd fetching `/snapshot/`).
+3. Snapshots for HomeKit (rhkd fetching `/snapshot/`).
 
 ## How it is built
 
