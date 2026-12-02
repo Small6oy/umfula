@@ -78,15 +78,37 @@ fn rbsp(nal: &[u8], skip: usize) -> Vec<u8> {
     data
 }
 
+/// What an MP4 `hvcC` box repeats from an H.265 sequence parameter set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct H265Sps {
+    /// general_profile_space .. general_level_idc: the 12 bytes of the
+    /// general profile_tier_level, as they are in the SPS.
+    pub profile_tier_level: [u8; 12],
+    pub chroma_format: u32,
+    pub luma_bits: u32,
+    pub chroma_bits: u32,
+    pub sub_layers: u32,
+    pub temporal_id_nesting: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Picture size from an H.265 sequence parameter set NAL unit (with its 2-byte header).
 pub fn h265_sps_size(nal: &[u8]) -> Option<(u32, u32)> {
+    h265_sps(nal).map(|s| (s.width, s.height))
+}
+
+/// Parses an H.265 sequence parameter set NAL unit (with its 2-byte header).
+pub fn h265_sps(nal: &[u8]) -> Option<H265Sps> {
     if (nal.first()? >> 1) & 0x3f != 33 {
         return None;
     }
-    let mut r = Bits { data: rbsp(nal, 2), pos: 0 };
+    let data = rbsp(nal, 2);
+    let profile_tier_level: [u8; 12] = data.get(1..13)?.try_into().ok()?;
+    let mut r = Bits { data, pos: 0 };
     r.bits(4)?; // vps id
     let sub_layers = r.bits(3)?;
-    r.bit()?;
+    let temporal_id_nesting = r.bit()? == 1;
     // profile_tier_level: general part is 88 bits of profile plus 8 of level
     r.bits(32)?;
     r.bits(32)?;
@@ -126,7 +148,18 @@ pub fn h265_sps_size(nal: &[u8]) -> Option<(u32, u32)> {
         2 => (2, 1),
         _ => (1, 1),
     };
-    Some((w.checked_sub((cl + cr) * sub_w)?, h.checked_sub((ct + cb) * sub_h)?))
+    let luma_bits = r.ue()? + 8;
+    let chroma_bits = r.ue()? + 8;
+    Some(H265Sps {
+        profile_tier_level,
+        chroma_format: chroma,
+        luma_bits,
+        chroma_bits,
+        sub_layers,
+        temporal_id_nesting,
+        width: w.checked_sub((cl + cr) * sub_w)?,
+        height: h.checked_sub((ct + cb) * sub_h)?,
+    })
 }
 
 /// Parses a sequence parameter set NAL unit (with its 1-byte header).

@@ -609,7 +609,7 @@ function convLines(conv) {
   return t.map(x => x.action === 'copy' ? `${esc(x.from)} as sent` : x.action === 'drop' ? `${esc(x.from)} left out <span class="dim">(${esc(x.why || '')})</span>` : `${esc(x.from)} → <b>${esc(x.to)}</b>${x.max_height ? ' ' + x.max_height + 'p' : ''}${x.kbps ? ', ' + x.kbps + ' kbit/s' : ''}${x.rate ? ', ' + (x.rate / 1000) + ' kHz' : ''} <span class="dim">(${esc(x.why || '')})</span>`).join('<br>');
 }
 // What an output can take whatever the owner picks (WebRTC asks each browser).
-const OUTPUT_NEEDS = { homekit: 'Apple Home takes H.264 only: other video is converted.', matter: 'The Matter camera app takes H.264 only: other video is converted.', hls: 'HLS here takes H.264 and AAC: other formats are converted.', webrtc: 'Each browser says what it plays (H.264, often H.265; Opus or G.711): other formats are converted.' };
+const OUTPUT_NEEDS = { homekit: 'Apple Home takes H.264 only: other video is converted.', matter: 'The Matter camera app takes H.264 only: other video is converted.', hls: 'HLS sends H.265 (the @h264 links H.264) and AAC: a camera that sends something else is converted.', webrtc: 'Each browser says what it plays (H.264, often H.265; Opus or G.711): other formats are converted.' };
 // Motion for HomeKit (sensor and HKSV): where it comes from and what it says now.
 function motionSection(s) {
   const m = s.motion || {}, ch = m.choice || 'auto';
@@ -843,7 +843,9 @@ function streamLinks(name, only) {
   const o = location.origin, n = encodeURIComponent(name), has = id => data.outputs.some(x => x.id === id && x.available);
   const L = [{ id: 'rtsp', label: 'RTSP', url: playUrl(name) }];
   if (has('webrtc')) L.push({ id: 'webrtc', label: 'WebRTC page', url: o + '/play/' + n, open: true }, { id: 'webrtc', label: 'WebRTC WHEP URL', url: o + '/whep/' + n });
-  if (has('hls')) L.push({ id: 'hls', label: 'HLS page', url: o + '/hls/' + n, open: true }, { id: 'hls', label: 'HLS playlist', url: o + '/hls/' + n + '/index.m3u8' });
+  // HLS is H.265 by default; the @h264 links are for players without H.265 (the page switches by itself).
+  if (has('hls')) L.push({ id: 'hls', label: 'HLS page (H.265)', url: o + '/hls/' + n, open: true }, { id: 'hls', label: 'HLS playlist (H.265)', url: o + '/hls/' + n + '/index.m3u8' },
+    { id: 'hls', label: 'HLS page (H.264)', url: o + '/hls/' + n + '@h264', open: true }, { id: 'hls', label: 'HLS playlist (H.264)', url: o + '/hls/' + n + '@h264/index.m3u8' });
   if (data.snapshots) L.push({ id: 'snapshot', label: 'Snapshot (JPEG)', url: o + '/snapshot/' + n + '.jpg', open: true });
   return only ? L.filter(l => l.id === only) : L;
 }
