@@ -12,13 +12,23 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     find src -type f -exec touch {} + \
     && cargo build --release --locked && cp target/release/umfula /umfula && mkdir /data
 
-# Snapshot helper (connectors/snap): Rust, decoding with FFmpeg's libavcodec. Built on Ubuntu 24.04 to
-# link against the same FFmpeg as the runtime image.
+# A small static FFmpeg (connectors/ffmpeg/build-ffmpeg.sh): only what umfula-snap and the Matter connector use,
+# linked into them, so the runtime image carries no FFmpeg packages.
+FROM ubuntu:24.04 AS ffmpeg
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates xz-utils make gcc libc6-dev \
+        nasm \
+    && rm -rf /var/lib/apt/lists/*
+COPY connectors/ffmpeg/build-ffmpeg.sh /build-ffmpeg.sh
+RUN sh /build-ffmpeg.sh /opt/ffmpeg
+
+# Snapshot helper (connectors/snap): Rust, decoding with that FFmpeg's libavcodec (linked in statically).
 FROM ubuntu:24.04 AS snap
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gcc libc6-dev pkg-config \
-        clang libclang-dev libavcodec-dev libavformat-dev libavutil-dev \
+        clang libclang-dev \
     && rm -rf /var/lib/apt/lists/* \
     && curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
+ENV PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
 COPY connectors/snap /snap
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/snap/target,id=umfula-snap-target \
@@ -26,11 +36,11 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     && /root/.cargo/bin/cargo build --release --locked && cp target/release/umfula-snap /umfula-snap
 
 # Ubuntu 24.04 because the Matter connector (connectors/matter) is built against its libraries. They are only
-# loaded when a Matter client is added: FFmpeg (also umfula-snap), curl, OpenSSL, mbedTLS, GLib. No GStreamer:
-# the connector is built against connectors/matter/gst-off.
+# loaded when a Matter client is added: curl, OpenSSL, mbedTLS, GLib. No GStreamer (the connector is built against
+# connectors/matter/gst-off) and no FFmpeg packages (the connector and umfula-snap link connectors/ffmpeg).
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libavcodec60 libavformat60 libavutil58 libcurl4t64 libssl3t64 libmbedcrypto7t64 \
+        libcurl4t64 libssl3t64 libmbedcrypto7t64 \
         libglib2.0-0t64 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 65532 --no-create-home --shell /usr/sbin/nologin nonroot

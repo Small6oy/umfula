@@ -281,6 +281,28 @@ config("gst_off") {
   ]'''),
 ], marker="UMFULA-GSTOFF")
 
+# Small static FFmpeg (UMFULA-FFMIN): build.sh builds connectors/ffmpeg into third_party/ffmpeg-min; the app links
+# it instead of the system FFmpeg, whose packages bring about 150 MB of codecs umfula never uses.
+edit("examples/camera-app/linux/BUILD.gn", [
+    ('''pkg_config("ffmpeg") {
+  packages = [
+    "libavformat",
+    "libavcodec",
+    "libavutil",
+  ]
+}''', '''# UMFULA-FFMIN: the small static FFmpeg from umfula\'s connectors/ffmpeg (built by build.sh).
+config("ffmpeg") {
+  include_dirs = [ "${chip_root}/examples/camera-app/linux/third_party/ffmpeg-min/include" ]
+  lib_dirs = [ "${chip_root}/examples/camera-app/linux/third_party/ffmpeg-min/lib" ]
+  libs = [
+    "avformat",
+    "avcodec",
+    "avutil",
+    "m",
+  ]
+}'''),
+], marker="UMFULA-FFMIN")
+
 # Video only while somebody watches. The SDK starts a video stream when a controller allocates it and stops it only
 # on deallocation; Home Assistant keeps its allocation, so the camera would pull from umfula around the clock. Under
 # umfula the stream is opened at allocation and plays only while a transport (WebRTC session, push recording) is

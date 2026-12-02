@@ -13,8 +13,8 @@ with the changes in this folder:
 Pinned SDK commit: `485596b9` (2026-12-01).
 
 The app does not use GStreamer: under umfula nothing is captured, encoded or decoded in it, so it compiles against
-`gst-off/`, a stand-in for the GStreamer declarations the stock code needs, in which nothing can be created. It needs
-FFmpeg's libraries (stock recording code), libcurl and GLib at run time; the umfula image installs them.
+`gst-off/`, a stand-in for the GStreamer declarations the stock code needs, in which nothing can be created. Its FFmpeg (stock recording code) is the small
+static build from `connectors/ffmpeg`, linked in; libcurl and GLib come from the umfula image.
 
 Commissioning uses the SDK's test vendor ID and test device attestation certificates. Development controllers and
 Home Assistant accept them; certified commercial controllers may warn or refuse.

@@ -11,7 +11,8 @@ publish = false
 
 [dependencies]
 # Decoding only: FFmpeg's libavcodec, the one part that stays C ("format" is needed for ffmpeg-next to build).
-ffmpeg-next = { version = "8", default-features = false, features = ["codec", "format"] }
+# "static": links the small FFmpeg from connectors/ffmpeg (found through PKG_CONFIG_PATH), no shared libraries.
+ffmpeg-next = { version = "8", default-features = false, features = ["codec", "format", "static"] }
 jpeg-encoder = "0.7"
 
 [profile.release]
