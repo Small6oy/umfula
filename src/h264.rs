@@ -63,6 +63,72 @@ impl Bits {
     }
 }
 
+/// Removes emulation prevention bytes (00 00 03) after a NAL header of `skip` bytes.
+fn rbsp(nal: &[u8], skip: usize) -> Vec<u8> {
+    let mut data = Vec::with_capacity(nal.len());
+    let mut zeros = 0;
+    for &b in nal.get(skip..).unwrap_or(&[]) {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        data.push(b);
+    }
+    data
+}
+
+/// Picture size from an H.265 sequence parameter set NAL unit (with its 2-byte header).
+pub fn h265_sps_size(nal: &[u8]) -> Option<(u32, u32)> {
+    if (nal.first()? >> 1) & 0x3f != 33 {
+        return None;
+    }
+    let mut r = Bits { data: rbsp(nal, 2), pos: 0 };
+    r.bits(4)?; // vps id
+    let sub_layers = r.bits(3)?;
+    r.bit()?;
+    // profile_tier_level: general part is 88 bits of profile plus 8 of level
+    r.bits(32)?;
+    r.bits(32)?;
+    r.bits(32)?;
+    let mut present = Vec::new();
+    for _ in 0..sub_layers {
+        present.push((r.bit()?, r.bit()?));
+    }
+    if sub_layers > 0 {
+        for _ in sub_layers..8 {
+            r.bits(2)?;
+        }
+    }
+    for (profile, level) in present {
+        if profile == 1 {
+            r.bits(32)?;
+            r.bits(32)?;
+            r.bits(24)?;
+        }
+        if level == 1 {
+            r.bits(8)?;
+        }
+    }
+    r.ue()?; // sps id
+    let chroma = r.ue()?;
+    if chroma == 3 {
+        r.bit()?;
+    }
+    let w = r.ue()?;
+    let h = r.ue()?;
+    let (mut cl, mut cr, mut ct, mut cb) = (0, 0, 0, 0);
+    if r.bit()? == 1 {
+        (cl, cr, ct, cb) = (r.ue()?, r.ue()?, r.ue()?, r.ue()?);
+    }
+    let (sub_w, sub_h) = match chroma {
+        1 => (2, 2),
+        2 => (2, 1),
+        _ => (1, 1),
+    };
+    Some((w.checked_sub((cl + cr) * sub_w)?, h.checked_sub((ct + cb) * sub_h)?))
+}
+
 /// Parses a sequence parameter set NAL unit (with its 1-byte header).
 pub fn sps_size(nal: &[u8]) -> Option<(u32, u32)> {
     if nal.first()? & 0x1f != 7 {

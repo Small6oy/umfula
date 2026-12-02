@@ -32,6 +32,10 @@ pub struct Saved {
     /// program (`ip\nuser agent`) -> label.
     #[serde(default)]
     pub client_labels: BTreeMap<String, String>,
+    /// What clients that just connect accept (`ip\nuser agent` -> format
+    /// spec such as `h265.aac`); missing = the stream as it is.
+    #[serde(default)]
+    pub client_formats: BTreeMap<String, String>,
     /// Streams known to show a discovered camera through another route
     /// (a restreamer): stream name -> camera instance name.
     #[serde(default)]
