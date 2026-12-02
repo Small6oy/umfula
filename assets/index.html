@@ -187,6 +187,14 @@
   #linkrows .lk .copybtn { background: var(--flow); border-color: var(--flow); color: #fff; font-weight: 600; }
   #linkrows .lk .copybtn:hover { filter: brightness(1.1); }
   .lk code { user-select: all; -webkit-user-select: all; }
+  /* The same look for the links on a stream's panel, a little more compact. */
+  .links .lk { padding: 9px 10px 9px 12px; border: 1px solid color-mix(in srgb, var(--flow) 55%, var(--line)); border-left: 4px solid var(--flow); background: color-mix(in srgb, var(--flow) 10%, var(--raised)); }
+  .links .lk b { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--flow); }
+  .links .lk code { margin-top: 2px; font-size: 13px; font-weight: 600; color: var(--text); }
+  .links .lk .copybtn { background: var(--flow); border-color: var(--flow); color: #fff; font-weight: 600; }
+  .links .lk .copybtn:hover { filter: brightness(1.1); }
+  .links .lk span { flex-direction: column; align-items: stretch; gap: 5px; text-align: center; }
+  #linkrows .lk { padding: 12px; } #linkrows .lk code { font-size: 14px; margin-top: 3px; } #linkrows .lk span { flex-direction: row; }
   /* A title that is renamed in place. */
   h2.ed { display: flex; align-items: center; gap: 8px; cursor: text; border-radius: 8px; margin-left: -6px; padding: 2px 6px; width: fit-content; max-width: calc(100% - 30px); transition: background .12s; }
   h2.ed span { min-width: 0; overflow-wrap: anywhere; border-bottom: 1px dashed transparent; }
@@ -196,6 +204,7 @@
   h2.ed:hover .pen, h2.ed:focus-visible .pen { color: var(--acc); }
   h2.ed:focus-visible { box-shadow: 0 0 0 2px var(--flow); }
   .edin { display: block; width: calc(100% - 36px); margin: 0 0 3px -6px; padding: 2px 6px; font-size: 18px; font-weight: 700; line-height: 1.25; letter-spacing: -.01em; color: var(--text); background: var(--sunken); border: 1px solid var(--flow); border-radius: 8px; box-shadow: 0 0 0 3px color-mix(in srgb, var(--flow) 25%, transparent); outline: none; }
+  .ednote { font-size: 12px; color: var(--text-2); background: color-mix(in srgb, var(--warning) 12%, transparent); border-left: 3px solid var(--warning); border-radius: 8px; padding: 6px 9px; margin: 6px 0 4px; }
 </style>
 </head>
 <body>
@@ -719,7 +728,7 @@ function addForm(stream) {
 let titleEdit = false;
 function titleHtml(text, edit) {
   if (!edit) return `<h2>${esc(text)}</h2>`;
-  return `<h2 class="ed" tabindex="0" role="button" title="Click to rename" data-kind="${esc(edit.kind)}" data-key="${esc(edit.key)}" data-value="${esc(edit.value || '')}" data-hint="${esc(edit.hint || '')}"><span>${esc(text)}</span><svg class="pen" viewBox="0 0 16 16" aria-hidden="true"><path d="M11.2 2.3l2.5 2.5-7.9 7.9-3.2.7.7-3.2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg></h2>`;
+  return `<h2 class="ed" tabindex="0" role="button" title="Click to rename" data-kind="${esc(edit.kind)}" data-key="${esc(edit.key)}" data-value="${esc(edit.value || '')}" data-hint="${esc(edit.hint || '')}" data-note="${esc(edit.note || '')}"><span>${esc(text)}</span><svg class="pen" viewBox="0 0 16 16" aria-hidden="true"><path d="M11.2 2.3l2.5 2.5-7.9 7.9-3.2.7.7-3.2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg></h2>`;
 }
 function renderDetail() {
   const el = $('detail'), as = $('aside');
@@ -737,14 +746,14 @@ function renderDetail() {
     const s = model.byName.get(selected.id);
     if (!s) { select(null); return; }
     const url = `rtsp://${location.hostname}:${data.rtsp_port}/${s.name}`;
-    html = `<h2>${esc(s.name)}</h2><div class="sub">${esc(s.source)}</div>
+    html = `${titleHtml(s.name, s.editable.name && { kind: 'stream', key: s.name, value: s.name, hint: s.name, note: 'This name is part of the play URL, so every link of this stream changes with it' + (s.client_list.length ? ', and the ' + s.client_list.length + (s.client_list.length === 1 ? ' client' : ' clients') + ' watching now will be cut off until given the new address' : '') + '. Letters, digits, - _ and . only. Enter saves, Esc cancels.' })}<div class="sub">${esc(s.source)}</div>
       <div class="status"><span class="dot ${esc(s.state)}"></span>${esc(STATE_TEXT[s.state] || s.state)}${s.live_secs != null ? ' for ' + fmtDur(s.live_secs) : ''}${s.on_demand ? ' · on demand' : ''}</div>
       ${s.last_error ? `<div class="err">Last error: ${esc(s.last_error)}</div>` : ''}
       <div class="tiles">${tile('Coming in', fmtRate(s.state === 'live' ? s.inRate : 0))}${tile('Going out', fmtRate(s.outRate))}${tile('Clients', s.client_list.length)}${tile('Video', s.fps == null || s.state !== 'live' ? '–' : s.fps.toFixed(1) + ' <small>frames/s</small>')}</div>
+      <h3>Ways to watch</h3>${linkRows(streamLinks(s.name))}<div class="dim" style="font-size:12px;margin-top:6px">Always there, for any number of clients. They cost nothing until someone connects.</div>
       <h3>In and out, last 2 minutes</h3>${chart('s:' + s.name, true, 'In', 'Out')}
       <h3>Clients</h3>${s.client_list.length ? `<table><tr><th>Client</th><th class="n">Rate</th><th class="n">Sent</th><th class="n">Dropped</th></tr>${clientRows(s.client_list, false)}</table>` : '<div class="dim">Nobody is watching this stream.</div>'}
       ${data.snapshots ? snapSection(s) : ''}
-      <h3>Ways to watch</h3>${linkRows(streamLinks(s.name))}<div class="dim" style="font-size:12px;margin-top:6px">Always there, for any number of clients. They cost nothing until someone connects.</div>
       <h3>Stream</h3><dl><dt>Tracks</dt><dd>${s.tracks.length ? s.tracks.map(esc).join(', ') : 'not known yet'}</dd><dt>Received</dt><dd>${fmtSize(s.bytes)} in ${s.frames} frames</dd><dt>Source connects</dt><dd>${s.connects}</dd><dt>Dropped for slow clients</dt><dd>${s.dropped}</dd><dt>Defined in</dt><dd>${s.adopted ? (s.replaced_config ? 'adopted from this page, in place of the config-file stream of this name (removing it brings that one back)' : 'adopted from this page') : 'the config file'}</dd>${s.linked_camera ? `<dt>Same camera as</dt><dd>${esc(s.linked_camera)}, through ${esc(s.source_host)}</dd>` : ''}</dl>${linkBox(s)}
       <h3>Added clients</h3>${(data.clients || []).filter(a => a.stream === s.name).map(a => `<div><button class="rowbtn" data-sel="client" data-id="${esc(model.clients.find(g => g.added && g.added.id === a.id)?.id || 'ac:' + a.id)}">${esc(a.name)}</button> <span class="dim">${esc(outLabel(a.output))}</span></div>`).join('') || '<div class="dim">None.</div>'}
       <div class="actions"><button class="btn primary" id="addfor" data-stream="${esc(s.name)}">Add a client for this stream</button>${s.editable.name ? '<button class="btn" id="editstreambtn">Edit</button>' : ''}${s.adopted ? `<button class="btn danger" id="remove" data-name="${esc(s.name)}">${s.replaced_config ? 'Undo changes (use the config file again)' : 'Remove stream'}</button>` : ''}</div><div id="msg"></div>`;
@@ -818,7 +827,7 @@ function snapSection(s) {
   const sn = snaps[s.name], full = '/snapshot/' + encodeURIComponent(s.name) + '.jpg';
   return `<h3>Snapshot</h3>${sn && sn.url ? `<img src="${esc(sn.url)}" alt="Snapshot of ${esc(s.name)}" style="width:100%;max-width:640px;border-radius:8px;display:block;margin:6px 0">` : ''}${sn && sn.err ? `<div class="err">${esc(sn.err)}</div>` : ''}
     <div class="actions"><button class="btn" id="snapbtn" data-stream="${esc(s.name)}">${sn && sn.url ? 'Take a new one' : 'Take a snapshot'}</button><a class="btn" href="${esc(full)}" target="_blank" rel="noopener">Full size</a></div>
-    <div class="dim" style="font-size:12px;margin-top:4px">A JPEG of the stream now, decoded from its last key frame on. Any client can fetch <code>${esc(location.origin + full)}</code> (add <code>?width=640</code> for a smaller one).</div>`;
+    <div class="dim" style="font-size:12px;margin-top:4px">A JPEG of the stream now, decoded from its last key frame on. Add <code>?width=640</code> to the snapshot link above for a smaller one.</div>`;
 }
 function wireCopy(el) {
   el.querySelectorAll('#copy, .copybtn').forEach(copy => copy.onclick = async () => { try { await navigator.clipboard.writeText(copy.dataset.url); copy.textContent = 'Copied'; } catch { copy.textContent = copy.id ? 'Copy failed: select the URL above' : 'Failed'; } });
@@ -885,24 +894,28 @@ function wire(el) {
       titleEdit = true;
       const inp = document.createElement('input');
       inp.type = 'text'; inp.className = 'edin'; inp.maxLength = 64; inp.autocomplete = 'off'; inp.value = ed.dataset.value; inp.placeholder = ed.dataset.hint; inp.setAttribute('aria-label', 'Name');
-      ed.hidden = true; ed.after(inp); inp.focus(); inp.select();
+      ed.hidden = true; ed.after(inp);
+      if (ed.dataset.note) { const n = document.createElement('div'); n.className = 'ednote'; n.textContent = ed.dataset.note; inp.after(n); }
+      inp.focus(); inp.select();
       let done = false;
       const stop = () => { done = true; titleEdit = false; };
       const cancel = () => { if (done) return; stop(); detailKey = ''; renderDetail(); };
       const save = async () => {
         if (done) return;
         const v = inp.value.trim(), kind = ed.dataset.kind, k = ed.dataset.key;
-        if (v === ed.dataset.value || (kind === 'client' && !v)) return cancel();
+        if (v === ed.dataset.value || (kind !== 'clabel' && kind !== 'label' && !v)) return cancel();
         inp.disabled = true;
-        const r = kind === 'client' ? await post('PATCH', '/api/clients/' + encodeURIComponent(k), { name: v })
+        const r = kind === 'stream' ? await post('PATCH', '/api/streams/' + encodeURIComponent(k), { name: v })
+          : kind === 'client' ? await post('PATCH', '/api/clients/' + encodeURIComponent(k), { name: v })
           : await post('POST', '/api/labels', kind === 'clabel' ? { client: k, label: v || null } : { host: k, label: v || null });
-        if (r.ok) { stop(); await reopen(selected); return; }
+        if (r.ok) { stop(); await reopen(kind === 'stream' ? { type: 'stream', id: r.j.name || v } : selected); return; }
         inp.disabled = false; inp.focus();
-        let m = inp.nextElementSibling; if (!m || !m.classList.contains('err')) { m = document.createElement('div'); m.className = 'err'; inp.after(m); }
+        let m = el.querySelector('.ederr'); if (!m) { m = document.createElement('div'); m.className = 'err ederr'; (inp.nextElementSibling && inp.nextElementSibling.classList.contains('ednote') ? inp.nextElementSibling : inp).after(m); }
         m.textContent = r.j.error || 'The name could not be saved.';
       };
       inp.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); save(); } else if (e.key === 'Escape') { e.stopPropagation(); cancel(); } };
-      inp.onblur = () => { if (!inp.disabled) save(); };
+      // A stream's rename changes addresses, so only Enter saves it; clicking away cancels.
+      inp.onblur = () => { if (inp.disabled) return; if (ed.dataset.kind === 'stream') cancel(); else save(); };
     };
     ed.onclick = start;
     ed.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); start(); } };
