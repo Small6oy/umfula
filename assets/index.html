@@ -176,6 +176,22 @@
   .err, .okmsg { border-radius: 9px; padding: 7px 10px; margin-top: 10px; border-left: 3px solid; }
   .err { background: color-mix(in srgb, var(--critical) 10%, transparent); }
   .okmsg { background: color-mix(in srgb, var(--good) 10%, transparent); }
+  /* Client panel: one card per stream, with what goes out to this client and its own edit. */
+  .scard { border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; margin-top: 8px; }
+  .scard.editing { border-color: var(--flow); }
+  .scard .top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+  .scard .top .r { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .scard .meta { font-size: 12px; color: var(--text-2); }
+  .scard .outwrap { display: flex; align-items: flex-end; gap: 10px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+  .outrows { flex: 1; min-width: 0; display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; font-size: 12.5px; align-items: baseline; }
+  .outrows .k { color: var(--text-2); }
+  .outrows .v { overflow-wrap: anywhere; }
+  .tag { display: inline-block; font-size: 11px; border-radius: 999px; padding: 0 8px; margin-left: 4px; background: var(--sunken); color: var(--text-2); white-space: nowrap; }
+  .tag.conv { background: color-mix(in srgb, var(--conv) 16%, transparent); color: var(--conv); font-weight: 600; }
+  .scard .setnote { font-size: 12px; color: var(--text-2); margin-top: 6px; }
+  .scard form { margin-top: 8px; border-top: 1px solid var(--line); }
+  .scard form input[type=number] { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); margin-top: 2px; }
+  .btn.small { padding: 3px 10px; font-size: 12.5px; flex: none; }
   details.keep { border: 1px solid var(--line); border-radius: 10px; padding: 8px 11px; }
   details.keep[open] { padding-bottom: 12px; }
   details.keep > summary { font-weight: 500; color: var(--text); }
@@ -561,7 +577,7 @@ function loop(now) { if (!reduced.matches && !document.hidden) draw(now); reques
 // ---- details panel
 let detailKey = '';
 function select(sel) {
-  selected = sel; detailKey = ''; formState = null; editing = null; titleEdit = false;
+  selected = sel; detailKey = ''; formState = null; editing = null; titleEdit = false; fmtEdit = null;
   // The address keeps the selection, so a details panel can be linked to.
   history.replaceState(null, '', sel ? '#' + sel.type + '=' + encodeURIComponent(sel.id) : location.pathname);
   renderDetail(); draw(); if (listView) renderList();
@@ -609,38 +625,80 @@ function motionSection(s) {
     <div class="dim" style="font-size:12px">For HomeKit's motion sensor and recording (HKSV). Only moving objects count, so a parked car is not motion. Nothing connects until a HomeKit client asks.</div>`;
 }
 
-function formatSection(g) {
-  const a = g.added;
-  const target = a ? 'ac:' + a.id : g.key;
-  const can = a ? data.clients_enabled : !g.tag && data.adopt_enabled;
-  const spec = a ? a.format || '' : (data.client_formats || {})[g.key] || '';
-  const parts = spec.split('.');
-  const has = p => parts.includes(p);
+// "H264/90000" -> video "H.264 1440p"; "mpeg4-generic/16000/1" -> sound "AAC 16 kHz"
+function trackLabel(t, height) {
+  const [enc, rate] = t.split('/'), e = enc.toLowerCase();
+  if (e === 'h264' || e === 'h265') return { media: 'video', text: (e === 'h264' ? 'H.264' : 'H.265') + (height ? ' ' + height + 'p' : '') };
+  const name = e === 'mpeg4-generic' || e === 'mp4a-latm' ? 'AAC' : e === 'opus' ? 'Opus' : e === 'pcma' || e === 'pcmu' ? 'G.711' : e === 'l16' ? 'PCM' : enc;
+  return { media: 'audio', text: name + (+rate ? ' ' + rate / 1000 + ' kHz' : '') };
+}
+// What one client gets of one stream, a line per track: video and sound, as sent or converted.
+function outRows(s, conv) {
+  const row = (media, text, tag, cls) => `<span class="k">${media === 'video' ? 'Video' : 'Sound'}</span><span class="v">${text} <span class="tag ${cls || ''}">${tag}</span></span>`;
+  const plan = conv && conv.converts && conv.plan && conv.plan.tracks;
+  // The plan names the codec only: add the picture size the stream comes in at
+  // (and for sound the rate, when the stream has one sound track).
+  const sound = s ? s.tracks.map(t => trackLabel(t)).filter(t => t.media === 'audio') : [];
+  const from = x => x.media === 'video' ? esc(x.from) + (s && s.height ? ' ' + s.height + 'p' : '') : sound.length === 1 && sound[0].text.startsWith(x.from) ? esc(sound[0].text) : esc(x.from);
+  if (plan) return plan.map(x => x.action === 'copy' ? row(x.media, from(x), 'as sent')
+    : x.action === 'drop' ? row(x.media, `<s>${from(x)}</s>`, 'left out')
+    : row(x.media, `${from(x)} → <b>${esc(x.to)}</b>${x.max_height ? ' ' + x.max_height + 'p' : ''}${x.kbps ? ', ' + x.kbps + ' kbit/s' : ''}${x.rate ? ' ' + x.rate / 1000 + ' kHz' : ''}`, 'converted', 'conv')).join('');
+  const tracks = s ? s.tracks.map(t => trackLabel(t, s.height)) : [];
+  if (!tracks.length) return `<span class="k">Output</span><span class="v dim">shown once the stream has been seen</span>`;
+  return tracks.map(t => row(t.media, esc(t.text), 'as sent')).join('') + (tracks.some(t => t.media === 'audio') ? '' : `<span class="k">Sound</span><span class="v dim">none from the camera</span>`);
+}
+// The output chosen for one stream of a client: an added client has one for itself;
+// a client that just connects has one per stream, else one for all its streams.
+function savedSpec(g, stream) {
+  if (g.added) return g.added.format || '';
+  const one = (data.client_stream_formats || {})[g.key + '\n' + stream];
+  return one != null ? one : (data.client_formats || {})[g.key] || '';
+}
+let fmtEdit = null;          // the stream whose output is being changed in the client panel
+let awaiting = null;         // a client asked to reconnect after its output changed: keep its panel meanwhile
+function fmtForm(g, stream, count) {
+  const a = g.added, parts = savedSpec(g, stream).split('.'), has = p => parts.includes(p);
   const video = parts.find(p => /^h26[45](\+h26[45])?$/.test(p)) || '';
   const height = (parts.find(p => /^\d+p$/.test(p)) || '').replace('p', '');
   const kbps = (parts.find(p => /^\d+k$/.test(p)) || '').replace('k', '');
   const a0 = has('noaudio') ? 'noaudio' : parts.find(p => /^(aac|opus|pcmu|pcma|g711|pcmu\+pcma|pcma\+pcmu)$/.test(p)) || '';
   const audio = /pcm/.test(a0) ? 'g711' : a0;
-  const seen = new Set();
-  const gets = g.conns.length ? g.conns.map(c => {
-    const conv = c.converted;
-    const key = c.stream + (conv ? conv.spec : '');
-    if (seen.has(key)) return ''; seen.add(key);
-    if (!conv || !conv.converts) return `<div><b>${esc(c.stream)}</b>: as the camera sends it${conv ? ' (it already fits)' : ''}</div>`;
-    return `<div><b>${esc(c.stream)}</b>, converted <span class="dot ${esc(conv.state)}" style="display:inline-block;vertical-align:middle"></span><div style="margin:2px 0 0 10px">${convLines(conv)}</div>${conv.last_error ? `<div class="err">${esc(conv.last_error)}</div>` : ''}</div>`;
-  }).join('') : '<div class="dim">Shown while it is connected.</div>';
   const opt = (v, cur, label) => `<option value="${v}"${v === cur ? ' selected' : ''}>${label}</option>`;
-  const need = a && OUTPUT_NEEDS[a.output] ? `<div class="dim" style="font-size:12px;margin-top:6px">${OUTPUT_NEEDS[a.output]}</div>` : '';
-  const off = !data.converter ? '<div class="dim" style="font-size:12px;margin-top:6px">This build of umfula has no converter: streams that need converting fail with a message.</div>' : '';
-  const showForm = can && (!a || ['rtsp', 'onvif', 'homekit', 'matter', 'webrtc'].includes(a.output));
-  const form = showForm && (!a || ['rtsp', 'onvif', 'homekit', 'matter', 'webrtc'].includes(a.output)) ? `<form id="fmtform" data-target="${esc(target)}" class="keep">
-    <div class="grid2"><label>Video<select name="video">${opt('', video, 'As the camera sends it')}${opt('h264', video, 'H.264')}${opt('h265', video, 'H.265 (smaller)')}</select></label>
+  const need = a && OUTPUT_NEEDS[a.output] ? `<div class="dim" style="font-size:12px;margin-top:8px">${OUTPUT_NEEDS[a.output]}</div>` : '';
+  return `<form id="fmtform" data-target="${esc(a ? 'ac:' + a.id : g.key)}" data-stream="${a ? '' : esc(stream)}">
+    <div class="grid2"><label>Video<select name="video">${opt('', video, 'As sent')}${opt('h264', video, 'H.264')}${opt('h265', video, 'H.265')}</select></label>
     <label>Picture size<select name="height">${opt('', height, 'As sent')}${['1440', '1080', '720', '480', '360'].map(h => opt(h, height, 'Up to ' + h + 'p')).join('')}</select></label>
     <label>Bitrate cap (kbit/s)<input type="number" name="kbps" min="64" max="100000" step="50" value="${esc(kbps)}" placeholder="none"></label>
     <label>Sound<select name="audio">${opt('', audio, 'As sent')}${opt('aac', audio, 'AAC')}${opt('opus', audio, 'Opus')}${opt('g711', audio, 'G.711')}${opt('noaudio', audio, 'No sound')}</select></label></div>
-    <div class="dim" style="font-size:12px;margin-top:6px">Converted only when the stream does not already fit: an H.265 camera goes to an H.265 client as it is. One conversion serves every client that wants the same thing, and runs only while one is watching.</div>
-    <div class="actions"><button class="btn primary" type="submit">Save format</button></div><div id="msg"></div></form>` : '';
-  return `<h3>Format</h3><dl><dt>Wants</dt><dd>${spec ? esc(describeSpec(spec)) : 'the stream as the camera sends it'}</dd></dl>${need}<div style="margin-top:6px">${gets}</div>${form}${off}`;
+    ${!a && count > 1 ? `<label style="color:var(--text);margin-top:10px"><input type="checkbox" name="all">Use this for all streams of this client</label>` : ''}${need}
+    <div class="dim" style="font-size:12px;margin-top:8px">A track is converted only when it does not already fit. Saving makes the client reconnect${a ? '' : ' to this stream'}.</div>
+    <div class="actions"><button class="btn primary" type="submit">Save</button><button class="btn" type="button" id="fmtcancel">Cancel</button></div><div id="msg"></div></form>`;
+}
+// One card per stream of a client: rate and totals, what goes out, and a Change button for that output.
+function streamCards(g) {
+  const a = g.added, names = [];
+  const add = n => { if (n && !names.includes(n)) names.push(n); };
+  if (a) add(a.stream);
+  g.conns.forEach(c => add(c.stream));
+  // A stream with its own saved output stays listed while the client is away from it.
+  if (!a && g.key) for (const k of Object.keys(data.client_stream_formats || {})) if (k.startsWith(g.key + '\n')) { const n = k.slice(g.key.length + 1); if (data.streams.some(s => s.name === n)) add(n); }
+  const can = editing !== 'client' && (a ? data.clients_enabled && ['rtsp', 'onvif', 'homekit', 'matter', 'webrtc'].includes(a.output) : !g.tag && data.adopt_enabled);
+  const cards = names.map(n => {
+    const s = data.streams.find(s => s.name === n), conns = g.conns.filter(c => c.stream === n);
+    const conv = (conns.find(c => c.converted) || {}).converted;
+    const spec = savedSpec(g, n), open = can && fmtEdit === n;
+    // An added client has one output for itself, changed on its own stream's card.
+    const mine = !a || n === a.stream;
+    const rs = conns.map(c => c.rate), rate = rs.every(r => r == null) ? null : rs.reduce((x, r) => x + (r || 0), 0);
+    const meta = conns.length ? `${conns.some(c => c.playing) ? 'playing' : 'not playing'} · ${fmtDur(Math.max(...conns.map(c => c.connected_secs)))} · ${fmtSize(conns.reduce((x, c) => x + c.bytes, 0))} sent · ${conns.reduce((x, c) => x + c.dropped, 0)} dropped${conns.length > 1 ? ' · ' + conns.length + ' connections' : ''}` : 'not connected now';
+    const note = !mine ? '' : spec && !(conv && conv.converts) ? `<div class="setnote">Set to ${esc(describeSpec(spec))}${conns.length ? (conv ? ': the stream already fits, so nothing is converted' : ': used from its next connection') : ': used when it connects'}.</div>`
+      : !spec && conv && conv.converts ? `<div class="setnote">Converted because ${a ? esc(outLabel(a.output)) + ' needs it' : 'the play URL asks for it'}.</div>` : '';
+    const state = conv && conv.converts && conv.state !== 'live' ? `<div class="setnote"><span class="dot ${esc(conv.state)}" style="display:inline-block;vertical-align:middle"></span> Conversion ${esc(STATE_TEXT[conv.state] || conv.state).toLowerCase()}</div>` : '';
+    return `<div class="scard${open ? ' editing' : ''}"><div class="top"><button class="rowbtn" data-sel="stream" data-id="${esc(n)}">${esc(n)}</button><span class="r">${conns.length ? fmtRate(rate) : ''}</span></div><div class="meta">${meta}</div>
+      <div class="outwrap"><div class="outrows">${outRows(s, conv)}</div>${can && mine && !open ? `<button class="btn small" type="button" data-fmt="${esc(n)}">Change</button>` : ''}</div>${note}${state}${conv && conv.last_error ? `<div class="err">${esc(conv.last_error)}</div>` : ''}${open ? fmtForm(g, n, names.length) : ''}</div>`;
+  }).join('');
+  const off = !data.converter ? '<div class="dim" style="font-size:12px;margin-top:6px">This build of umfula has no converter: streams that need converting fail with a message.</div>' : '';
+  return `<h3>Streams and what goes out</h3>${cards || '<div class="dim">No stream yet.</div>'}${off}`;
 }
 function describeSpec(spec) {
   return spec.split('.').map(p => /^\d+p$/.test(p) ? 'up to ' + p : /^\d+k$/.test(p) ? 'up to ' + p.slice(0, -1) + ' kbit/s' : p === 'noaudio' ? 'no sound' : p.split('+').map(c => c === 'g711' ? 'G.711' : CODEC_OUT[c] || c).filter((v, i, a) => a.indexOf(v) === i).join(' or ')).join(', ');
@@ -853,12 +911,15 @@ function renderDetail() {
     if (editing === 'stream' && s.editable.name) html = editStreamForm(s);
   } else if (selected.type === 'client') {
     const g = model.clients.find(g => g.id === selected.id);
-    if (!g) { select(null); return; }
-    const sent = g.conns.reduce((a, c) => a + c.bytes, 0), dropped = g.conns.reduce((a, c) => a + c.dropped, 0);
-    if (g.added && !g.conns.length) html = `${titleHtml(g.added.name, data.clients_enabled && { kind: 'client', key: g.added.id, value: g.added.name, hint: g.added.name })}<div class="sub">${esc(outLabel(g.added.output))} client of ${esc(g.added.stream)}</div><div class="status"><span class="dot"></span>${g.added.homekit ? esc(hkState(g.added.homekit)) : g.added.matter ? esc(mtState(g.added.matter)) : g.added.webrtc ? esc(rtcState(g.added.webrtc)) : g.added.hls ? esc(hlsState(g.added.hls)) : 'Not connected'}</div>${editing === 'client' ? '' : formatSection(g)}${addedSection(g.added, false)}`;
+    // After its output was changed a client reconnects: it is gone for a moment, so keep its panel.
+    if (g) { if (awaiting && awaiting.id === selected.id) awaiting = null; }
+    else if (!(awaiting && awaiting.id === selected.id && Date.now() < awaiting.until)) { awaiting = null; select(null); return; }
+    const sent = g ? g.conns.reduce((a, c) => a + c.bytes, 0) : 0, dropped = g ? g.conns.reduce((a, c) => a + c.dropped, 0) : 0;
+    if (!g) html = `<h2>${esc(awaiting.title)}</h2><div class="status"><span class="dot connecting"></span>Reconnecting with the new output</div><div class="dim" style="margin-top:10px">The output was saved and the client was asked to reconnect. It shows here again as soon as it is back.</div>`;
+    else if (g.added && !g.conns.length) html = `${titleHtml(g.added.name, data.clients_enabled && { kind: 'client', key: g.added.id, value: g.added.name, hint: g.added.name })}<div class="sub">${esc(outLabel(g.added.output))} client of ${esc(g.added.stream)}</div><div class="status"><span class="dot"></span>${g.added.homekit ? esc(hkState(g.added.homekit)) : g.added.matter ? esc(mtState(g.added.matter)) : g.added.webrtc ? esc(rtcState(g.added.webrtc)) : g.added.hls ? esc(hlsState(g.added.hls)) : 'Not connected'}</div>${streamCards(g)}${addedSection(g.added, false)}`;
     else html = `${g.added ? titleHtml(g.added.name, data.clients_enabled && { kind: 'client', key: g.added.id, value: g.added.name, hint: g.added.name }) : titleHtml(g.label || g.ip, !g.tag && data.adopt_enabled && { kind: 'clabel', key: g.key, value: g.label, hint: g.ip })}<div class="sub">${g.added || g.label ? esc(g.ip) + ' · ' : ''}${esc(g.ua || 'unknown client')}</div>
       <div class="tiles">${tile('Receiving', fmtRate(g.rate))}${tile('Connections', g.conns.length)}${tile('Sent in total', fmtSize(sent))}${tile('Frames dropped', dropped)}</div>
-      <h3>Streams</h3><table><tr><th>Stream</th><th class="n">Rate</th><th class="n">Sent</th><th class="n">Dropped</th></tr>${clientRows(g.conns, true)}</table>${editing === 'client' ? '' : formatSection(g)}${g.added ? addedSection(g.added, true) : ''}`;
+      ${streamCards(g)}${g.added ? addedSection(g.added, true) : ''}`;
   } else if (selected.type === 'hub') {
     html = `<h2>umfula</h2><div class="sub">Version ${esc(data.version)} · running for ${fmtDur(Math.floor(data.uptime_ms / 1000))}</div>
       <div class="tiles">${tile('Coming in', fmtRate(model.hub.inRate))}${tile('Going out', fmtRate(model.hub.outRate))}${tile('Streams live', model.hub.live + ' <small>of ' + model.streams.length + '</small>')}${tile('Clients', model.hub.clients)}</div>
@@ -983,17 +1044,20 @@ function wire(el) {
     const r = await post('POST', '/api/motion', { stream: f.dataset.stream, source });
     if (r.ok) { formState = null; await reopen(selected); } else say(f, r.j, 'The motion source could not be saved.');
   });
-  // The panel keeps redrawing until the format is being changed.
-  // Touching the format form at all (even opening a dropdown, which Safari does not focus) keeps it from refreshing.
-  const ff = el.querySelector('#fmtform'); if (ff) ff.oninput = ff.onchange = ff.onpointerdown = ff.onfocusin = () => { formState = formState || {}; };
+  // A stream card's Change button opens that stream's output form in the card; the panel stops redrawing while it is open.
+  el.querySelectorAll('[data-fmt]').forEach(b => b.onclick = () => { fmtEdit = b.dataset.fmt; formState = {}; detailKey = ''; renderDetail(); });
+  const fc = el.querySelector('#fmtcancel'); if (fc) fc.onclick = () => { fmtEdit = null; formState = null; detailKey = ''; renderDetail(); };
   once('#fmtform', async (f, fd) => {
     const parts = [fd.get('video'), fd.get('height') ? fd.get('height') + 'p' : '', fd.get('kbps') ? Math.round(+fd.get('kbps')) + 'k' : '', fd.get('audio')].filter(Boolean);
     const format = parts.join('.');
     const t = f.dataset.target;
+    const body = { client: t, format };
+    if (f.dataset.stream && !fd.get('all')) body.stream = f.dataset.stream;
+    const title = (el.querySelector('h2') || {}).textContent || 'Client';
     const r = t.startsWith('ac:')
       ? await post('PATCH', '/api/clients/' + encodeURIComponent(t.slice(3)), { format })
-      : await post('POST', '/api/client-format', { client: t, format });
-    if (r.ok) { formState = null; await reopen(selected); } else say(f, r.j, 'The format could not be saved.');
+      : await post('POST', '/api/client-format', body);
+    if (r.ok) { const sel = selected; awaiting = { id: sel.id, title, until: Date.now() + 20000 }; await reopen(sel); } else say(f, r.j, 'The output could not be saved.');
   });
   once('#editclient', async (f, fd) => {
     const r = await post('PATCH', '/api/clients/' + encodeURIComponent(f.dataset.id), { name: fd.get('name').trim(), stream: fd.get('stream'), address: (fd.get('address') || '').trim() });

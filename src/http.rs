@@ -121,9 +121,9 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
 /// rates from two polls and `uptime_ms`.
 async fn streams(State(app): State<App>) -> impl IntoResponse {
     let all = app.hub.streams();
-    let (links, replaced, origins, labels, client_labels, client_formats) = {
+    let (links, replaced, origins, labels, client_labels, client_formats, client_stream_formats) = {
         let saved = app.saved.lock().await;
-        (saved.links.clone(), saved.replaced.clone(), saved.origins.clone(), saved.labels.clone(), saved.client_labels.clone(), saved.client_formats.clone())
+        (saved.links.clone(), saved.replaced.clone(), saved.origins.clone(), saved.labels.clone(), saved.client_labels.clone(), saved.client_formats.clone(), saved.client_stream_formats.clone())
     };
     let found = app.discovery.list();
     let can_edit = app.data_dir.is_some();
@@ -266,6 +266,7 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
         "labels": labels,
         "client_labels": client_labels,
         "client_formats": client_formats,
+        "client_stream_formats": client_stream_formats,
         "converter": crate::converter::available(),
         "motion_sources": app.motion.configured(),
         "streams": list,
@@ -906,25 +907,26 @@ struct LabelRequest {
 /// Tells the hub what RTSP clients accept: added clients by id, and
 /// clients that just connect by address and program.
 pub fn sync_wants(app: &App, saved: &store::Saved) {
-    let by_peer = saved
-        .client_formats
-        .iter()
-        .filter_map(|(k, f)| crate::convert::Want::parse(f).ok().map(|w| (k.clone(), w)))
-        .collect();
-    app.hub.set_wants(app.clients.tag_wants(), by_peer);
+    let (by_peer, by_peer_stream) = saved.peer_wants();
+    app.hub.set_wants(app.clients.tag_wants(), by_peer, by_peer_stream);
 }
 
 #[derive(Deserialize)]
 struct ClientFormatRequest {
     /// `ip\nuser agent` of a client that just connects.
     client: String,
+    /// One of its streams; missing = all its streams (which also clears
+    /// what was set for single streams).
+    #[serde(default)]
+    stream: Option<String>,
     /// `h265.720p.aac`; empty or missing = as the camera sends it.
     #[serde(default)]
     format: Option<String>,
 }
 
-/// Sets what a client that just connects (no added client) accepts. Its
-/// connections are asked to reconnect, so the change applies at once.
+/// Sets what a client that just connects (no added client) accepts, for one
+/// of its streams or for all of them. The connections it changes are asked
+/// to reconnect, so the change applies at once.
 async fn set_client_format(State(app): State<App>, Json(req): Json<ClientFormatRequest>) -> Response {
     let Some(dir) = app.data_dir.clone() else {
         return error(StatusCode::CONFLICT, "editing is off: set data_dir in the config file");
@@ -939,11 +941,32 @@ async fn set_client_format(State(app): State<App>, Json(req): Json<ClientFormatR
             Err(e) => return error(StatusCode::BAD_REQUEST, e),
         },
     };
+    let stream = req.stream.as_deref().filter(|s| !s.is_empty());
+    if let Some(s) = stream
+        && !app.hub.contains(s)
+    {
+        return error(StatusCode::NOT_FOUND, format!("no stream named {s}"));
+    }
     let mut saved = app.saved.lock().await;
-    if want.is_any() {
-        saved.client_formats.remove(&req.client);
-    } else {
-        saved.client_formats.insert(req.client.clone(), want.spec());
+    match stream {
+        Some(s) => {
+            let key = format!("{}\n{s}", req.client);
+            // "As it is" needs saving only where it overrides a client-wide choice.
+            if want.is_any() && !saved.client_formats.contains_key(&req.client) {
+                saved.client_stream_formats.remove(&key);
+            } else {
+                saved.client_stream_formats.insert(key, want.spec());
+            }
+        }
+        None => {
+            let own = format!("{}\n", req.client);
+            saved.client_stream_formats.retain(|k, _| !k.starts_with(&own));
+            if want.is_any() {
+                saved.client_formats.remove(&req.client);
+            } else {
+                saved.client_formats.insert(req.client.clone(), want.spec());
+            }
+        }
     }
     saved.streams = app.hub.adopted();
     if let Err(e) = store::save(&dir, &saved) {
@@ -951,8 +974,10 @@ async fn set_client_format(State(app): State<App>, Json(req): Json<ClientFormatR
     }
     sync_wants(&app, &saved);
     let (ip, ua) = req.client.split_once('\n').unwrap_or(("", ""));
-    let kicked = app.hub.kick(|c| c.peer.ip().to_string() == ip && c.user_agent == ua && c.tag.get().is_none());
-    Json(json!({ "client": req.client, "format": (!want.is_any()).then(|| want.spec()), "wants": want.describe(), "reconnecting": kicked }))
+    let kicked = app.hub.kick(|on, c| {
+        stream.is_none_or(|s| s == on) && c.peer.ip().to_string() == ip && c.user_agent == ua && c.tag.get().is_none()
+    });
+    Json(json!({ "client": req.client, "stream": stream, "format": (!want.is_any()).then(|| want.spec()), "wants": want.describe(), "reconnecting": kicked }))
         .into_response()
 }
 
@@ -1049,7 +1074,7 @@ async fn edit_client(
         Ok(c) => {
             if format_changed {
                 sync_wants(&app, &_guard);
-                let kicked = app.hub.kick(|s| s.tag.get().map(String::as_str) == Some(id.as_str()));
+                let kicked = app.hub.kick(|_, s| s.tag.get().map(String::as_str) == Some(id.as_str()));
                 if kicked > 0 {
                     info!(client = %c.name, kicked, "client format changed: connections asked to reconnect");
                 }

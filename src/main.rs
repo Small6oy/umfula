@@ -139,14 +139,8 @@ async fn main() -> anyhow::Result<()> {
     if !clients.list().is_empty() {
         info!("{} added client(s) from the data folder", clients.list().len());
     }
-    hub.set_wants(
-        clients.tag_wants(),
-        saved
-            .client_formats
-            .iter()
-            .filter_map(|(k, f)| convert::Want::parse(f).ok().map(|w| (k.clone(), w)))
-            .collect(),
-    );
+    let (by_peer, by_peer_stream) = saved.peer_wants();
+    hub.set_wants(clients.tag_wants(), by_peer, by_peer_stream);
     let rtsp = tokio::spawn(rtsp::serve(cfg.rtsp.clone(), hub.clone()));
     let http = if cfg.http.listen.is_empty() {
         tokio::spawn(std::future::pending())
