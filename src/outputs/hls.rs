@@ -13,8 +13,14 @@
 //! group of pictures and the target duration follows the camera's key-frame
 //! interval. Parts of about half a second (LL-HLS) keep the delay near a
 //! second or two in players that support them (hls.js, Safari); others play
-//! whole segments, further behind. Video must be H.264; audio is included
-//! when it is AAC (as Thingino cameras send it), otherwise left out.
+//! whole segments, further behind. Video is H.265 unless the client asks for
+//! H.264 (`/hls/<stream>@h264` for a stream's own player); a camera that
+//! sends the other codec is converted. Audio is AAC (converted if needed).
+//!
+//! The first segment closes as soon as the cached frames (everything since
+//! the camera's last key frame) have been muxed and it holds a second, so
+//! the first playlist does not wait for the camera's next key frame. The
+//! next segment then starts without a key frame, once.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -83,10 +89,21 @@ impl Hls {
 
     /// Every stream has a player of its own, under the stream's name:
     /// nothing has to be added first. Made the first time it is asked for.
+    /// `<stream>@<format>` is the same with a format of its own, e.g.
+    /// `entrance-cam@h264` for browsers without H.265.
     fn ensure(&self, id: &str) {
         let mut map = self.clients.lock().unwrap();
-        if !map.contains_key(id) && self.hub.get(id).is_some() {
-            map.insert(id.to_string(), Entry { cfg: ClientConfig::for_stream(id, "hls"), session: None });
+        if map.contains_key(id) {
+            return;
+        }
+        let (stream, format) = match id.split_once('@') {
+            Some((s, f)) if crate::convert::Want::parse(f).is_ok() => (s, Some(f.to_string())),
+            Some(_) => return,
+            None => (id, None),
+        };
+        if self.hub.get(stream).is_some() {
+            let cfg = ClientConfig { id: id.to_string(), name: id.to_string(), format, ..ClientConfig::for_stream(stream, "hls") };
+            map.insert(id.to_string(), Entry { cfg, session: None });
         }
     }
 
@@ -280,7 +297,7 @@ impl Session {
 /// Feeds the stream into the client's muxer until nobody is watching.
 async fn run(hub: &Hub, cfg: &ClientConfig, s: &Session) -> anyhow::Result<()> {
     let label = format!("HLS: {}", cfg.name);
-    // HLS here takes H.264 and AAC: anything else comes from a conversion.
+    // The client's codec (H.265 unless it asked for H.264) and AAC: anything else comes from a conversion.
     let mut sub = hub
         .subscribe_want(&cfg.stream, &cfg.want(), SocketAddr::from(([127, 0, 0, 1], 0)), &label)
         .await
@@ -293,9 +310,7 @@ async fn run(hub: &Hub, cfg: &ClientConfig, s: &Session) -> anyhow::Result<()> {
         })?,
     };
     let (vi, vtrack) = video::video_track(&info).ok_or_else(|| anyhow::anyhow!("{} has no video", cfg.stream))?;
-    if vtrack.codec != Codec::H264 {
-        anyhow::bail!("{} sends H.265; HLS here needs H.264 for now", cfg.stream);
-    }
+    let codec = vtrack.codec;
     let mut params = video::param_sets(vtrack);
     let audio = info.tracks.iter().enumerate().find_map(|(i, t)| aac(t).map(|a| (i, a)));
     let target = sub
@@ -316,7 +331,10 @@ async fn run(hub: &Hub, cfg: &ClientConfig, s: &Session) -> anyhow::Result<()> {
     loop {
         let item = match backlog.pop_front() {
             Some(i) => Ok(i),
-            None => tokio::select! {
+            None => {
+                // The cache is muxed: the first segment may close now.
+                s.muxer.lock().unwrap().caught_up = true;
+                tokio::select! {
                 r = sub.rx.recv() => r,
                 _ = check.tick() => {
                     if s.idle() {
@@ -324,7 +342,8 @@ async fn run(hub: &Hub, cfg: &ClientConfig, s: &Session) -> anyhow::Result<()> {
                     }
                     continue;
                 }
-            },
+                }
+            }
         };
         let item = match item {
             Ok(i) => i,
@@ -341,21 +360,42 @@ async fn run(hub: &Hub, cfg: &ClientConfig, s: &Session) -> anyhow::Result<()> {
                 if !key {
                     continue;
                 }
-                if !params.iter().any(|p| video::nal_type(Codec::H264, p) == 7) {
-                    params = crate::rtp::nal_units(data).into_iter().filter(|n| matches!(n[0] & 0x1f, 7 | 8)).map(<[u8]>::to_vec).collect();
+                // Parameter sets from the SDP, else from the key frame itself.
+                let (vps_t, sps_t, pps_t) = if codec == Codec::H265 { (32, 33, 34) } else { (0, 7, 8) };
+                let has = |ps: &[Vec<u8>], t| ps.iter().any(|p| video::nal_type(codec, p) == t);
+                if !has(&params, sps_t) || !has(&params, pps_t) || (codec == Codec::H265 && !has(&params, vps_t)) {
+                    params = crate::rtp::nal_units(data)
+                        .into_iter()
+                        .filter(|n| [vps_t, sps_t, pps_t].contains(&video::nal_type(codec, n)) && video::nal_type(codec, n) != 0)
+                        .map(<[u8]>::to_vec)
+                        .collect();
                 }
-                let sps = params.iter().find(|p| p[0] & 0x1f == 7).cloned();
-                let pps = params.iter().find(|p| p[0] & 0x1f == 8).cloned();
-                let (Some(sps), Some(pps)) = (sps, pps) else {
-                    anyhow::bail!("{} gives no H.264 parameter sets", cfg.stream);
+                let find = |t| params.iter().find(|p| video::nal_type(codec, p) == t).cloned();
+                let (Some(sps), Some(pps)) = (find(sps_t), find(pps_t)) else {
+                    anyhow::bail!("{} gives no {} parameter sets", cfg.stream, if codec == Codec::H265 { "H.265" } else { "H.264" });
                 };
-                let (width, height) = crate::h264::sps_size(&sps).unwrap_or((1920, 1080));
-                let init = fmp4::init(&fmp4::Video { sps, pps, width, height }, audio.as_ref().map(|(_, a)| a));
+                let (hevc, (width, height)) = if codec == Codec::H265 {
+                    let vps = find(vps_t).ok_or_else(|| anyhow::anyhow!("{} gives no H.265 VPS", cfg.stream))?;
+                    let info = crate::h264::h265_sps(&sps).ok_or_else(|| anyhow::anyhow!("{}: unreadable H.265 SPS", cfg.stream))?;
+                    let size = (info.width, info.height);
+                    (Some((vps, info)), size)
+                } else {
+                    (None, crate::h264::sps_size(&sps).unwrap_or((1920, 1080)))
+                };
+                let init = fmp4::init(&fmp4::Video { hevc, sps, pps, width, height }, audio.as_ref().map(|(_, a)| a));
                 s.muxer.lock().unwrap().init = Some(Bytes::from(init));
                 started = true;
             }
             let t = vclock.map(*timestamp);
             last_video = t;
+            // hvc1: the parameter sets are in the init segment, not the samples.
+            let stripped;
+            let data = if codec == Codec::H265 {
+                stripped = without_params(data);
+                &stripped[..]
+            } else {
+                &data[..]
+            };
             if s.muxer.lock().unwrap().video(t, data, *key) {
                 s.bump();
             }
@@ -374,6 +414,18 @@ async fn run(hub: &Hub, cfg: &ClientConfig, s: &Session) -> anyhow::Result<()> {
             s.muxer.lock().unwrap().audio(t, data);
         }
     }
+}
+
+/// A frame (4-byte length-prefixed H.265 NAL units) without its VPS, SPS and PPS.
+fn without_params(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for nal in crate::rtp::nal_units(data) {
+        if !matches!(video::nal_type(Codec::H265, nal), 32..=34) {
+            out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            out.extend_from_slice(nal);
+        }
+    }
+    out
 }
 
 /// AAC audio described by the SDP (mpeg4-generic with a config).
@@ -434,6 +486,10 @@ struct Muxer {
     segment_start: u64,
     /// After lost frames: wait for a key frame and start a new segment.
     need_key: bool,
+    /// The cached frames are all in: the first segment may close early.
+    caught_up: bool,
+    /// The first segment was closed early (once per muxer).
+    quick_done: bool,
 }
 
 impl Muxer {
@@ -451,6 +507,8 @@ impl Muxer {
             part_independent: false,
             segment_start: 0,
             need_key: true,
+            caught_up: false,
+            quick_done: false,
         }
     }
 
@@ -506,6 +564,12 @@ impl Muxer {
         } else if key && in_segment >= MIN_SEGMENT {
             self.close_part();
             self.new_segment(t);
+        } else if !self.quick_done && self.caught_up && self.segments.len() == 1 && in_segment >= MIN_SEGMENT {
+            // The first playlist needs a whole segment: close the first one
+            // now instead of at the camera's next key frame.
+            self.close_part();
+            self.new_segment(t);
+            self.quick_done = true;
         } else if in_segment + duration as u64 > target {
             // A key-frame interval longer than the target: cut without one.
             self.close_part();
@@ -631,6 +695,34 @@ mod tests {
             m.video(i * 90_000 / fps, &[0, 0, 0, 1, 0x41], i % (gop * fps) == 0);
             m.audio(i * 16_000 / fps, b"aa");
         }
+    }
+
+    #[test]
+    fn first_segment_closes_early_once_the_cache_is_in() {
+        // A 10 s key-frame interval: the first playlist would wait for the next key frame.
+        let mut m = Muxer::new(4);
+        m.caught_up = true;
+        feed(&mut m, 3.0, 20, 10);
+        let done: Vec<f64> = m.segments.iter().filter(|s| s.done).map(Segment::duration).collect();
+        assert_eq!(done.len(), 1, "only the first segment closes early");
+        assert!((1.0..1.2).contains(&done[0]), "{done:?}");
+        assert!(m.has_media());
+        // Before the cache is in, nothing closes early.
+        let mut m = Muxer::new(4);
+        feed(&mut m, 3.0, 20, 10);
+        assert!(!m.has_media());
+    }
+
+    #[test]
+    fn h265_frames_lose_their_parameter_sets() {
+        let nal = |t: u8, len: usize| {
+            let mut v = (len as u32 + 2).to_be_bytes().to_vec();
+            v.extend_from_slice(&[t << 1, 1]);
+            v.extend(std::iter::repeat_n(0xaa, len));
+            v
+        };
+        let frame: Vec<u8> = [nal(32, 3), nal(33, 4), nal(34, 2), nal(19, 10)].concat();
+        assert_eq!(without_params(&frame), nal(19, 10));
     }
 
     #[test]

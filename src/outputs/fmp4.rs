@@ -1,11 +1,15 @@
-//! Fragmented MP4 (CMAF) writing for HLS: an init segment (H.264 video and
-//! optional AAC audio) and moof+mdat fragments. Only what HLS players need.
+//! Fragmented MP4 (CMAF) writing for HLS: an init segment (H.264 or H.265
+//! video and optional AAC audio) and moof+mdat fragments. Only what HLS
+//! players need.
 
 pub const VIDEO_ID: u32 = 1;
 pub const AUDIO_ID: u32 = 2;
 pub const VIDEO_RATE: u32 = 90_000;
 
 pub struct Video {
+    /// H.265 only: the video parameter set and what its SPS says (`hvc1`);
+    /// without them the track is H.264 (`avc1`).
+    pub hevc: Option<(Vec<u8>, crate::h264::H265Sps)>,
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
     pub width: u32,
@@ -105,7 +109,7 @@ pub fn init(v: &Video, a: Option<&Audio>) -> Vec<u8> {
             o.extend_from_slice(&[0; 24]);
             u32(o, 3);
         });
-        trak(o, VIDEO_ID, VIDEO_RATE, Some((v.width, v.height)), |o| avc1(o, v));
+        trak(o, VIDEO_ID, VIDEO_RATE, Some((v.width, v.height)), |o| visual(o, v));
         if let Some(a) = a {
             trak(o, AUDIO_ID, a.rate, None, |o| mp4a(o, a));
         }
@@ -188,8 +192,10 @@ fn trak(o: &mut Vec<u8>, id: u32, rate: u32, size: Option<(u32, u32)>, entry: im
     });
 }
 
-fn avc1(o: &mut Vec<u8>, v: &Video) {
-    bx(o, b"avc1", |o| {
+/// The video sample entry: `avc1`, or `hvc1` for H.265 (the tag Apple's
+/// players need; parameter sets then live here, not in the samples).
+fn visual(o: &mut Vec<u8>, v: &Video) {
+    bx(o, if v.hevc.is_some() { b"hvc1" } else { b"avc1" }, |o| {
         o.extend_from_slice(&[0; 6]);
         u16(o, 1);
         o.extend_from_slice(&[0; 16]);
@@ -202,6 +208,10 @@ fn avc1(o: &mut Vec<u8>, v: &Video) {
         o.extend_from_slice(&[0; 32]);
         u16(o, 0x0018);
         u16(o, 0xffff);
+        if let Some((vps, sps)) = &v.hevc {
+            hvcc(o, vps, &v.sps, &v.pps, sps);
+            return;
+        }
         bx(o, b"avcC", |o| {
             let s = &v.sps;
             o.extend_from_slice(&[1, s.get(1).copied().unwrap_or(66), s.get(2).copied().unwrap_or(0), s.get(3).copied().unwrap_or(30)]);
@@ -213,6 +223,29 @@ fn avc1(o: &mut Vec<u8>, v: &Video) {
             u16(o, v.pps.len() as u16);
             o.extend_from_slice(&v.pps);
         });
+    });
+}
+
+/// HEVCDecoderConfigurationRecord (ISO/IEC 14496-15, 8.3.3.1).
+fn hvcc(o: &mut Vec<u8>, vps: &[u8], sps_nal: &[u8], pps: &[u8], sps: &crate::h264::H265Sps) {
+    bx(o, b"hvcC", |o| {
+        o.push(1);
+        o.extend_from_slice(&sps.profile_tier_level);
+        u16(o, 0xf000); // min_spatial_segmentation_idc 0
+        o.push(0xfc); // parallelismType 0
+        o.push(0xfc | (sps.chroma_format as u8 & 3));
+        o.push(0xf8 | (sps.luma_bits.saturating_sub(8) as u8 & 7));
+        o.push(0xf8 | (sps.chroma_bits.saturating_sub(8) as u8 & 7));
+        u16(o, 0); // avgFrameRate unknown
+        // constantFrameRate 0, numTemporalLayers, temporalIdNested, 4-byte NAL lengths
+        o.push((((sps.sub_layers as u8 + 1) & 7) << 3) | (u8::from(sps.temporal_id_nesting) << 2) | 3);
+        o.push(3);
+        for (kind, nal) in [(32u8, vps), (33, sps_nal), (34, pps)] {
+            o.push(0x80 | kind); // array_completeness: all of this type are here
+            u16(o, 1);
+            u16(o, nal.len() as u16);
+            o.extend_from_slice(nal);
+        }
     });
 }
 
@@ -298,8 +331,34 @@ mod tests {
     }
 
     #[test]
+    fn h265_init_is_hvc1() {
+        let sps = crate::h264::H265Sps {
+            profile_tier_level: [1, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 120],
+            chroma_format: 1,
+            luma_bits: 8,
+            chroma_bits: 8,
+            sub_layers: 0,
+            temporal_id_nesting: true,
+            width: 1280,
+            height: 720,
+        };
+        let v = Video { hevc: Some((vec![0x40, 1, 0xc], sps)), sps: vec![0x42, 1, 1], pps: vec![0x44, 1], width: 1280, height: 720 };
+        let b = init(&v, None);
+        boxes(&b);
+        let at = b.windows(4).position(|w| w == b"hvcC").expect("hvcC");
+        let rec = &b[at + 4..];
+        assert_eq!(rec[0], 1);
+        assert_eq!(&rec[1..13], &v.hevc.as_ref().unwrap().1.profile_tier_level);
+        assert_eq!(rec[16], 0xfd, "4:2:0");
+        assert_eq!(rec[21] & 7, 0b111, "1 layer, nested, 4-byte lengths");
+        assert_eq!(rec[22], 3, "VPS, SPS and PPS arrays");
+        assert_eq!(rec[23], 0x80 | 32);
+        assert!(b.windows(4).any(|w| w == b"hvc1") && !b.windows(4).any(|w| w == b"avc1"));
+    }
+
+    #[test]
     fn init_has_both_tracks() {
-        let v = Video { sps: vec![0x67, 0x64, 0, 0x28, 1], pps: vec![0x68, 1], width: 1920, height: 1080 };
+        let v = Video { hevc: None, sps: vec![0x67, 0x64, 0, 0x28, 1], pps: vec![0x68, 1], width: 1920, height: 1080 };
         let a = Audio { rate: 16000, channels: 1, config: vec![0x14, 0x08] };
         let b = init(&v, Some(&a));
         let top: Vec<_> = boxes(&b).into_iter().map(|(t, _)| t).collect();

@@ -24,7 +24,12 @@
 <div id="bar"><b>{{NAME}}</b><span id="state">Loading…</span><button id="live" hidden>Go live</button><button id="sound">Sound on</button><button id="again" hidden>Try again</button></div>
 <script src="/hls.light.min.js"></script>
 <script>
-const src = '/hls/{{ID}}/index.m3u8';
+const id = '{{ID}}', src = '/hls/' + id + '/index.m3u8';
+// The plain link is H.265. A browser that cannot play it (Firefox, Chrome without hardware support) gets the
+// H.264 version of the same stream instead.
+const HEVC = 'video/mp4; codecs="hvc1.1.6.L120.90"';
+const hevcOk = (window.MediaSource && MediaSource.isTypeSupported(HEVC)) || document.createElement('video').canPlayType(HEVC) !== '';
+if (!id.includes('@') && !hevcOk) location.replace('/hls/' + id + '@h264' + location.search);
 const v = document.getElementById('v'), state = document.getElementById('state');
 const sound = document.getElementById('sound'), again = document.getElementById('again'), live = document.getElementById('live');
 let hls = null, quietTimer = null;

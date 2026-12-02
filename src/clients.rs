@@ -166,7 +166,12 @@ impl ClientConfig {
 
     /// What this client gets: its output's fixed needs with the owner's choice.
     pub fn want(&self) -> Want {
-        Want::merge(&output_want(&self.output), &self.own_want())
+        let mut own = self.own_want();
+        // HLS: H.265 unless the owner chose H.264 for this client.
+        if self.output == "hls" && own.video.is_empty() {
+            own.video = vec![VideoCodec::H265];
+        }
+        Want::merge(&output_want(&self.output), &own)
     }
 }
 
@@ -176,7 +181,8 @@ pub fn output_want(output: &str) -> Want {
     match output {
         // rhkd (HomeKit) and the Matter camera app take H.264 only.
         "homekit" | "matter" => Want::video(&[VideoCodec::H264]),
-        "hls" => Want { video: vec![VideoCodec::H264], audio: vec![AudioCodec::Aac], ..Default::default() },
+        // HLS plays H.264 or H.265 (hvc1); which one is the client's choice, H.265 by default (see want).
+        "hls" => Want { video: vec![VideoCodec::H264, VideoCodec::H265], audio: vec![AudioCodec::Aac], ..Default::default() },
         _ => Want::default(),
     }
 }
@@ -556,6 +562,18 @@ fn save(dir: &Path, list: &[ClientConfig]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hls_is_h265_unless_the_client_chose_h264() {
+        let mut c = ClientConfig::for_stream("cam", "hls");
+        assert_eq!(c.want().video, [VideoCodec::H265]);
+        c.format = Some("h264".into());
+        assert_eq!(c.want().video, [VideoCodec::H264]);
+        c.format = Some("h265.720p".into());
+        assert_eq!((c.want().video, c.want().max_height), (vec![VideoCodec::H265], Some(720)));
+        // Other outputs keep taking the stream as it is.
+        assert!(ClientConfig::for_stream("cam", "rtsp").want().video.is_empty());
+    }
 
     #[test]
     fn live_view_sub_is_the_same_cameras_smaller_stream() {
