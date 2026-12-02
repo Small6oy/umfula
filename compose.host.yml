@@ -19,8 +19,11 @@ services:
     volumes:
       - ./umfula.toml:/config/umfula.toml:ro
       - umfula-data:/data
+      # The host's CA bundle, which trusts the home CA (https://frigate.lan for motion).
+      - /etc/ssl/certs/ca-certificates.crt:/etc/ssl/host-ca-certificates.crt:ro
     environment:
       UMFULA_LOG: info
+      SSL_CERT_FILE: /etc/ssl/host-ca-certificates.crt
 
 volumes:
   umfula-data:

@@ -29,7 +29,7 @@ listen = "0.0.0.0:8555"
 # [motion]
 # mqtt = "192.0.2.5:1883"                   # cameras' detections (Thingino camdet-pub)
 # topic = "thingino/{camera}/detections"    # the default
-# frigate = "http://192.0.2.6:5000"         # Frigate's API port without login
+# frigate = "https://frigate.example"       # Frigate's API without login, or an https proxy to it
 
 # One table per stream. Clients play rtsp://<this host>:8554/<name>.
 [streams.front-door]

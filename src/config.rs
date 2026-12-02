@@ -38,7 +38,9 @@ pub struct MotionConfig {
     /// (default `thingino/{camera}/detections`).
     #[serde(default)]
     pub topic: Option<String>,
-    /// Frigate's API without login, e.g. `http://172.18.0.41:5000`.
+    /// Frigate's API without login: `http://<frigate>:5000`, or an https
+    /// proxy in front of it (`https://frigate.lan`; its CA must be trusted,
+    /// e.g. through SSL_CERT_FILE).
     #[serde(default)]
     pub frigate: Option<String>,
 }
