@@ -10,6 +10,12 @@ services:
     container_name: umfula
     restart: unless-stopped
     network_mode: host
+    # GPU for conversion (umfula-conv, VA-API). Only opened while a conversion runs.
+    # 992 = the host render group (getent group render).
+    devices:
+      - /dev/dri/renderD128:/dev/dri/renderD128
+    group_add:
+      - "992"
     volumes:
       - ./umfula.toml:/config/umfula.toml:ro
       - umfula-data:/data
