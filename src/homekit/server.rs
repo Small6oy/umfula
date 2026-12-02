@@ -213,7 +213,7 @@ struct Connection {
     plain: Vec<u8>,
 }
 
-struct Request {
+pub(super) struct Request {
     method: String,
     path: String,
     query: String,
@@ -258,7 +258,7 @@ impl Response {
 }
 
 /// One whole request off the front of `buf`, when it is all there.
-fn take_request(buf: &mut Vec<u8>) -> Result<Option<Request>, &'static str> {
+pub(super) fn take_request(buf: &mut Vec<u8>) -> Result<Option<Request>, &'static str> {
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut req = httparse::Request::new(&mut headers);
     let head = match req.parse(buf) {
