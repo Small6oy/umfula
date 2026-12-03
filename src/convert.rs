@@ -406,10 +406,11 @@ fn plan_audio(t: &Track, want: &Want) -> Step {
     if want.audio.is_empty() || have.is_some_and(|h| want.audio.contains(&h)) {
         return Step::Copy;
     }
-    let Some(have) = have else {
-        // G.722, G.726, L16: the converter has no decoder for these.
+    // L16 (uncompressed, e.g. Wyze cameras through wyze-bridge) is decoded too, but no client takes it as is.
+    if have.is_none() && encoding(t) != "l16" {
+        // G.722, G.726: the converter has no decoder for these.
         return Step::Drop { why: format!("umfula cannot convert {} sound", t.label()) };
-    };
+    }
     let to = want.audio[0];
     let in_rate = t.clock_rate.max(8000);
     let rate = match to {
