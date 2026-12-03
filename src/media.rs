@@ -16,7 +16,9 @@
 //!   messages (one Opus packet each, timestamp in µs); closing the connection ends the backchannel;
 //! - connector: `MOTION <stream>\n` follows the stream's motion (the motion source HomeKit uses): umfula
 //!   sends type 7 MOTION messages, `on`, `off` or `none` (no motion source), first the state now, then
-//!   each change, until the connector closes the connection;
+//!   each change, until the connector closes the connection. `MOTION <stream> boxes\n` adds where the
+//!   moving objects are: `on x0,y0,x1,y1;...` (0-1 of the frame, the camera's own detections only),
+//!   sent again when they change;
 //! - umfula: messages of a 16-byte header (type u8, flags u8, 0 u16,
 //!   length u32 BE, timestamp in µs i64 BE) and a payload.
 //!   Type 1 INFO `codec=h264 width=W height=H\n` (audio: `codec=aac
@@ -165,15 +167,17 @@ async fn handle(
     if let Some(name) = first.strip_prefix("TALK ") {
         return talk(rd, wr, hub, allowed, label, name.trim()).await;
     }
-    if let Some(name) = first.strip_prefix("MOTION ") {
-        let name = name.trim();
+    if let Some(rest) = first.strip_prefix("MOTION ") {
+        let mut words = rest.split_whitespace();
+        let name = words.next().unwrap_or("");
+        let boxes = words.next() == Some("boxes");
         if !allowed.iter().any(|a| a == name) {
             return send(&mut wr, END, 0, 0, b"stream not allowed for this client").await;
         }
         let Some(motion) = motion else {
             return send(&mut wr, END, 0, 0, b"no motion source").await;
         };
-        return follow_motion(rd, wr, motion, label, name).await;
+        return follow_motion(rd, wr, motion, label, name, boxes).await;
     }
     let mut lines = rd.lines();
     let Some(rest) = first.strip_prefix("OPEN ").map(str::trim) else {
@@ -403,12 +407,13 @@ async fn follow_motion(
     motion: &crate::motion::Motion,
     label: &str,
     name: &str,
+    boxes: bool,
 ) -> std::io::Result<()> {
     const HOLD: Duration = Duration::from_secs(10);
     info!(client = %label, stream = %name, "connector follows motion");
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut last_hit: Option<tokio::time::Instant> = None;
-    let mut sent: Option<&'static [u8]> = None;
+    let mut sent: Option<Vec<u8>> = None;
     let mut buf = [0u8; 64];
     loop {
         tokio::select! {
@@ -429,9 +434,21 @@ async fn follow_motion(
                     Some(_) if last_hit.is_some_and(|t| now.duration_since(t) < HOLD) => b"on",
                     Some(_) => b"off",
                 };
-                if sent != Some(state) {
-                    send(&mut wr, MOTION, 0, 0, state).await?;
-                    sent = Some(state);
+                let mut body = state.to_vec();
+                if boxes && state == b"on" {
+                    let list: Vec<String> = motion
+                        .moving_boxes(name)
+                        .iter()
+                        .map(|b| format!("{:.3},{:.3},{:.3},{:.3}", b[0], b[1], b[2], b[3]))
+                        .collect();
+                    if !list.is_empty() {
+                        body.push(b' ');
+                        body.extend_from_slice(list.join(";").as_bytes());
+                    }
+                }
+                if sent.as_ref() != Some(&body) {
+                    send(&mut wr, MOTION, 0, 0, &body).await?;
+                    sent = Some(body);
                 }
             }
         }

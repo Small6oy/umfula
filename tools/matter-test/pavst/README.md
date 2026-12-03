@@ -19,6 +19,10 @@ docker run --rm --network pavst-net -e TEST=TC_PAVSTI_1_1 -e "TEST_ARGS=--endpoi
 HOLD=15 ... bash /w/pavst_run_rs.sh /w/bins/umfula-matter <label>
 ```
 
+Zone tests (TC_PAVST_2_3, 2_11-2_13, 2_15, TC_ZONEMGMT_*) send motion in a zone through the app pipe
+(`{"Name": "ZoneTriggered", "ZoneId": n}`), which the connector reads when started with `--app-pipe` (umfula never
+gives it). `batch2_rs.sh` passes each test's own `--timeout` from its header (TC_PAVST_2_13 needs 300 s).
+
 `TC_UMFULA_MOTION.py` is TC_PAVSTI_1_1 with a Motion trigger (time control 8/4/20/2 s) that waits for the fake motion
 instead of a manual trigger and expects a Motion PushTransportBegin. Run only one test container at a time: two
 devices with the same discriminator on one network confuse commissioning.

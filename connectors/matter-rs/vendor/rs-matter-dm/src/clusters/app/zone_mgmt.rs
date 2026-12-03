@@ -458,6 +458,47 @@ where
         self.activity_changed.notify();
     }
 
+    /// The zones now (umfula: to keep them, and to test detections against them).
+    pub fn zones(&self) -> Vec<Zone<NV>, NZ> {
+        self.state.lock(|cell| cell.borrow().zones.clone())
+    }
+
+    /// The triggers now (umfula: to keep them).
+    pub fn triggers(&self) -> Vec<Trigger, NT> {
+        self.state.lock(|cell| cell.borrow().triggers.clone())
+    }
+
+    /// The global sensitivity now (umfula: to keep it).
+    pub fn current_sensitivity(&self) -> u8 {
+        self.ensure_seeded();
+        self.state.lock(|cell| cell.borrow().sensitivity)
+    }
+
+    /// Puts back zones, triggers and sensitivity kept from an earlier run (umfula), before the
+    /// handler serves. New zone IDs continue after the highest kept one.
+    pub fn restore(&self, zones: &[Zone<NV>], triggers: &[Trigger], sensitivity: Option<u8>) {
+        let next = zones.iter().map(|z| z.zone_id).max().unwrap_or(0).wrapping_add(1).max(1);
+        self.state.lock(|cell| {
+            let mut s = cell.borrow_mut();
+            s.zones.clear();
+            for z in zones {
+                let _ = s.zones.push(z.clone());
+            }
+            s.triggers.clear();
+            for t in triggers {
+                if zones.iter().any(|z| z.zone_id == t.zone_id) {
+                    let _ = s.triggers.push(*t);
+                }
+            }
+            if let Some(v) = sensitivity.filter(|v| (1..=self.config.sensitivity_max).contains(v)) {
+                s.sensitivity = v;
+                s.seeded = true;
+            }
+        });
+        self.next_id.lock(|cell| cell.set(next));
+        self.dataver.changed();
+    }
+
     /// Pre-seed a manufacturer zone at boot. The supplied zone gets a
     /// fresh ID and `zone_source` is forced to `Mfg`. Such zones cannot
     /// be removed via `RemoveZone`. Returns the assigned ID.
