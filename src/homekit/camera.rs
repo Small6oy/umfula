@@ -319,7 +319,12 @@ impl Camera {
 
     /// The HKSV3 live-view tiers: the main stream, and the smaller one when the client has it.
     fn tiers(&self) -> Vec<hksv3::Tier> {
-        let sub = self.cfg.sub.as_ref().filter(|s| **s != self.cfg.stream).map(|s| self.facts(s));
+        // A smaller stream not seen yet is taken as 640x360 (what cameras send as their second stream).
+        let sub = self.cfg.sub.as_ref().filter(|s| **s != self.cfg.stream).map(|s| {
+            let mut f = self.facts(s);
+            f.size = f.size.or(Some((640, 360)));
+            f
+        });
         hksv3::tiers(&self.facts(&self.cfg.stream), sub.as_ref())
     }
 
