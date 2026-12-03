@@ -76,6 +76,7 @@ impl StreamConfig {
             queue_frames: default_queue(),
             key_frame_cache: default_true(),
             key_frame_cache_max_secs: default_key_cache_age(),
+            request_key_frames: default_true(),
         }
     }
 }
@@ -143,6 +144,14 @@ pub struct StreamConfig {
     /// first segment at once).
     #[serde(default = "default_key_cache_age")]
     pub key_frame_cache_max_secs: f64,
+    /// When a new client would have to wait for the camera's next key frame,
+    /// ask the camera for one now: a short session of its own (PLAY), which
+    /// Thingino cameras answer with a key frame. Stops by itself for a camera
+    /// that does not answer that way.
+    /// Written only when off, so a saved stream still loads in a version
+    /// without this setting.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub request_key_frames: bool,
 }
 
 impl StreamConfig {
@@ -162,6 +171,10 @@ fn default_http_listen() -> String {
 fn default_write_timeout() -> u64 {
     10
 }
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
 fn default_key_cache_age() -> f64 {
     4.0
 }
@@ -264,5 +277,15 @@ mod tests {
         assert!(Config::parse("[streams.\"a/b\"]\nsource = \"rtsp://h/x\"").is_err());
         assert!(Config::parse("[streams.a]\nsource = \"http://h/x\"").is_err());
         assert!(Config::parse("[streams.a]\nsource = \"rtsp://h/x\"\nbogus = 1").is_err());
+    }
+
+    #[test]
+    fn request_key_frames_is_saved_only_when_off() {
+        let mut c = StreamConfig::with_source("rtsp://cam/ch0".into());
+        assert!(!serde_json::to_string(&c).unwrap().contains("request_key_frames"));
+        c.request_key_frames = false;
+        let s = serde_json::to_string(&c).unwrap();
+        assert!(s.contains("\"request_key_frames\":false"));
+        assert!(!serde_json::from_str::<StreamConfig>(&s).unwrap().request_key_frames);
     }
 }

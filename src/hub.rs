@@ -101,6 +101,22 @@ impl SourceState {
     }
 }
 
+/// Asking the camera for key frames (see [`StreamState::want_key_frame`]).
+#[derive(Default)]
+struct KeyAsk {
+    last: Option<Instant>,
+    /// Asks in a row that brought no key frame.
+    misses: u32,
+    off: bool,
+}
+
+/// At most one ask per stream this often.
+const KEY_ASK_EVERY: Duration = Duration::from_secs(10);
+/// A key frame within this long after asking counts as the answer.
+const KEY_ASK_WAIT: Duration = Duration::from_secs(2);
+/// After this many asks without a key frame, the camera is not asked again.
+const KEY_ASK_MISSES: u32 = 3;
+
 #[derive(Debug)]
 struct Status {
     state: SourceState,
@@ -223,6 +239,11 @@ pub struct StreamState {
     pub bytes: AtomicU64,
     pub connects: AtomicU64,
     pub dropped: AtomicU64,
+    /// Video key frames from the source.
+    pub key_frames: AtomicU64,
+    /// Times the camera was asked for a key frame.
+    pub key_asks: AtomicU64,
+    key_ask: Mutex<KeyAsk>,
     clients: Mutex<BTreeMap<u64, Arc<ClientStats>>>,
     /// Set for a derived stream: `<base>@<spec>`, the base stream converted
     /// (where needed) into what `want` accepts.
@@ -281,6 +302,62 @@ impl StreamState {
         self.hub.upgrade()
     }
 
+    /// A client has to wait for the next key frame: ask the camera for one
+    /// (go2rtc 1.10.0 does the same for new consumers, #2724). Only for a
+    /// source that has been live a while (a new connection gets a key frame
+    /// anyway), at most every [`KEY_ASK_EVERY`], and never again after
+    /// [`KEY_ASK_MISSES`] asks in a row that brought none. Derived streams
+    /// make their own key frames.
+    pub fn want_key_frame(self: &Arc<Self>) {
+        if self.derive.is_some() || !self.cfg.request_key_frames {
+            return;
+        }
+        let settled = {
+            let st = self.status.lock().unwrap();
+            st.state == SourceState::Live && st.live_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(3))
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        {
+            let mut ask = self.key_ask.lock().unwrap();
+            if !settled || ask.off || ask.last.is_some_and(|t| t.elapsed() < KEY_ASK_EVERY) {
+                return;
+            }
+            ask.last = Some(Instant::now());
+        }
+        let st = self.clone();
+        rt.spawn(async move {
+            let before = st.key_frames.load(Ordering::Relaxed);
+            st.key_asks.fetch_add(1, Ordering::Relaxed);
+            let asked = Instant::now();
+            let sent = crate::rtspc::play_once(&st.cfg.source).await;
+            let mut got = None;
+            while asked.elapsed() < KEY_ASK_WAIT + Duration::from_secs(1) {
+                if st.key_frames.load(Ordering::Relaxed) > before {
+                    got = Some(asked.elapsed());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let mut ask = st.key_ask.lock().unwrap();
+            match (&sent, got) {
+                (Ok(()), Some(after)) if after <= KEY_ASK_WAIT => {
+                    ask.misses = 0;
+                    debug!(stream = %st.name, ms = after.as_millis() as u64, "asked the camera for a key frame: came");
+                }
+                _ => {
+                    ask.misses += 1;
+                    let why = sent.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_else(|| "no key frame came".into());
+                    if ask.misses >= KEY_ASK_MISSES {
+                        ask.off = true;
+                        info!(stream = %st.name, "the camera does not send a key frame when asked ({why}); not asking again");
+                    } else {
+                        debug!(stream = %st.name, "asked the camera for a key frame: {why}");
+                    }
+                }
+            }
+        });
+    }
+
     /// The time between the last two video key frames, once seen.
     pub fn key_interval(&self) -> Option<Duration> {
         let ticks = self.key_cache.lock().unwrap().key_interval?;
@@ -318,6 +395,7 @@ impl StreamState {
         let mut cache = self.key_cache.lock().unwrap();
         if video && let Item::Frame { key: true, timestamp, .. } = &*item {
             cache.note_key(*timestamp);
+            self.key_frames.fetch_add(1, Ordering::Relaxed);
         }
         if self.cfg.key_frame_cache {
             cache.push(&item, video);
@@ -363,18 +441,30 @@ impl Subscription {
     /// sent: the client starts at the next one instead of that far behind.
     pub fn start_live(&mut self) -> Vec<Arc<Item>> {
         let max_age = self.stream.cfg.key_cache_max_age();
-        let cache = self.stream.key_cache.lock().unwrap();
-        self.rx = self.rx.resubscribe();
-        cache.burst(max_age)
+        let burst = {
+            let cache = self.stream.key_cache.lock().unwrap();
+            self.rx = self.rx.resubscribe();
+            cache.burst(max_age)
+        };
+        if burst.is_empty() {
+            self.stream.want_key_frame();
+        }
+        burst
     }
 
     /// `start_live` with the whole cache whatever its age, for HLS: it turns
     /// the cache into its first segment, and its players start from the
     /// playlist's live edge anyway.
     pub fn start_live_full(&mut self) -> Vec<Arc<Item>> {
-        let cache = self.stream.key_cache.lock().unwrap();
-        self.rx = self.rx.resubscribe();
-        cache.burst(None)
+        let burst = {
+            let cache = self.stream.key_cache.lock().unwrap();
+            self.rx = self.rx.resubscribe();
+            cache.burst(None)
+        };
+        if burst.is_empty() {
+            self.stream.want_key_frame();
+        }
+        burst
     }
 
     /// Waits until the source has described its tracks.
@@ -462,6 +552,9 @@ fn spawn_stream(hub: &Weak<Hub>, name: &str, cfg: &StreamConfig, adopted: bool, 
         bytes: AtomicU64::new(0),
         connects: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
+        key_frames: AtomicU64::new(0),
+        key_asks: AtomicU64::new(0),
+        key_ask: Mutex::new(KeyAsk::default()),
         clients: Mutex::new(BTreeMap::new()),
         derive,
         plan: Mutex::new(None),
