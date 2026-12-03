@@ -1105,24 +1105,7 @@ fn main() -> Result<(), Error> {
         (rs_matter::dm::clusters::app::cam_av_stream::Feature::VIDEO | rs_matter::dm::clusters::app::cam_av_stream::Feature::AUDIO | rs_matter::dm::clusters::app::cam_av_stream::Feature::SPEAKER | rs_matter::dm::clusters::app::cam_av_stream::Feature::SNAPSHOT).bits(),
         Str0mCamHooks { media: shared.media.clone() },
     ));
-    // One live-view stream allocated at start (the camera's main stream), so AllocatedVideoStreams is not empty.
-    let _ = cam_av.add_preallocated_video(VideoStream {
-        video_stream_id: 0, // overwritten by handler
-        stream_usage: StreamUsageEnum::LiveView,
-        video_codec: VideoCodecEnum::H264,
-        min_frame_rate: 1,
-        max_frame_rate: 30,
-        min_width: 640,
-        min_height: 360,
-        max_width: sensor_w,
-        max_height: sensor_h,
-        min_bit_rate: 500_000,
-        max_bit_rate: 4_000_000,
-        key_frame_interval: 2000,
-        watermark_enabled: None,
-        osd_enabled: None,
-        reference_count: 0,
-    });
+    // No stream is allocated at start: controllers allocate what they use (VideoStreamAllocate).
     // TLS certificates and endpoints for push-AV uploads, kept next to the Matter state.
     let tls_store: &'static tls::TlsStore = TLS_STORE.init(tls::TlsStore::load(args.kvs.with_file_name("tls.json")));
     let tls_cert = TLS_CERT.init(tls::TlsCertHandler::new(Dataver::new_rand(&mut rand), tls_store));

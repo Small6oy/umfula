@@ -248,12 +248,12 @@ impl PushHooks {
         if let Some((id, _)) = o.video.as_mut() {
             let videos = (self.streams.videos)();
             if *id == u16::MAX {
+                // Null: the stream of this usage; none allocated = nothing to push (INVALID_IN_STATE).
                 *id = videos
                     .iter()
                     .find(|v| v.stream_usage == o.usage)
-                    .or(videos.first())
                     .map(|v| v.video_stream_id)
-                    .ok_or(PushAvError::Status(INVALID_STREAM))?;
+                    .ok_or(PushAvError::InvalidInState)?;
             } else if !videos.iter().any(|v| v.video_stream_id == *id) {
                 return Err(PushAvError::Status(INVALID_STREAM));
             }
@@ -261,12 +261,12 @@ impl PushHooks {
         if let Some((id, _)) = o.audio.as_mut() {
             let audios = (self.streams.audios)();
             if *id == u16::MAX {
+                // Null: the stream of this usage; none allocated = nothing to push (INVALID_IN_STATE).
                 *id = audios
                     .iter()
                     .find(|a| a.stream_usage == o.usage)
-                    .or(audios.first())
                     .map(|a| a.audio_stream_id)
-                    .ok_or(PushAvError::Status(INVALID_STREAM))?;
+                    .ok_or(PushAvError::InvalidInState)?;
             } else if !audios.iter().any(|a| a.audio_stream_id == *id) {
                 return Err(PushAvError::Status(INVALID_STREAM));
             }
@@ -525,6 +525,10 @@ impl PushAvStreamHooks for PushHooks {
         }
         if t.opts.trigger == TransportTriggerTypeEnum::Continuous {
             return Err(PushAvError::Status(INVALID_TRIGGER_TYPE));
+        }
+        // A Command transport is told how long to push each time.
+        if t.opts.trigger == TransportTriggerTypeEnum::Command && time_control.is_none() {
+            return Err(PushAvError::DynamicConstraintError);
         }
         let time = time_control.as_ref().and_then(TimeControl::from).or(t.opts.time).unwrap_or(DEFAULT_TIME);
         self.trigger(connection_id, t, time, true);

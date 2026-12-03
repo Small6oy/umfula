@@ -81,7 +81,7 @@ pub struct TlsStore {
     data: Mutex<Data>,
 }
 
-/// The lowest ID not used by `taken`.
+/// The lowest ID not used by `taken` (IDs are unique across fabrics, as connectedhomeip's are).
 fn free_id(taken: impl Iterator<Item = u16>) -> Option<u16> {
     let mut used: Vec<u16> = taken.collect();
     used.sort_unstable();
@@ -375,15 +375,14 @@ impl cert::ClusterAsyncHandler for TlsCertHandler {
         let attr = ctx.attr();
         let rows: Vec<Root> =
             self.store.with(false, |d| d.roots.iter().filter(|r| !attr.fab_filter || r.fabric == attr.fab_idx).cloned().collect());
-        // The certificates themselves only through FindRootCertificate: a list of them does not fit a message.
         match builder {
             ArrayAttributeRead::ReadAll(mut b) => {
                 for r in &rows {
-                    b = write_root(b.push()?, r, false)?;
+                    b = write_root(b.push()?, r, true)?;
                 }
                 b.end()
             }
-            ArrayAttributeRead::ReadOne(i, b) => write_root(b, rows.get(i as usize).ok_or(err(ErrorCode::ConstraintError))?, false),
+            ArrayAttributeRead::ReadOne(i, b) => write_root(b, rows.get(i as usize).ok_or(err(ErrorCode::ConstraintError))?, true),
             ArrayAttributeRead::ReadNone(b) => b.end(),
         }
     }
@@ -399,11 +398,11 @@ impl cert::ClusterAsyncHandler for TlsCertHandler {
         match builder {
             ArrayAttributeRead::ReadAll(mut b) => {
                 for c in &rows {
-                    b = write_client(b.push()?, c, false)?;
+                    b = write_client(b.push()?, c, true)?;
                 }
                 b.end()
             }
-            ArrayAttributeRead::ReadOne(i, b) => write_client(b, rows.get(i as usize).ok_or(err(ErrorCode::ConstraintError))?, false),
+            ArrayAttributeRead::ReadOne(i, b) => write_client(b, rows.get(i as usize).ok_or(err(ErrorCode::ConstraintError))?, true),
             ArrayAttributeRead::ReadNone(b) => b.end(),
         }
     }
@@ -427,7 +426,7 @@ impl cert::ClusterAsyncHandler for TlsCertHandler {
             }
             match caid {
                 None if d.roots.iter().filter(|r| r.fabric == fabric).count() >= MAX_ROOTS as usize => Err(ErrorCode::ResourceExhausted),
-                None => free_id(d.roots.iter().filter(|r| r.fabric == fabric).map(|r| r.caid)).ok_or(ErrorCode::ResourceExhausted),
+                None => free_id(d.roots.iter().map(|r| r.caid)).ok_or(ErrorCode::ResourceExhausted),
                 Some(id) if id > MAX_ID => Err(ErrorCode::ConstraintError),
                 Some(id) if !d.roots.iter().any(|r| r.fabric == fabric && r.caid == id) => Err(ErrorCode::NotFound),
                 Some(id) => Ok(id),
@@ -533,7 +532,7 @@ impl cert::ClusterAsyncHandler for TlsCertHandler {
                         if d.clients.iter().filter(|c| c.fabric == fabric).count() >= MAX_CLIENTS as usize {
                             return None;
                         }
-                        free_id(d.clients.iter().filter(|c| c.fabric == fabric).map(|c| c.ccdid))
+                        free_id(d.clients.iter().map(|c| c.ccdid))
                     })
                     .ok_or(err(ErrorCode::ResourceExhausted))?;
                 (id, new_key().ok_or(err(ErrorCode::Failure))?)
@@ -769,7 +768,7 @@ impl client::ClusterAsyncHandler for TlsClientHandler {
                     if d.endpoints.iter().filter(|e| e.fabric == fabric).count() >= MAX_ENDPOINTS as usize {
                         return Err(Fail::Status(ErrorCode::ResourceExhausted));
                     }
-                    let id = free_id(d.endpoints.iter().filter(|e| e.fabric == fabric).map(|e| e.id)).ok_or(Fail::Status(ErrorCode::ResourceExhausted))?;
+                    let id = free_id(d.endpoints.iter().map(|e| e.id)).ok_or(Fail::Status(ErrorCode::ResourceExhausted))?;
                     d.endpoints.push(TlsEndpoint { fabric, id, hostname: hostname.clone(), port, caid, ccdid, refs: 0 });
                     id
                 }
