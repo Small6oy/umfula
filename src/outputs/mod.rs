@@ -12,7 +12,7 @@ pub mod fmp4;
 pub mod hls;
 pub mod onvif_device;
 pub mod snapshot;
-mod video;
+pub(crate) mod video;
 pub mod webrtc;
 
 use std::net::{IpAddr, SocketAddr};

@@ -11,6 +11,8 @@ mod h264;
 mod homekit;
 mod http;
 mod hub;
+#[cfg(test)]
+mod mangle;
 mod matter;
 mod media;
 mod motion;

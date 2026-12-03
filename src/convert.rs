@@ -570,38 +570,12 @@ pub fn is_param(codec: VideoCodec, nal: &[u8]) -> bool {
 pub fn annex_b_to_avcc(data: &[u8]) -> (Vec<u8>, Vec<Bytes>) {
     let mut out = Vec::with_capacity(data.len() + 16);
     let mut nals = Vec::new();
-    for nal in split_annex_b(data) {
+    for nal in crate::h264::split_annex_b(data) {
         out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         out.extend_from_slice(nal);
         nals.push(Bytes::copy_from_slice(nal));
     }
     (out, nals)
-}
-
-/// The NAL units of an Annex-B buffer (3- or 4-byte start codes).
-pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            starts.push((i, i + 3));
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    let mut nals = Vec::new();
-    for (n, &(_, body)) in starts.iter().enumerate() {
-        let mut end = starts.get(n + 1).map_or(data.len(), |s| s.0);
-        // A 4-byte start code leaves a zero at the end of the previous NAL.
-        while end > body && data[end - 1] == 0 && n + 1 < starts.len() {
-            end -= 1;
-        }
-        if end > body {
-            nals.push(&data[body..end]);
-        }
-    }
-    nals
 }
 
 /// The hub's form (4-byte lengths) to Annex-B for the converter.

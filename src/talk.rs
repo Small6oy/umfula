@@ -150,7 +150,12 @@ async fn read_response(rd: &mut BufReader<OwnedReadHalf>) -> anyhow::Result<Resp
         }
     }
     let len = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.parse::<usize>().ok()).unwrap_or(0);
-    let mut body = vec![0u8; len.min(1 << 20)];
+    // Reading only part of a longer body would leave the rest to be taken
+    // for the next answer.
+    if len > 1 << 20 {
+        bail!("the camera's answer is {len} bytes long");
+    }
+    let mut body = vec![0u8; len];
     rd.read_exact(&mut body).await?;
     Ok(Response { status, headers, body: String::from_utf8_lossy(&body).into_owned() })
 }
@@ -167,7 +172,7 @@ fn backchannel_track(sdp: &str) -> anyhow::Result<(String, u8, String)> {
     let track = sections
         .iter()
         .skip(1)
-        .find(|s| s[0].starts_with("m=audio") && s.iter().any(|l| *l == "a=sendonly"))
+        .find(|s| s[0].starts_with("m=audio") && s.contains(&"a=sendonly"))
         .ok_or_else(|| anyhow!("the camera offers no backchannel"))?;
     let control = track.iter().find_map(|l| l.strip_prefix("a=control:")).ok_or_else(|| anyhow!("the backchannel has no control URL"))?;
     let codecs: Vec<(u8, String)> = track
@@ -292,10 +297,10 @@ impl Backchannel {
                     if rd.read_exact(&mut body).await.is_err() {
                         return;
                     }
-                    if h[1] == 1 {
-                        if let Some(r) = receiver_report(&body) {
-                            *rr.lock().unwrap() = Some(r);
-                        }
+                    if h[1] == 1
+                        && let Some(r) = receiver_report(&body)
+                    {
+                        *rr.lock().unwrap() = Some(r);
                     }
                     continue;
                 }
@@ -473,18 +478,20 @@ fn receiver_report(p: &[u8]) -> Option<(u32, u32)> {
     Some((lost, highest))
 }
 
-/// Percent-decoding for the user and password in a URL.
+/// Percent-decoding for the user and password in a URL. Works on bytes, so
+/// a `%` in front of a non-ASCII character is kept as it is.
 fn urlencoding_decode(s: &str) -> String {
     let b = s.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16).map(|v| v as u8);
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%'
+            && let (Some(h), Some(l)) = (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex))
+        {
+            out.push(h << 4 | l);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -544,5 +551,28 @@ mod tests {
         assert!(h.contains("response=\"670fd8c2df070c60b045671b8b24ff02\""), "{h}");
         assert_eq!(param("Digest realm=\"r\", nonce=\"n1\", stale=FALSE", "nonce").as_deref(), Some("n1"));
         assert_eq!(urlencoding_decode("p%40ss"), "p@ss");
+    }
+
+    /// Parsers of what the camera answers never panic on mangled input.
+    #[test]
+    fn mangled_answers_never_panic() {
+        let mut m = crate::mangle::Mangler::new(0x7a1c);
+        let auth = r#"Digest realm="IP Camera", nonce="0a4f113b", algorithm=MD5"#;
+        for _ in 0..20_000 {
+            let _ = backchannel_track(&m.text(SDP));
+            let _ = param(&m.text(auth), ["realm", "nonce", "algorithm"][m.below(3)]);
+            let _ = urlencoding_decode(&m.text("pa%73s%20w%C3%A9rd%"));
+            let _ = receiver_report(&m.bytes(&[0x81, 201, 0, 7, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+            let _ = resolve(&m.text("rtsp://cam/ch0"), &m.text("backchannel"));
+        }
+    }
+
+    #[test]
+    fn percent_decoding() {
+        assert_eq!(urlencoding_decode("pa%73s%20w%C3%A9rd"), "pass wérd");
+        assert_eq!(urlencoding_decode("100%"), "100%");
+        assert_eq!(urlencoding_decode("%zz%4"), "%zz%4");
+        assert_eq!(urlencoding_decode("%é1"), "%é1");
+        assert_eq!(urlencoding_decode("%1é"), "%1é");
     }
 }

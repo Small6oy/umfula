@@ -784,4 +784,19 @@ mod tests {
         let a = aac(&t).unwrap();
         assert_eq!((a.rate, a.channels, a.config), (16000, 1, vec![0x14, 0x08]));
     }
+
+    /// The SDP and frame helpers never panic on mangled camera input.
+    #[test]
+    fn mangled_input_never_panics() {
+        let mut m = crate::mangle::Mangler::new(0x415);
+        let fmtp = "streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;config=1408";
+        let frame = [&[0u8, 0, 0, 3, 0x40, 1, 2][..], &[0, 0, 0, 3, 0x42, 1, 2], &[0, 0, 0, 4, 0x26, 1, 2, 3]].concat();
+        for _ in 0..20_000 {
+            let t = Track { media: "audio".into(), codec: Codec::Aac, payload_type: 97, clock_rate: 16_000, rtpmap: Some(m.text("MPEG4-GENERIC/16000/1")), fmtp: Some(m.text(fmtp)) };
+            if let Some(a) = aac(&t) {
+                let _ = fmp4::init(&fmp4::Video { hevc: None, sps: vec![0x67], pps: vec![0x68], width: 1, height: 1 }, Some(&a));
+            }
+            let _ = without_params(&m.bytes(&frame));
+        }
+    }
 }

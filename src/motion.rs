@@ -151,11 +151,14 @@ impl Seen {
     }
 }
 
+/// One set of boxes: each box's class and centre (0-1 of the frame).
+type Boxes = Vec<(usize, f32, f32)>;
+
 #[derive(Default)]
 struct Camera {
     seen: Seen,
     /// Recent sets: when, and each box's class and centre (0-1 of the frame).
-    history: VecDeque<(Instant, Vec<(usize, f32, f32)>)>,
+    history: VecDeque<(Instant, Boxes)>,
 }
 
 #[derive(Default)]
