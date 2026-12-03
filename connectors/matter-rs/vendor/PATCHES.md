@@ -15,3 +15,9 @@
   `two_way_talk`, the `SpeakerCapabilities`, `TwoWayTalkSupport`, `SpeakerMuted`, `SpeakerVolumeLevel` (0-100),
   `SpeakerMaxLevel` and `SpeakerMinLevel` attributes, `CameraAvStreamHooks::speaker_changed` (default: nothing), and
   the cluster constant `CLUSTER_VIDEO_AUDIO_SPEAKER_SNAPSHOT`.
+- `src/clusters/app/cam_av_stream.rs`: soft privacy modes (`PRIVACY` feature in `CLUSTER_VIDEO_AUDIO_SPEAKER_SNAPSHOT`):
+  the `SoftRecordingPrivacyModeEnabled` and `SoftLivestreamPrivacyModeEnabled` attributes and
+  `CameraAvStreamHooks::privacy_changed` (default: nothing).
+- `src/clusters/app/push_av_stream.rs`: `PushAvError::Status(code)`: a hook can fail with a Push AV Stream Transport
+  status code (`StatusCodeEnum`, e.g. 2 = InvalidTLSEndpoint), which the handler stamps on the response as
+  `FAILURE` + cluster status (allocate, deallocate, modify, set status, manual trigger).

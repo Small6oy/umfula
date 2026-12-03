@@ -118,6 +118,8 @@ pub enum PushAvError {
     /// `INVALID_IN_STATE` — cluster-specific (e.g. trigger before
     /// allocate).
     InvalidInState,
+    /// umfula: `DYNAMIC_CONSTRAINT_ERROR` (e.g. a Command trigger without time control).
+    DynamicConstraintError,
     /// umfula: `FAILURE` with this cluster status (`StatusCodeEnum`, e.g.
     /// 2 = InvalidTLSEndpoint), stamped on the response by the handler.
     Status(u8),
@@ -140,6 +142,7 @@ impl From<PushAvError> for Error {
             PushAvError::DynamicConstraint => ErrorCode::ConstraintError.into(),
             PushAvError::InvalidInState => ErrorCode::InvalidInState.into(),
             PushAvError::Status(_) => ErrorCode::Failure.into(),
+            PushAvError::DynamicConstraintError => ErrorCode::DynamicConstraintError.into(),
         }
     }
 }
