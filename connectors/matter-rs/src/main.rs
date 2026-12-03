@@ -15,64 +15,22 @@
  *    limitations under the License.
  */
 
-//! An example Matter Camera device that bridges a real `str0m` WebRTC peer
-//! into the Matter `WebRTCTransportProvider` (0x0553) cluster.
+//! umfula's Matter camera (one process per Matter client umfula serves).
 //!
-//! # Scope
+//! Started from rs-matter's `webrtc_camera` example (Apache-2.0). The picture, sound and snapshots come from umfula over
+//! its media socket (`media.rs`); WebRTC is str0m. Clusters on endpoint 1: Camera AV Stream Management (video, audio,
+//! snapshots) and WebRTC Transport Provider.
 //!
-//! * Matter cluster fully wired (commissioning, command dispatch, outbound
-//!   trickle + End push through `WebRTCTransportRequestor`).
-//! * A real `str0m::Rtc` is created per controller-initiated session, seeded
-//!   with a local host candidate, and produces a proper SDP Answer.
-//! * Per-session ICE/DTLS pump is driven from a **single-threaded async**
-//!   executor (`async_executor::LocalExecutor`) joined into the main
-//!   `select` alongside Matter's transport, mDNS, responder and DM jobs.
-//!
-//! # Architecture (all on one thread)
-//!
-//! ```text
-//!   ┌────────────────────────── run() / block_on ────────────────────────────┐
-//!   │                                                                        │
-//!   │   matter.run  ──┐                                                      │
-//!   │   mdns        ──┤                                                      │
-//!   │   responder   ──┼── select5 ──► futures_lite::future::block_on         │
-//!   │   im.run      ──┤                                                      │
-//!   │   drive       ──┘                                                      │
-//!   │     │                                                                  │
-//!   │     ▼     LocalExecutor                                                │
-//!   │   new_session_rx ─► spawn(session_loop)  ─► poll_output /              │
-//!   │                                             handle_input via           │
-//!   │                                             async_io::Async<UdpSocket> │
-//!   └────────────────────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! `Str0mHooks` methods (`on_offer`, `on_ice_candidates`, `on_end_session`,
-//! …) run inline on the Matter command-dispatch task; they only mutate a
-//! shared `RefCell<Str0mInner>` and post messages on `async_channel` queues
-//! — never hold a borrow across an `.await`.
-//!
-//! ```sh
-//! # Produce a suitable loop file from any MP4:
-//! ffmpeg -i loop.mp4 \
-//!   -c:v libx264 -preset veryfast -tune zerolatency \
-//!   -profile:v baseline -level 3.1 \
-//!   -pix_fmt yuv420p \
-//!   -b:v 1500k -maxrate 1500k -bufsize 3000k \
-//!   -g 60 -keyint_min 60 -sc_threshold 0 \
-//!   -bsf:v h264_mp4toannexb \
-//!   -an -f h264 loop_ok.h264
-//!
-//! # Run the example:
-//! WEBRTC_CAMERA_H264=$PWD/loop.h264 WEBRTC_CAMERA_FPS=30 \
-//!   cargo run -p rs-matter-examples --bin webrtc_camera --features webrtc
-//! ```
+//! All on one thread: `matter.run`, mDNS, the responder and the interaction model are joined in one `select` with
+//! `drive`, a `LocalExecutor` that runs one `session_loop` per WebRTC session. The `WebRtcHooks` methods run on the
+//! Matter command-dispatch task; they only touch a shared `RefCell` and post on `async_channel` queues, and never
+//! hold a borrow across an `.await`.
 
 use core::cell::RefCell;
 use core::pin::pin;
 
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
@@ -84,10 +42,6 @@ use log::{info, warn};
 use rand::Rng;
 
 use rs_matter::crypto::{default_crypto, Crypto};
-use rs_matter::dm::clusters::app::cam_av_settings::{
-    CamAvSettingsConfig, CamAvSettingsError, CamAvSettingsHandler, CamAvSettingsHooks, DptzView,
-    Mptz, CLUSTER_DPTZ_ONLY,
-};
 use rs_matter::dm::clusters::app::cam_av_stream::{
     CamAvError, CameraAvStreamConfig, CameraAvStreamHandler, CameraAvStreamHooks,
     RateDistortionPoint, StreamUsageEnum, VideoCodecEnum, VideoSensorParams, VideoStream,
@@ -96,14 +50,11 @@ use rs_matter::dm::clusters::app::webrtc_prov::{
     AnswerOutcome, HandlerAsyncAdaptor as WebRtcAdaptor, IceCandidateSink, OfferParams,
     OutboundWork, SolicitOutcome, WebRtcError, WebRtcHooks, WebRtcProvHandler,
 };
-use rs_matter::dm::clusters::app::zone_mgmt::{
-    HandlerAsyncAdaptor as ZoneMgmtAdaptor, ZoneMgmtConfig, ZoneMgmtHandler, ZoneMgmtHooks,
-};
 use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
 use rs_matter::dm::clusters::decl::globals::{ICECandidateStruct, WebRTCEndReasonEnum};
 use rs_matter::dm::clusters::desc::{self, ClusterHandler as _};
 use rs_matter::dm::clusters::groups::{self, ClusterHandler as _};
-use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
+use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_DET};
 use rs_matter::dm::devices::DEV_TYPE_CAMERA;
 use rs_matter::dm::endpoints;
 use rs_matter::dm::networks::unix::UnixNetifs;
@@ -117,10 +68,9 @@ use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
 use rs_matter::tlv::TLVArray;
 use rs_matter::transport::MatterBuffers;
-use rs_matter::transport::MATTER_SOCKET_BIND_ADDR;
 use rs_matter::utils::futures::{select, select4, Coalesce};
 use rs_matter::utils::init::InitMaybeUninit;
-use rs_matter::{clusters, devices, root_endpoint, Matter, MATTER_PORT};
+use rs_matter::{clusters, devices, root_endpoint, Matter};
 
 use static_cell::StaticCell;
 
@@ -169,18 +119,12 @@ const CAM_AV_RATE_DISTORTION: &[RateDistortionPoint] = &[RateDistortionPoint {
     min_bit_rate: 500_000,
 }];
 
-/// Maximum number of concurrently allocated video streams. The demo
-/// pre-seeds one at boot and accepts at most one more dynamic
-/// allocation from the controller.
+/// Maximum number of allocated video streams: the one made at start and one the controller allocates.
 const CAM_AV_NV: usize = 2;
 
-/// Hooks impl for the str0m-based example. The actual encoder is the
-/// pre-loaded H.264 file and is started/stopped by the WebRTC session
-/// lifecycle, not by `CameraAVStreamManagement` commands. So all hooks
-/// are no-ops — they merely log so an operator can see the cluster
-/// being driven.
+/// Camera AV Stream Management hooks. Video goes out as the camera sends it (the WebRTC session starts and stops
+/// it), so allocations are only remembered to pick the stream that fits; snapshots come from umfula.
 struct Str0mCamHooks {
-    /// umfula: where snapshots come from.
     media: Option<media::Media>,
 }
 
@@ -190,7 +134,7 @@ impl CameraAvStreamHooks for Str0mCamHooks {
             "cam-av: allocate video #{} {}x{}@{}fps",
             stream.video_stream_id, stream.max_width, stream.max_height, stream.max_frame_rate
         );
-        // umfula: remembered to pick the camera's stream when the view starts.
+        // remembered to pick the camera's stream when the view starts.
         media::WANTED.store((stream.max_width as u32) << 16 | stream.max_height as u32, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
@@ -242,161 +186,6 @@ impl CameraAvStreamHooks for Str0mCamHooks {
     }
 }
 
-/// Number of detection zones the demo can hold (manufacturer + user).
-const ZONE_NZ: usize = 4;
-/// Maximum vertices per zone polygon.
-const ZONE_NV: usize = 8;
-/// Maximum number of triggers (one per zone is plenty for the demo).
-const ZONE_NT: usize = 4;
-
-/// Hooks for the Zone Management cluster. The demo has no real motion
-/// detector — hooks just log so an operator can see the cluster being
-/// driven by a controller.
-struct DemoZoneHooks;
-
-impl ZoneMgmtHooks<ZONE_NV> for DemoZoneHooks {
-    async fn zone_created(
-        &self,
-        zone: &rs_matter::dm::clusters::app::zone_mgmt::Zone<ZONE_NV>,
-    ) -> Result<(), rs_matter::dm::clusters::app::zone_mgmt::ZoneError> {
-        info!(
-            "zone-mgmt: zone #{} created ({} vertices)",
-            zone.zone_id,
-            zone.vertices.len()
-        );
-        Ok(())
-    }
-
-    async fn zone_removed(
-        &self,
-        id: u16,
-    ) -> Result<(), rs_matter::dm::clusters::app::zone_mgmt::ZoneError> {
-        info!("zone-mgmt: zone #{} removed", id);
-        Ok(())
-    }
-
-    async fn trigger_set(
-        &self,
-        t: &rs_matter::dm::clusters::app::zone_mgmt::Trigger,
-    ) -> Result<(), rs_matter::dm::clusters::app::zone_mgmt::ZoneError> {
-        info!(
-            "zone-mgmt: trigger set zone=#{} initial={}s max={}s blind={}s",
-            t.zone_id, t.initial_duration, t.max_duration, t.blind_duration
-        );
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// H.264 Annex-B media source
-// ---------------------------------------------------------------------------
-
-/// One H.264 access unit, stored as Annex-B (NAL units prefixed by
-/// `00 00 00 01`). Fed verbatim to `str0m`'s `Writer::write`, which
-/// parses the start codes and emits STAP-A / FU-A as needed.
-#[derive(Clone)]
-struct H264Frame {
-    data: Vec<u8>,
-    is_keyframe: bool,
-}
-
-/// Parse an Annex-B H.264 file into access units.
-///
-/// Grouping rule: a new AU begins at the first non-VCL NAL that follows a
-/// VCL NAL. VCL NALs are types 1 (non-IDR slice) and 5 (IDR). All other
-/// NALs that appear before the next VCL are attached to the current AU.
-/// This matches how zero-latency encoders (e.g. `ffmpeg -tune zerolatency`)
-/// lay out `[SPS][PPS][IDR]` and `[P]` access units.
-fn parse_annex_b(data: &[u8]) -> Vec<H264Frame> {
-    // Yield NAL-unit byte slices (without the start code).
-    fn iter_nals(data: &[u8]) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        let mut i = 0usize;
-        let mut cur_start: Option<usize> = None;
-        while i < data.len() {
-            let sc_len = if i + 2 < data.len() && data[i] == 0 && data[i + 1] == 0 {
-                if data[i + 2] == 1 {
-                    3
-                } else if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                    4
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            if sc_len > 0 {
-                if let Some(s) = cur_start.take() {
-                    out.push((s, i));
-                }
-                cur_start = Some(i + sc_len);
-                i += sc_len;
-            } else {
-                i += 1;
-            }
-        }
-        if let Some(s) = cur_start {
-            out.push((s, data.len()));
-        }
-        out
-    }
-
-    let mut frames = Vec::new();
-    let mut cur: Vec<u8> = Vec::new();
-    let mut cur_is_key = false;
-    let mut cur_has_vcl = false;
-
-    for (s, e) in iter_nals(data) {
-        if s >= e {
-            continue;
-        }
-        let nal = &data[s..e];
-        let nal_type = nal[0] & 0x1F;
-        let is_vcl = matches!(nal_type, 1 | 5);
-
-        // Determine whether this VCL NAL starts a new picture. The first
-        // syntax element of slice_header() is `first_mb_in_slice` (ue(v)).
-        // In Exp-Golomb, value 0 is encoded as a single `1` bit, so a
-        // slice that begins a picture has its first RBSP bit set. Any
-        // other leading bit pattern means this is a continuation slice
-        // belonging to the same picture as the previous VCL — typical of
-        // multi-slice encodings (e.g. baseline with ASO/FMO or simply
-        // `-slices N`).
-        let starts_new_picture = is_vcl && nal.len() > 1 && (nal[1] & 0x80) != 0;
-
-        // Flush the in-progress AU when:
-        //   - a non-VCL NAL appears AFTER a VCL (classic boundary, e.g.
-        //     AUD/SEI/SPS/PPS preceding the next picture), OR
-        //   - a VCL NAL starts a new picture while the current AU
-        //     already has a VCL.
-        let flush = cur_has_vcl && !cur.is_empty() && (!is_vcl || starts_new_picture);
-        if flush {
-            frames.push(H264Frame {
-                data: core::mem::take(&mut cur),
-                is_keyframe: cur_is_key,
-            });
-            cur_is_key = false;
-            cur_has_vcl = false;
-        }
-
-        cur.extend_from_slice(&[0, 0, 0, 1]);
-        cur.extend_from_slice(nal);
-        if nal_type == 5 {
-            cur_is_key = true;
-        }
-        if is_vcl {
-            cur_has_vcl = true;
-        }
-    }
-    if !cur.is_empty() {
-        frames.push(H264Frame {
-            data: cur,
-            is_keyframe: cur_is_key,
-        });
-    }
-    frames
-}
-
 // ---------------------------------------------------------------------------
 // Shared state between hooks (Matter-side) and driver (str0m-side)
 // ---------------------------------------------------------------------------
@@ -411,9 +200,6 @@ struct NewSession {
     shutdown_rx: Receiver<()>,
     trickle_buf: Rc<RefCell<Vec<String>>>,
     outbound_tx: Sender<OutboundWork>,
-    frames: Arc<Vec<H264Frame>>,
-    fps: u32,
-    /// umfula: frames from the media socket instead of a file.
     media: Option<media::Media>,
 }
 
@@ -442,13 +228,11 @@ struct Str0mShared {
     new_session_rx: Receiver<NewSession>,
     outbound_tx: Sender<OutboundWork>,
     outbound_rx: Receiver<OutboundWork>,
-    frames: Arc<Vec<H264Frame>>,
-    fps: u32,
     media: Option<media::Media>,
 }
 
 impl Str0mShared {
-    fn new(frames: Arc<Vec<H264Frame>>, fps: u32, media: Option<media::Media>) -> Self {
+    fn new(media: Option<media::Media>) -> Self {
         let (new_session_tx, new_session_rx) = async_channel::unbounded();
         let (outbound_tx, outbound_rx) = async_channel::unbounded();
         Self {
@@ -459,8 +243,6 @@ impl Str0mShared {
             new_session_rx,
             outbound_tx,
             outbound_rx,
-            frames,
-            fps,
             media,
         }
     }
@@ -472,7 +254,7 @@ impl Str0mShared {
         let accept = async {
             while let Ok(new) = self.new_session_rx.recv().await {
                 let sid = new.id;
-                info!("webrtc_camera: spawning session driver for {sid}");
+                info!("umfula-matter: spawning session driver for {sid}");
                 ex.spawn(session_loop(new)).detach();
             }
         };
@@ -539,20 +321,18 @@ async fn session_loop(session: NewSession) {
         shutdown_rx,
         trickle_buf: _trickle_buf,
         outbound_tx,
-        frames,
-        fps,
         media,
     } = session;
-    // umfula: the smaller stream when the view the controller allocated fits it.
+    // the smaller stream when the view the controller allocated fits it.
     let media = media.map(|m| m.for_view(*MAIN_SIZE.get().unwrap_or(&(0, 0))));
     if let Some(m) = &media {
         info!("umfula-matter[{id}]: view from {}", m.stream);
     }
-    // umfula: live frames, started once the video track is negotiated and connected.
+    // live frames, started once the video track is negotiated and connected.
     let mut live: Option<async_channel::Receiver<media::Frame>> = None;
     let mut live_t0: Option<i64> = None;
     let mut live_waiting_key = true;
-    // umfula: sound, when the controller asked for it and the stream has it.
+    // sound, when the controller asked for it and the stream has it.
     let mut audio_mid: Option<Mid> = None;
     let mut audio_pt: Option<Pt> = None;
     let mut sound: Option<async_channel::Receiver<media::Frame>> = None;
@@ -561,26 +341,14 @@ async fn session_loop(session: NewSession) {
     let mut buf = vec![0u8; 2048];
     let mut end_reason = WebRTCEndReasonEnum::ICEFailed;
 
-    // Media bookkeeping.
-    let frame_interval = if fps > 0 {
-        Duration::from_nanos(1_000_000_000 / fps as u64)
-    } else {
-        Duration::from_millis(33)
-    };
-    // RTP timestamp step at 90 kHz for the chosen fps (video clock rate).
-    let rtp_step: u64 = if fps > 0 { 90_000 / fps as u64 } else { 3_000 };
-    let has_media = !frames.is_empty() && media.is_none();
     let mut video_mid: Option<Mid> = None;
     let mut video_pt: Option<Pt> = None;
     let mut connected = false;
-    let mut next_frame_at: Option<Instant> = None;
-    let mut next_frame_idx: usize = 0;
-    let mut rtp_ts: u64 = 0;
 
     'outer: loop {
         // Non-blocking drain of control messages.
         while let Ok(c) = remote_cand_rx.try_recv() {
-            log::debug!("webrtc_camera[{id}]: remote candidate {c:?}");
+            log::debug!("umfula-matter[{id}]: remote candidate {c:?}");
             rtc.add_remote_candidate(c);
         }
         if shutdown_rx.try_recv().is_ok() {
@@ -588,7 +356,7 @@ async fn session_loop(session: NewSession) {
             break 'outer;
         }
 
-        // umfula: live frames, one per pass (str0m wants poll_output between writes).
+        // Live frames, one write per pass: str0m wants poll_output between writes.
         if let (Some(m), true, Some(mid), Some(pt)) = (media.as_ref(), connected, video_mid, video_pt) {
             if live.is_none() {
                 let (tx, rx) = async_channel::bounded(64);
@@ -635,48 +403,10 @@ async fn session_loop(session: NewSession) {
             }
         }
 
-        // If a frame is due and we can send, send it before the next poll.
-        // IMPORTANT: after `writer.write` we must let the loop fall through
-        // to `poll_output` — str0m requires `poll_output` to be called
-        // between consecutive `write()`s. Falling through (no `continue`)
-        // guarantees that invariant even when we are behind schedule.
-        if has_media && connected {
-            if let (Some(mid), Some(pt), Some(at)) = (video_mid, video_pt, next_frame_at) {
-                let now = Instant::now();
-                if at <= now {
-                    let frame = &frames[next_frame_idx];
-                    if let Some(writer) = rtc.writer(mid) {
-                        let wallclock = now;
-                        let mtime = MediaTime::from_90khz(rtp_ts);
-                        if let Err(e) = writer.write(pt, wallclock, mtime, frame.data.clone()) {
-                            warn!("webrtc_camera[{id}]: Writer::write failed: {e}");
-                        }
-                    } else {
-                        warn!("webrtc_camera[{id}]: no writer for mid {mid:?}");
-                    }
-                    next_frame_idx = (next_frame_idx + 1) % frames.len();
-                    rtp_ts = rtp_ts.wrapping_add(rtp_step);
-                    // Cap catch-up: if we are more than one frame_interval
-                    // behind, snap next_frame_at to `now + frame_interval`
-                    // so we do not burst the backlog at the decoder. This
-                    // keeps wallclock pacing real-time even if we briefly
-                    // lagged. Without this, repeated fall-through would
-                    // emit several frames in a tight loop.
-                    let next = at + frame_interval;
-                    next_frame_at = Some(if next + frame_interval < now {
-                        now + frame_interval
-                    } else {
-                        next
-                    });
-                    // Fall through to poll_output (do NOT `continue`).
-                }
-            }
-        }
-
         let out = match rtc.poll_output() {
             Ok(o) => o,
             Err(e) => {
-                warn!("webrtc_camera[{id}]: poll_output failed: {e}");
+                warn!("umfula-matter[{id}]: poll_output failed: {e}");
                 break 'outer;
             }
         };
@@ -686,33 +416,27 @@ async fn session_loop(session: NewSession) {
                 let n = t.contents.len();
                 let k = packet_kind(&t.contents);
                 log::debug!(
-                    "webrtc_camera[{id}]: TX -> {} {} bytes ({k})",
+                    "umfula-matter[{id}]: TX -> {} {} bytes ({k})",
                     t.destination,
                     n
                 );
                 if let Err(e) = socket.send_to(&t.contents, t.destination).await {
-                    warn!("webrtc_camera[{id}]: send_to {} failed: {e}", t.destination);
+                    warn!("umfula-matter[{id}]: send_to {} failed: {e}", t.destination);
                 }
             }
             Output::Timeout(at) => {
                 let now = Instant::now();
-                // Tighten the wait to whichever comes first: str0m deadline
-                // or the next frame emission.
-                let deadline = match next_frame_at {
-                    Some(f) if connected && has_media => at.min(f),
-                    _ => at,
-                };
-                // umfula: queued live frames are sent within 2 ms.
+                // Queued frames and sound are sent within 2 ms.
                 let deadline = match live.as_ref() {
                     Some(rx) if !rx.is_empty() || sound.as_ref().is_some_and(|s| !s.is_empty()) => now,
-                    Some(_) => deadline.min(now + Duration::from_millis(2)),
-                    None => deadline,
+                    Some(_) => at.min(now + Duration::from_millis(2)),
+                    None => at,
                 };
                 if deadline <= now {
                     // If the str0m deadline is past, feed it a Timeout.
                     if at <= now {
                         if let Err(e) = rtc.handle_input(Input::Timeout(now)) {
-                            warn!("webrtc_camera[{id}]: handle_input(Timeout) failed: {e}");
+                            warn!("umfula-matter[{id}]: handle_input(Timeout) failed: {e}");
                             break 'outer;
                         }
                     }
@@ -725,39 +449,36 @@ async fn session_loop(session: NewSession) {
                 match ev {
                     DriverEvent::Recv(Ok((n, from))) => {
                         let k = packet_kind(&buf[..n]);
-                        log::debug!("webrtc_camera[{id}]: RX <- {from} {n} bytes ({k})");
+                        log::debug!("umfula-matter[{id}]: RX <- {from} {n} bytes ({k})");
                         match Receive::new(Protocol::Udp, from, local_addr, &buf[..n]) {
                             Ok(r) => {
                                 if let Err(e) = rtc.handle_input(Input::Receive(Instant::now(), r))
                                 {
-                                    warn!("webrtc_camera[{id}]: handle_input(Receive) failed: {e}");
+                                    warn!("umfula-matter[{id}]: handle_input(Receive) failed: {e}");
                                 }
                             }
                             Err(e) => {
                                 // Non-WebRTC packet — ignore.
-                                log::debug!("webrtc_camera[{id}]: dropped non-webrtc packet ({e})");
+                                log::debug!("umfula-matter[{id}]: dropped non-webrtc packet ({e})");
                             }
                         }
                     }
                     DriverEvent::Recv(Err(e)) => {
-                        warn!("webrtc_camera[{id}]: recv_from failed: {e}");
+                        warn!("umfula-matter[{id}]: recv_from failed: {e}");
                         break 'outer;
                     }
                     DriverEvent::Timeout => {
-                        // Could be either the str0m deadline or the frame
-                        // deadline. Only feed Timeout if str0m's time has
-                        // elapsed; the frame check at the top of the loop
-                        // will handle the media side.
+                        // str0m's deadline or the 2 ms media check: feed str0m only when its time is up.
                         let now = Instant::now();
                         if at <= now {
                             if let Err(e) = rtc.handle_input(Input::Timeout(now)) {
-                                warn!("webrtc_camera[{id}]: handle_input(Timeout) failed: {e}");
+                                warn!("umfula-matter[{id}]: handle_input(Timeout) failed: {e}");
                                 break 'outer;
                             }
                         }
                     }
                     DriverEvent::NewRemote(c) => {
-                        log::debug!("webrtc_camera[{id}]: remote candidate {c:?}");
+                        log::debug!("umfula-matter[{id}]: remote candidate {c:?}");
                         rtc.add_remote_candidate(c);
                     }
                     DriverEvent::Shutdown => {
@@ -768,14 +489,11 @@ async fn session_loop(session: NewSession) {
             }
             Output::Event(ev) => match ev {
                 Event::Connected => {
-                    info!("webrtc_camera[{id}]: ICE+DTLS connected");
+                    info!("umfula-matter[{id}]: ICE+DTLS connected");
                     connected = true;
-                    if has_media && video_pt.is_some() {
-                        next_frame_at = Some(Instant::now());
-                    }
                 }
                 Event::IceConnectionStateChange(s) => {
-                    info!("webrtc_camera[{id}]: ICE state -> {s:?}");
+                    info!("umfula-matter[{id}]: ICE state -> {s:?}");
                     if matches!(s, IceConnectionState::Disconnected) {
                         end_reason = WebRTCEndReasonEnum::ICEFailed;
                         break 'outer;
@@ -783,7 +501,7 @@ async fn session_loop(session: NewSession) {
                 }
                 Event::MediaAdded(m) => {
                     info!(
-                        "webrtc_camera[{id}]: MediaAdded mid={:?} kind={:?} dir={:?}",
+                        "umfula-matter[{id}]: MediaAdded mid={:?} kind={:?} dir={:?}",
                         m.mid, m.kind, m.direction
                     );
                     if media.is_some() && m.kind == MediaKind::Audio && audio_mid.is_none() {
@@ -795,7 +513,7 @@ async fn session_loop(session: NewSession) {
                             }
                         }
                     }
-                    if (has_media || media.is_some()) && m.kind == MediaKind::Video && video_mid.is_none() {
+                    if media.is_some() && m.kind == MediaKind::Video && video_mid.is_none() {
                         video_mid = Some(m.mid);
                         // Resolve an H.264 payload type for this mid. umfula: the cameras send High
                         // profile, so prefer that (then any with packetization mode 1, then any).
@@ -810,16 +528,13 @@ async fn session_loop(session: NewSession) {
                             let pt = h264.iter().max_by_key(|p| rank(p)).map(|p| p.pt());
                             if let Some(pt) = pt {
                                 info!(
-                                    "webrtc_camera[{id}]: H264 PT={pt:?} bound to mid {:?}",
+                                    "umfula-matter[{id}]: H264 PT={pt:?} bound to mid {:?}",
                                     m.mid
                                 );
                                 video_pt = Some(pt);
-                                if connected {
-                                    next_frame_at = Some(Instant::now());
-                                }
                             } else {
                                 warn!(
-                                    "webrtc_camera[{id}]: no H264 payload type negotiated for mid {:?}",
+                                    "umfula-matter[{id}]: no H264 payload type negotiated for mid {:?}",
                                     m.mid
                                 );
                             }
@@ -827,7 +542,7 @@ async fn session_loop(session: NewSession) {
                     }
                 }
                 other => {
-                    log::debug!("webrtc_camera[{id}]: str0m event {other:?}");
+                    log::debug!("umfula-matter[{id}]: str0m event {other:?}");
                 }
             },
         }
@@ -841,9 +556,9 @@ async fn session_loop(session: NewSession) {
         })
         .await
     {
-        warn!("webrtc_camera[{id}]: outbound End enqueue failed: {e}");
+        warn!("umfula-matter[{id}]: outbound End enqueue failed: {e}");
     }
-    info!("webrtc_camera[{id}]: session driver exited ({end_reason:?})");
+    info!("umfula-matter[{id}]: session driver exited ({end_reason:?})");
 }
 
 enum DriverEvent {
@@ -932,8 +647,8 @@ impl WebRtcHooks for Str0mHooks {
         _params: &OfferParams,
     ) -> Result<SolicitOutcome, WebRtcError> {
         warn!(
-            "webrtc_camera: SolicitOffer (session {session_id}) rejected — \
-             camera-initiated flow not implemented in this example"
+            "umfula-matter: SolicitOffer (session {session_id}) rejected — \
+             only controller offers are supported"
         );
         Err(WebRtcError::Failure)
     }
@@ -945,22 +660,22 @@ impl WebRtcHooks for Str0mHooks {
         _params: &OfferParams,
     ) -> Result<AnswerOutcome, WebRtcError> {
         info!(
-            "webrtc_camera: ProvideOffer session {session_id}, offer len {} B",
+            "umfula-matter: ProvideOffer session {session_id}, offer len {} B",
             sdp.len()
         );
 
         let offer = SdpOffer::from_sdp_string(sdp).map_err(|e| {
-            warn!("webrtc_camera: SDP offer parse failed: {e}");
+            warn!("umfula-matter: SDP offer parse failed: {e}");
             WebRtcError::DynamicConstraint
         })?;
 
         let bind_addr: SocketAddr = ([0u8, 0, 0, 0], 0u16).into();
         let socket = Async::<UdpSocket>::bind(bind_addr).map_err(|e| {
-            warn!("webrtc_camera: udp bind failed: {e}");
+            warn!("umfula-matter: udp bind failed: {e}");
             WebRtcError::Failure
         })?;
         let local_addr = socket.as_ref().local_addr().map_err(|e| {
-            warn!("webrtc_camera: local_addr failed: {e}");
+            warn!("umfula-matter: local_addr failed: {e}");
             WebRtcError::Failure
         })?;
 
@@ -978,21 +693,21 @@ impl WebRtcHooks for Str0mHooks {
             .map(|a| a.ip())
             .filter(|ip| !ip.is_unspecified())
             .ok_or_else(|| {
-                warn!("webrtc_camera: could not determine local routable IP");
+                warn!("umfula-matter: could not determine local routable IP");
                 WebRtcError::Failure
             })?;
         let host_addr = SocketAddr::new(host_ip, local_addr.port());
 
         let mut rtc = Rtc::new(Instant::now());
         let cand = Candidate::host(host_addr, "udp").map_err(|e| {
-            warn!("webrtc_camera: Candidate::host failed: {e}");
+            warn!("umfula-matter: Candidate::host failed: {e}");
             WebRtcError::Failure
         })?;
         let local_cand_sdp = cand.to_sdp_string();
         rtc.add_local_candidate(cand);
 
         let answer = rtc.sdp_api().accept_offer(offer).map_err(|e| {
-            warn!("webrtc_camera: accept_offer failed: {e}");
+            warn!("umfula-matter: accept_offer failed: {e}");
             WebRtcError::DynamicConstraint
         })?;
         let answer_sdp = answer.to_sdp_string();
@@ -1014,7 +729,7 @@ impl WebRtcHooks for Str0mHooks {
                 },
             );
             info!(
-                "webrtc_camera: session {session_id} established, bind = {local_addr}, \
+                "umfula-matter: session {session_id} established, bind = {local_addr}, \
                  host candidate = {host_addr}, active sessions = {}",
                 inner.sessions.len()
             );
@@ -1037,13 +752,11 @@ impl WebRtcHooks for Str0mHooks {
                 shutdown_rx,
                 trickle_buf,
                 outbound_tx: self.shared.outbound_tx.clone(),
-                frames: self.shared.frames.clone(),
-                fps: self.shared.fps,
                 media: self.shared.media.clone(),
             })
             .await
             .map_err(|e| {
-                warn!("webrtc_camera: new_session enqueue failed: {e}");
+                warn!("umfula-matter: new_session enqueue failed: {e}");
                 WebRtcError::Failure
             })?;
 
@@ -1054,7 +767,7 @@ impl WebRtcHooks for Str0mHooks {
             .send(OutboundWork::Answer { session_id })
             .await
         {
-            warn!("webrtc_camera: outbound Answer enqueue failed: {e}");
+            warn!("umfula-matter: outbound Answer enqueue failed: {e}");
         }
 
         // Request the outbound-trickle pump to flush our host candidate.
@@ -1064,7 +777,7 @@ impl WebRtcHooks for Str0mHooks {
             .send(OutboundWork::IceCandidates { session_id })
             .await
         {
-            warn!("webrtc_camera: outbound IceCandidates enqueue failed: {e}");
+            warn!("umfula-matter: outbound IceCandidates enqueue failed: {e}");
         }
 
         Ok(AnswerOutcome {
@@ -1074,7 +787,7 @@ impl WebRtcHooks for Str0mHooks {
     }
 
     async fn on_answer(&self, session_id: u16, _sdp: &str) -> Result<(), WebRtcError> {
-        warn!("webrtc_camera: unexpected ProvideAnswer for session {session_id}");
+        warn!("umfula-matter: unexpected ProvideAnswer for session {session_id}");
         Err(WebRtcError::InvalidInState)
     }
 
@@ -1089,28 +802,28 @@ impl WebRtcHooks for Str0mHooks {
             let cand = match cand {
                 Ok(c) => c,
                 Err(e) => {
-                    warn!("webrtc_camera: malformed ICE candidate in batch: {e}");
+                    warn!("umfula-matter: malformed ICE candidate in batch: {e}");
                     continue;
                 }
             };
             let sdp_line = match cand.candidate() {
                 Ok(s) => s,
                 Err(e) => {
-                    warn!("webrtc_camera: ICE candidate TLV missing SDP string: {e}");
+                    warn!("umfula-matter: ICE candidate TLV missing SDP string: {e}");
                     continue;
                 }
             };
             let trimmed = sdp_line.trim_start_matches("a=");
             match Candidate::from_sdp_string(trimmed) {
                 Ok(c) => parsed.push(c),
-                Err(e) => warn!("webrtc_camera: Candidate::from_sdp_string failed: {e}"),
+                Err(e) => warn!("umfula-matter: Candidate::from_sdp_string failed: {e}"),
             }
         }
 
         let sender = {
             let inner = self.shared.inner.borrow();
             let Some(s) = inner.sessions.get(&session_id) else {
-                warn!("webrtc_camera: remote ICE for unknown session {session_id}");
+                warn!("umfula-matter: remote ICE for unknown session {session_id}");
                 return Err(WebRtcError::InvalidInState);
             };
             s.remote_cand_tx.clone()
@@ -1120,7 +833,7 @@ impl WebRtcHooks for Str0mHooks {
         for c in parsed {
             let _ = sender.send(c).await;
         }
-        info!("webrtc_camera: session {session_id} trickle-ICE +{added} remote candidates");
+        info!("umfula-matter: session {session_id} trickle-ICE +{added} remote candidates");
         Ok(())
     }
 
@@ -1133,11 +846,11 @@ impl WebRtcHooks for Str0mHooks {
         if let Some(ctrl) = ctrl {
             let _ = ctrl.shutdown_tx.try_send(());
             info!(
-                "webrtc_camera: session {session_id} ended ({reason:?}), active = {}",
+                "umfula-matter: session {session_id} ended ({reason:?}), active = {}",
                 self.shared.inner.borrow().sessions.len()
             );
         } else {
-            warn!("webrtc_camera: EndSession for unknown session {session_id}");
+            warn!("umfula-matter: EndSession for unknown session {session_id}");
         }
         Ok(())
     }
@@ -1180,18 +893,18 @@ impl WebRtcHooks for Str0mHooks {
         let sdp = {
             let inner = self.shared.inner.borrow();
             let Some(s) = inner.sessions.get(&session_id) else {
-                warn!("webrtc_camera: take_answer_sdp for unknown session {session_id}");
+                warn!("umfula-matter: take_answer_sdp for unknown session {session_id}");
                 return Err(WebRtcError::InvalidInState);
             };
             let taken = s.answer_sdp.borrow_mut().take();
             taken.ok_or_else(|| {
-                warn!("webrtc_camera: take_answer_sdp: no Answer queued for session {session_id}");
+                warn!("umfula-matter: take_answer_sdp: no Answer queued for session {session_id}");
                 WebRtcError::InvalidInState
             })?
         };
         if sdp.len() > sdp_out.len() {
             warn!(
-                "webrtc_camera: answer SDP ({} B) exceeds buffer ({} B)",
+                "umfula-matter: answer SDP ({} B) exceeds buffer ({} B)",
                 sdp.len(),
                 sdp_out.len()
             );
@@ -1207,7 +920,7 @@ impl WebRtcHooks for Str0mHooks {
 // ---------------------------------------------------------------------------
 
 static MATTER: StaticCell<Matter> = StaticCell::new();
-// umfula: 6 large (1 MB) buffers: snapshots are large responses, and other exchanges (reports,
+// 6 large (1 MB) buffers: snapshots are large responses, and other exchanges (reports,
 // WebRTC signalling) on the same TCP connection hold some at the same time.
 static BUFFERS: StaticCell<MatterBuffers<9, 6>> = StaticCell::new();
 static TCP_BUFFERS: StaticCell<rs_matter::transport::network::tcp::TcpNetworkBuffers> =
@@ -1216,31 +929,6 @@ static STATE: StaticCell<InteractionModelState> = StaticCell::new();
 static WEBRTC: StaticCell<WebRtc> = StaticCell::new();
 static CAM_AV: StaticCell<CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV, 2>> =
     StaticCell::new();
-static ZONE_MGMT: StaticCell<ZoneMgmtHandler<DemoZoneHooks, ZONE_NZ, ZONE_NV, ZONE_NT>> =
-    StaticCell::new();
-/// DPTZ-only demo: 1 video stream, 1 viewport entry, 0 presets.
-const CAM_AV_SETTINGS_NP: usize = 0;
-const CAM_AV_SETTINGS_NS: usize = 2;
-
-/// Hooks for `CameraAVSettingsUserLevelManagement`. The str0m demo
-/// has a fixed lens and a fixed encoded resolution, so all hooks just
-/// log: the actual viewport translation would be the
-/// application's responsibility (e.g. GPU crop) in a real product.
-struct DemoCamAvSettingsHooks;
-
-impl CamAvSettingsHooks for DemoCamAvSettingsHooks {
-    async fn dptz_apply(&self, view: &DptzView) -> Result<(), CamAvSettingsError> {
-        info!(
-            "cam-av-settings: dptz stream=#{} viewport=({},{})-({},{})",
-            view.video_stream_id, view.x1, view.y1, view.x2, view.y2
-        );
-        Ok(())
-    }
-}
-
-static CAM_AV_SETTINGS: StaticCell<
-    CamAvSettingsHandler<DemoCamAvSettingsHooks, CAM_AV_SETTINGS_NP, CAM_AV_SETTINGS_NS>,
-> = StaticCell::new();
 static SHARED: StaticCell<Str0mShared> = StaticCell::new();
 
 // ---------------------------------------------------------------------------
@@ -1248,12 +936,9 @@ static SHARED: StaticCell<Str0mShared> = StaticCell::new();
 // ---------------------------------------------------------------------------
 
 fn main() -> Result<(), Error> {
-    // Use `tracing-subscriber` so we see both the rs-matter `log::*` events
-    // (bridged via the `tracing-log` feature of `tracing-subscriber`) AND
-    // `str0m`'s `tracing::*` events in the same output. Default filter:
-    // `debug` for our crates, `trace` for str0m unless `RUST_LOG` overrides.
+    // rs-matter logs through `log` (bridged by tracing-subscriber), str0m through `tracing`; RUST_LOG overrides.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new("info,webrtc_camera=info,str0m=info")
+        tracing_subscriber::EnvFilter::new("info,str0m=warn")
     });
     tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -1296,46 +981,7 @@ fn main() -> Result<(), Error> {
     let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
     let mut rand = crypto.rand()?;
 
-    // Optional H.264 Annex-B media source. Set `WEBRTC_CAMERA_H264` to a
-    // path to enable; with no source the example negotiates ICE+DTLS but
-    // sends no media. FPS defaults to 30; override via `WEBRTC_CAMERA_FPS`.
-    let fps: u32 = std::env::var("WEBRTC_CAMERA_FPS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|&v: &u32| v > 0 && v <= 120)
-        .unwrap_or(30);
-    let frames: Arc<Vec<H264Frame>> = match std::env::var("WEBRTC_CAMERA_H264").ok() {
-        Some(path) if !path.is_empty() => match std::fs::read(&path) {
-            Ok(bytes) => {
-                let frames = parse_annex_b(&bytes);
-                let keyframes = frames.iter().filter(|f| f.is_keyframe).count();
-                info!(
-                    "webrtc_camera: loaded {} ({} bytes) → {} access units ({} keyframes) @ {fps} fps",
-                    path,
-                    bytes.len(),
-                    frames.len(),
-                    keyframes
-                );
-                if frames.is_empty() {
-                    warn!("webrtc_camera: no NAL units found in {path}; media plane disabled");
-                }
-                Arc::new(frames)
-            }
-            Err(e) => {
-                warn!("webrtc_camera: failed to read {path}: {e}; media plane disabled");
-                Arc::new(Vec::new())
-            }
-        },
-        _ => {
-            info!(
-                "webrtc_camera: WEBRTC_CAMERA_H264 not set; media plane disabled \
-                 (ICE+DTLS only — no video will be sent)"
-            );
-            Arc::new(Vec::new())
-        }
-    };
-
-    // umfula: the camera's real size, from the stream umfula serves.
+    // the camera's real size, from the stream umfula serves.
     let (sensor_w, sensor_h) = media
         .as_ref()
         .and_then(|m| match m.info() {
@@ -1350,7 +996,7 @@ fn main() -> Result<(), Error> {
         })
         .unwrap_or((1920, 1080));
     MAIN_SIZE.set((sensor_w, sensor_h)).ok();
-    let shared: &'static Str0mShared = SHARED.init(Str0mShared::new(frames, fps, media));
+    let shared: &'static Str0mShared = SHARED.init(Str0mShared::new(media));
     let webrtc = WEBRTC.init(WebRtcProvHandler::new(
         Dataver::new_rand(&mut rand),
         matter,
@@ -1372,7 +1018,7 @@ fn main() -> Result<(), Error> {
         supported_stream_usages: CAM_AV_STREAM_USAGES,
         default_stream_usage_priorities: CAM_AV_STREAM_USAGES,
         rate_distortion_points: CAM_AV_RATE_DISTORTION,
-        // umfula: the camera's sound, as Opus (umfula converts it), mono 48 kHz.
+        // the camera's sound, as Opus (umfula converts it), mono 48 kHz.
         mic_capabilities: Some(rs_matter::dm::clusters::app::cam_av_stream::AudioCapabilitiesConfig {
             max_channels: 1,
             supported_codecs: &[rs_matter::dm::clusters::app::cam_av_stream::AudioCodecEnum::OPUS],
@@ -1387,8 +1033,7 @@ fn main() -> Result<(), Error> {
         (rs_matter::dm::clusters::app::cam_av_stream::Feature::VIDEO | rs_matter::dm::clusters::app::cam_av_stream::Feature::AUDIO | rs_matter::dm::clusters::app::cam_av_stream::Feature::SNAPSHOT).bits(),
         Str0mCamHooks { media: shared.media.clone() },
     ));
-    // Pre-seed one H.264 1080p30 stream so AllocatedVideoStreams is
-    // non-empty at boot, mirroring the prior demo behaviour.
+    // One live-view stream allocated at start (the camera's main stream), so AllocatedVideoStreams is not empty.
     let _ = cam_av.add_preallocated_video(VideoStream {
         video_stream_id: 0, // overwritten by handler
         stream_usage: StreamUsageEnum::LiveView,
@@ -1397,8 +1042,8 @@ fn main() -> Result<(), Error> {
         max_frame_rate: 30,
         min_width: 640,
         min_height: 360,
-        max_width: 1920,
-        max_height: 1080,
+        max_width: sensor_w,
+        max_height: sensor_h,
         min_bit_rate: 500_000,
         max_bit_rate: 4_000_000,
         key_frame_interval: 2000,
@@ -1406,44 +1051,11 @@ fn main() -> Result<(), Error> {
         osd_enabled: None,
         reference_count: 0,
     });
-    let cam_av_settings = CAM_AV_SETTINGS.init(CamAvSettingsHandler::new(
-        Dataver::new_rand(&mut rand),
-        1,
-        CLUSTER_DPTZ_ONLY,
-        CamAvSettingsConfig {
-            pan_range: (0, 0),
-            tilt_range: (0, 0),
-            zoom_max: 1,
-            default_position: Mptz {
-                pan: None,
-                tilt: None,
-                zoom: None,
-            },
-            max_presets: 0,
-        },
-        DemoCamAvSettingsHooks,
-    ));
-
-    let zone_mgmt = ZONE_MGMT.init(ZoneMgmtHandler::new(
-        Dataver::new_rand(&mut rand),
-        1,
-        ZoneMgmtConfig {
-            max_zones: ZONE_NZ as u8,
-            max_user_defined_zones: ZONE_NZ as u8,
-            sensitivity_max: 0,
-            default_sensitivity: 0,
-            two_d_cartesian_max: (1920, 1080),
-        },
-        rs_matter::dm::clusters::app::zone_mgmt::Feature::TWO_DIMENSIONAL_CARTESIAN_ZONE.bits()
-            | rs_matter::dm::clusters::app::zone_mgmt::Feature::USER_DEFINED.bits(),
-        DemoZoneHooks,
-    ));
-
     let im = InteractionModel::new(
         matter,
         &crypto,
         buffers,
-        data_model(matter, rand, webrtc, cam_av, cam_av_settings, zone_mgmt),
+        data_model(matter, rand, webrtc, cam_av),
         &kv,
         state,
     );
@@ -1509,8 +1121,6 @@ fn main() -> Result<(), Error> {
 // Node + handler wiring
 // ---------------------------------------------------------------------------
 
-const BASIC_INFO: BasicInfoConfig<'static> = TEST_DEV_DET;
-
 const NODE: Node<'static> = Node {
     endpoints: &[
         root_endpoint!(eth),
@@ -1521,8 +1131,6 @@ const NODE: Node<'static> = Node {
                 desc::DescHandler::CLUSTER,
                 groups::GroupsHandler::CLUSTER,
                 CameraAvStreamHandler::<Str0mCamHooks, CAM_AV_NV, 2>::CLUSTER_VIDEO_AUDIO_SNAPSHOT,
-                rs_matter::dm::clusters::app::cam_av_settings::CLUSTER_DPTZ_ONLY,
-                ZoneMgmtHandler::<DemoZoneHooks, ZONE_NZ, ZONE_NV, ZONE_NT>::CLUSTER,
                 WebRtc::CLUSTER
             ),
         ),
@@ -1534,12 +1142,6 @@ fn data_model<'a>(
     mut rand: impl Rng + Copy,
     webrtc: &'a WebRtc,
     cam_av: &'a CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV, 2>,
-    cam_av_settings: &'a CamAvSettingsHandler<
-        DemoCamAvSettingsHooks,
-        CAM_AV_SETTINGS_NP,
-        CAM_AV_SETTINGS_NS,
-    >,
-    zone_mgmt: &'a ZoneMgmtHandler<DemoZoneHooks, ZONE_NZ, ZONE_NV, ZONE_NT>,
 ) -> impl DataModel + 'a {
     (
         NODE,
@@ -1559,21 +1161,6 @@ fn data_model<'a>(
             .chain(
                 |e, c| e == 1 && c == CameraAvStreamHandler::<Str0mCamHooks, CAM_AV_NV, 2>::CLUSTER.id,
                 rs_matter::dm::clusters::app::cam_av_stream::HandlerAsyncAdaptor(cam_av),
-            )
-            .chain(
-                |e, c| {
-                    e == 1
-                        && c == rs_matter::dm::clusters::app::cam_av_settings::CLUSTER_DPTZ_ONLY.id
-                },
-                rs_matter::dm::clusters::app::cam_av_settings::HandlerAsyncAdaptor(cam_av_settings),
-            )
-            .chain(
-                |e, c| {
-                    e == 1
-                        && c == ZoneMgmtHandler::<DemoZoneHooks, ZONE_NZ, ZONE_NV, ZONE_NT>::CLUSTER
-                            .id
-                },
-                ZoneMgmtAdaptor(zone_mgmt),
             )
             .chain(
                 |e, c| e == 1 && c == WebRtc::CLUSTER.id,

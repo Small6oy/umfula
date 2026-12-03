@@ -1,9 +1,8 @@
 //! Matter output: one Matter camera process per Matter client.
 //!
-//! The process is the Matter SDK's camera example (connectedhomeip `examples/camera-app/linux`) with umfula's
-//! changes (`connectors/matter/`): instead of capturing and encoding, it reads the camera's own H.264 from
-//! umfula's media socket (`media.rs`) and serves it to Matter controllers over WebRTC.
-//! The SDK advertises itself on the network (its own minimal mDNS), so umfula only starts and watches it.
+//! The process is `umfula-matter` (`connectors/matter-rs/`, Rust: rs-matter and str0m). It reads the camera's own
+//! H.264, its sound as Opus and snapshots from umfula's media socket (`media.rs`) and serves them to Matter
+//! controllers over WebRTC. It advertises itself on the network (its own mDNS), so umfula only starts and watches it.
 //!
 //! Resource rule: nothing here runs until a Matter client is added. Each added client gets its own process,
 //! media socket, Matter port and state folder (`data_dir/clients/<id>/`); removing the client stops the process

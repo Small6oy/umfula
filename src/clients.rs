@@ -84,7 +84,7 @@ pub const OUTPUTS: &[Output] = &[
         label: "Matter",
         summary: "The stream as a Matter 1.5 camera (Home Assistant 2026.11+, SmartThings), commissioned with a QR code.",
         available: true,
-        note: "Live view over WebRTC and snapshots, passed through as the camera sends it: H.264 only, no sound yet. Runs the Matter SDK camera app for this client only.",
+        note: "Live view over WebRTC with sound (Opus) and snapshots; the picture goes out as the camera sends it (H.264 only). Runs umfula-matter (Rust) for this client only.",
         link: false,
     },
 ];
