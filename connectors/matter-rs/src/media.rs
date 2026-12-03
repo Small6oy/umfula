@@ -26,14 +26,16 @@ pub struct Media {
 pub static WANTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 impl Media {
-    /// The stream to send: the largest that fits in the size the controller allocated (the
-    /// camera's main stream, else its smaller one); the smaller one when neither fits.
-    pub fn for_view(&self, main: (u16, u16)) -> Media {
+    /// The stream to send: the camera's smaller stream only when the controller allocated no more than its
+    /// size, else the main stream. Controllers allocate a cap (matter.js asks for 1280x720) and show what
+    /// comes; Home Assistant had the main stream before 0.18.0 and keeps it.
+    pub fn for_view(&self) -> Media {
         let wanted = WANTED.load(std::sync::atomic::Ordering::Relaxed);
         let (w, h) = ((wanted >> 16) as u16, wanted as u16);
-        let main_fits = w == 0 || (main.0 <= w && main.1 <= h);
         match &self.sub {
-            Some((name, _)) if !main_fits => Media { stream: name.clone(), sub: None, ..self.clone() },
+            Some((name, (sw, sh))) if wanted != 0 && w <= *sw && h <= *sh => {
+                Media { stream: name.clone(), sub: None, ..self.clone() }
+            }
             _ => self.clone(),
         }
     }
