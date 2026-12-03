@@ -117,6 +117,24 @@ const KEY_ASK_WAIT: Duration = Duration::from_secs(2);
 /// After this many asks without a key frame, the camera is not asked again.
 const KEY_ASK_MISSES: u32 = 3;
 
+#[derive(Debug, PartialEq, Eq)]
+enum KeyAnswer {
+    Answered,
+    /// A key frame came, but the camera's own was due by then anyway.
+    Inconclusive,
+    Missed,
+}
+
+/// What an ask for a key frame showed: `got` = how long after `asked` the
+/// next key frame came (if it did), `due` = when the camera's own was due.
+fn judge_key_ask(sent: bool, got: Option<Duration>, asked: Instant, due: Option<Instant>) -> KeyAnswer {
+    match got {
+        Some(after) if sent && due.is_some_and(|d| d <= asked + after + Duration::from_millis(150)) => KeyAnswer::Inconclusive,
+        Some(after) if sent && after <= KEY_ASK_WAIT => KeyAnswer::Answered,
+        _ => KeyAnswer::Missed,
+    }
+}
+
 #[derive(Debug)]
 struct Status {
     state: SourceState,
@@ -136,6 +154,8 @@ struct KeyCache {
     key_at: Option<Instant>,
     /// RTP time of the last video key frame, and the gap before it (90 kHz).
     last_key: Option<u32>,
+    /// When the last video key frame arrived (kept with the cache off too).
+    last_key_at: Option<Instant>,
     key_interval: Option<u32>,
 }
 
@@ -178,6 +198,13 @@ impl KeyCache {
             }
         }
         self.last_key = Some(timestamp);
+        self.last_key_at = Some(Instant::now());
+    }
+
+    /// When the camera's own next key frame is due, once its interval is known.
+    fn next_key_due(&self) -> Option<Instant> {
+        let ticks = self.key_interval?;
+        Some(self.last_key_at? + Duration::from_micros(ticks as u64 * 1_000_000 / 90_000))
     }
 
     fn clear(&mut self) {
@@ -325,6 +352,7 @@ impl StreamState {
             ask.last = Some(Instant::now());
         }
         let st = self.clone();
+        let due = self.key_cache.lock().unwrap().next_key_due();
         rt.spawn(async move {
             let before = st.key_frames.load(Ordering::Relaxed);
             st.key_asks.fetch_add(1, Ordering::Relaxed);
@@ -339,12 +367,15 @@ impl StreamState {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let mut ask = st.key_ask.lock().unwrap();
-            match (&sent, got) {
-                (Ok(()), Some(after)) if after <= KEY_ASK_WAIT => {
-                    ask.misses = 0;
-                    debug!(stream = %st.name, ms = after.as_millis() as u64, "asked the camera for a key frame: came");
+            match judge_key_ask(sent.is_ok(), got, asked, due) {
+                KeyAnswer::Inconclusive => {
+                    debug!(stream = %st.name, "asked the camera for a key frame: one came, but its own was due");
                 }
-                _ => {
+                KeyAnswer::Answered => {
+                    ask.misses = 0;
+                    debug!(stream = %st.name, ms = got.unwrap_or_default().as_millis() as u64, "asked the camera for a key frame: came");
+                }
+                KeyAnswer::Missed => {
                     ask.misses += 1;
                     let why = sent.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_else(|| "no key frame came".into());
                     if ask.misses >= KEY_ASK_MISSES {
@@ -1426,5 +1457,20 @@ mod tests {
         assert_eq!(classify("audio", "opus"), Some(Codec::Passthrough));
         assert_eq!(classify("application", "vnd.onvif.metadata"), None);
         assert_eq!(classify("video", "jpeg"), None);
+    }
+
+    #[test]
+    fn key_ask_answers() {
+        let asked = Instant::now();
+        let ms = Duration::from_millis;
+        // Came at once, the camera's own was 3 s away: answered.
+        assert_eq!(judge_key_ask(true, Some(ms(300)), asked, Some(asked + ms(3000))), KeyAnswer::Answered);
+        assert_eq!(judge_key_ask(true, Some(ms(300)), asked, None), KeyAnswer::Answered);
+        // Its own was due before then: tells nothing.
+        assert_eq!(judge_key_ask(true, Some(ms(900)), asked, Some(asked + ms(800))), KeyAnswer::Inconclusive);
+        // Too late, none, or the session failed: missed.
+        assert_eq!(judge_key_ask(true, Some(ms(2500)), asked, None), KeyAnswer::Missed);
+        assert_eq!(judge_key_ask(true, None, asked, Some(asked + ms(5000))), KeyAnswer::Missed);
+        assert_eq!(judge_key_ask(false, Some(ms(100)), asked, None), KeyAnswer::Missed);
     }
 }
