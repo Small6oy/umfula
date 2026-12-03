@@ -14,6 +14,7 @@ mod hub;
 #[cfg(test)]
 mod mangle;
 mod matter;
+mod mdns;
 mod media;
 mod motion;
 mod onvif;

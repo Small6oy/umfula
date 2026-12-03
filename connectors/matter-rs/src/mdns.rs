@@ -132,9 +132,20 @@ async fn run_builtin_mdns<C: Crypto>(matter: &Matter<'_>, crypto: C) -> Result<(
         // On Windows the `if_addrs` crate may omit link-local IPv6 addresses,
         // so we fall back to accepting any non-loopback IPv6 address paired
         // with an IPv4 address on the same interface.
+        // umfula: never a Docker bridge, container veth or tunnel, whatever order the interfaces come in
+        // (with host networking a bridge has both an IPv4 and a link-local IPv6 address too).
+        // `UMFULA_MDNS_INTERFACES=eno1` names the interface to use.
+        let only: Option<Vec<String>> = std::env::var("UMFULA_MDNS_INTERFACES")
+            .ok()
+            .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+            .filter(|v: &Vec<String>| !v.is_empty());
+        let usable = |name: &str| match &only {
+            Some(keep) => keep.iter().any(|k| k == name),
+            None => !["veth", "docker", "br-", "virbr", "cni", "flannel", "cali", "vxlan", "tun", "tap", "wg", "zt"].iter().any(|p| name.starts_with(p)),
+        };
         let find_ipv6_candidate = |ipv6_filter: fn(std::net::Ipv6Addr) -> bool| {
             all.iter()
-                .filter(|ia| !ia.is_loopback())
+                .filter(|ia| !ia.is_loopback() && usable(&ia.name))
                 .filter_map(|ia| match ia.addr {
                     if_addrs::IfAddr::V6(ref v6) if ipv6_filter(v6.ip) => {
                         Some((ia.name.clone(), v6.ip, ia.index.unwrap_or(0)))
@@ -156,8 +167,8 @@ async fn run_builtin_mdns<C: Crypto>(matter: &Matter<'_>, crypto: C) -> Result<(
         // Last-resort fallback trying to find the ethernet interface even if it doesn't have an IPv6 address assigned.
         let find_fallback_candidate = || {
             all.iter()
-                .filter(|ia| !ia.is_loopback())
-                .filter(|ia| ia.name.starts_with("eth") || ia.name.starts_with("eno"))
+                .filter(|ia| !ia.is_loopback() && usable(&ia.name))
+                .filter(|ia| only.is_some() || ia.name.starts_with("eth") || ia.name.starts_with("eno"))
                 .map(|ia| match ia.addr {
                     if_addrs::IfAddr::V4(ref v4) => (
                         ia.name.clone(),

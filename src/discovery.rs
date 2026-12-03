@@ -324,7 +324,7 @@ async fn forget_unannounced(this: Arc<Discovery>) {
 }
 
 async fn browse(this: Arc<Discovery>) {
-    let events = ServiceDaemon::new().and_then(|d| d.browse(SERVICE).map(|rx| (StopDaemon(d), rx)));
+    let events = crate::mdns::daemon("discovery").and_then(|d| d.browse(SERVICE).map(|rx| (StopDaemon(d), rx)));
     let (_daemon, events) = match events {
         Ok(v) => v,
         Err(e) => {

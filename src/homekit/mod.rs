@@ -85,7 +85,7 @@ impl HomeKit {
 
     fn mdns(&self) -> Option<&ServiceDaemon> {
         self.mdns
-            .get_or_init(|| match ServiceDaemon::new() {
+            .get_or_init(|| match crate::mdns::daemon("HomeKit") {
                 Ok(d) => Some(d),
                 Err(e) => {
                     warn!("HomeKit: cannot start the mDNS responder: {e}");
