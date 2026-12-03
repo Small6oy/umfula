@@ -1,4 +1,4 @@
-//! Audio conversion, all Rust: decode (AAC-LC with syom, Opus with rusty-opus, G.711 by table), mix to the
+//! Audio conversion, all Rust: decode (AAC-LC with syom, Opus with rusty-opus, G.711 by table, L16 as it is), mix to the
 //! output's channel count, resample with rubato, encode (AAC-LC with syom, Opus with rusty-opus, G.711).
 //!
 //! Output timestamps are in the output clock: the first input timestamp scaled to the output rate (less the
@@ -17,6 +17,8 @@ enum Decoder {
     Opus(rusty_opus::OpusDecoder, Vec<f32>),
     Alaw,
     Ulaw,
+    /// Uncompressed 16-bit big-endian samples, interleaved (RFC 3551 L16).
+    L16,
 }
 
 enum Encoder {
@@ -36,6 +38,7 @@ pub fn run(t: &TrackSpec, rx: Receiver<Frame>, out: &Out) {
     let in_rate = match in_codec.as_str() {
         "opus" => 48_000,
         "pcma" | "pcmu" => t.input.rate.unwrap_or(8000),
+        "l16" => t.input.rate.unwrap_or(44_100),
         _ => t.input.rate.unwrap_or(0),
     };
     if in_rate == 0 {
@@ -64,6 +67,7 @@ pub fn run(t: &TrackSpec, rx: Receiver<Frame>, out: &Out) {
         },
         "pcma" => Decoder::Alaw,
         "pcmu" => Decoder::Ulaw,
+        "l16" => Decoder::L16,
         c => fail(format!("cannot decode {c:?}")),
     };
 
@@ -181,6 +185,14 @@ pub fn run(t: &TrackSpec, rx: Receiver<Frame>, out: &Out) {
                     continue;
                 }
             },
+            Decoder::L16 => {
+                let samples = f.data.len() / 2 / in_ch;
+                let planes: Vec<Vec<f32>> = (0..in_ch)
+                    .map(|c| (0..samples).map(|i| l16_sample(&f.data, i * in_ch + c)).collect())
+                    .collect();
+                let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+                push(&refs, samples, &mut pcm);
+            }
             Decoder::Alaw | Decoder::Ulaw => {
                 let alaw = matches!(dec, Decoder::Alaw);
                 let mono: Vec<f32> =
@@ -312,6 +324,11 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 
 // G.711 (ITU-T), the classic Sun reference algorithms.
 
+/// Sample `i` of big-endian 16-bit PCM, as -1.0..1.0.
+fn l16_sample(data: &[u8], i: usize) -> f32 {
+    i16::from_be_bytes([data[2 * i], data[2 * i + 1]]) as f32 / 32768.0
+}
+
 fn alaw_to_linear(a: u8) -> i16 {
     let a = a ^ 0x55;
     let mut t = ((a & 0x0f) as i16) << 4;
@@ -375,6 +392,14 @@ fn linear_to_ulaw(pcm: i16) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn l16_is_big_endian() {
+        let data = [0x40, 0x00, 0xC0, 0x00, 0x00, 0x01];
+        assert_eq!(l16_sample(&data, 0), 0.5);
+        assert_eq!(l16_sample(&data, 1), -0.5);
+        assert_eq!(l16_sample(&data, 2), 1.0 / 32768.0);
+    }
 
     #[test]
     fn g711_round_trips() {
