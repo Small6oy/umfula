@@ -199,7 +199,9 @@
   .trk.conv svg { color: var(--conv); }
   .trk .v { min-width: 0; overflow-wrap: anywhere; }
   .trk .from, .trk .det { color: var(--text-2); }
-  .trk .det { display: block; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .trk .det { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .trk .asis { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .scard .nm .tag { margin-left: 8px; vertical-align: 1px; }
   .trk .arr { color: var(--conv); margin: 0 3px; }
   .trk b { font-weight: 650; }
   .trk s { color: var(--muted); }
@@ -211,6 +213,37 @@
   .scard .stats .bad { color: var(--critical); font-weight: 600; }
   .scard .foot .btn { margin-left: auto; }
   .scard form { margin-top: 10px; border-top: 1px solid var(--line); }
+  /* Client panel: facts as rows in an inset box, and the pairing card of a HomeKit or Matter client. */
+  .rows { background: var(--sunken); border-radius: 9px; padding: 1px 10px; margin-top: 8px; font-size: 12.5px; }
+  .rw { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 7px 0; min-height: 35px; }
+  .rw + .rw { border-top: 1px solid var(--line); }
+  .rw .k { color: var(--text-2); flex: none; }
+  .rw .k small { display: block; font-size: 11.5px; color: var(--muted); }
+  .rw .v { text-align: right; min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .rw .v .dot { display: inline-block; margin-right: 6px; }
+  aside .rw code { background: none; padding: 0; }
+  .pcard { border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px 12px; margin-top: 8px; }
+  .pcard.wait { border-color: color-mix(in srgb, var(--warning) 50%, var(--line)); background: color-mix(in srgb, var(--warning) 7%, transparent); }
+  .pcard.bad { border-color: color-mix(in srgb, var(--critical) 45%, var(--line)); background: color-mix(in srgb, var(--critical) 7%, transparent); }
+  .phead { display: flex; align-items: center; gap: 9px; font-weight: 600; }
+  .phead small { margin-left: auto; font-size: 12px; font-weight: 500; color: var(--text-2); }
+  .pbody { display: flex; gap: 14px; align-items: center; margin-top: 10px; }
+  .pbody img { width: 124px; height: 124px; border-radius: 10px; background: #fff; flex: none; }
+  .pcode { min-width: 0; display: grid; gap: 7px; justify-items: start; }
+  .pcode .lbl { font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--text-2); }
+  .pcode .code { font: 650 20px ui-monospace, Menlo, Consolas, monospace; letter-spacing: .05em; border: 1.5px solid var(--text); border-radius: 8px; padding: 4px 9px; white-space: nowrap; user-select: all; -webkit-user-select: all; }
+  .psteps { list-style: none; counter-reset: s; margin: 12px 0 0; padding: 0; display: grid; gap: 6px; font-size: 12.5px; color: var(--text-2); }
+  .psteps li { counter-increment: s; display: grid; grid-template-columns: 20px 1fr; gap: 8px; align-items: start; }
+  .psteps li::before { content: counter(s); width: 20px; height: 20px; border-radius: 50%; background: var(--raised); border: 1px solid var(--line); font-size: 11.5px; font-weight: 600; display: grid; place-items: center; }
+  .psteps b { color: var(--text); font-weight: 600; }
+  .pnote { font-size: 12px; color: var(--text-2); margin-top: 8px; }
+  .sw { appearance: none; -webkit-appearance: none; position: relative; width: 34px; height: 20px; margin: 0; border-radius: 999px; background: var(--muted); cursor: pointer; vertical-align: middle; transition: background .15s; }
+  .sw::after { content: ''; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.3); transition: translate .15s; }
+  .sw:checked { background: var(--flow); }
+  .sw:checked::after { translate: 14px 0; }
+  .sw:focus-visible { outline: 2px solid var(--flow); outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) { .sw, .sw::after { transition: none; } }
+  .actions .end { margin-left: auto; }
   .scard form input[type=number] { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); margin-top: 2px; }
   .btn.small { padding: 3px 10px; font-size: 12.5px; flex: none; }
   details.keep { border: 1px solid var(--line); border-radius: 10px; padding: 8px 11px; }
@@ -683,7 +716,7 @@ function trackLabel(t, height) {
 // What one client gets of one stream, a line per track: video and sound, as sent or converted.
 function outRows(s, conv) {
   const ICON = { video: '<rect x="1.5" y="4" width="9" height="8" rx="2"/><path d="M10.5 7.2l4-2.2v6l-4-2.2z"/>', audio: '<path d="M2 6.3h2.4L8 3.5v9L4.4 9.7H2z"/><path d="M10.6 6.2a2.8 2.8 0 0 1 0 3.6M12.4 4.4a5.3 5.3 0 0 1 0 7.2"/>' };
-  const row = (media, text, tag, cls) => `<div class="trk ${cls || ''}"><svg viewBox="0 0 16 16" role="img" aria-label="${media === 'video' ? 'Video' : 'Sound'}"><title>${media === 'video' ? 'Video' : 'Sound'}</title>${ICON[media === 'video' ? 'video' : 'audio']}</svg><span class="v">${text}</span>${tag ? `<span class="tag ${cls || ''}">${tag}</span>` : ''}</div>`;
+  const row = (media, text, tag, cls) => `<div class="trk ${cls || ''}"><svg viewBox="0 0 16 16" role="img" aria-label="${media === 'video' ? 'Video' : 'Sound'}"><title>${media === 'video' ? 'Video' : 'Sound'}</title>${ICON[media === 'video' ? 'video' : 'audio']}</svg><span class="v">${text}</span>${cls === 'conv' || !tag ? '' : tag === 'as sent' ? '<span class="asis">as sent</span>' : `<span class="tag">${tag}</span>`}</div>`;
   const plan = conv && conv.converts && conv.plan && conv.plan.tracks;
   // The plan names the codec only: add the picture size the stream comes in at
   // (and for sound the rate, when the stream has one sound track).
@@ -691,7 +724,7 @@ function outRows(s, conv) {
   const from = x => x.media === 'video' ? esc(x.from) + (s && s.height ? ' ' + s.height + 'p' : '') : sound.length === 1 && sound[0].text.startsWith(x.from) ? esc(sound[0].text) : esc(x.from);
   if (plan) return plan.map(x => x.action === 'copy' ? row(x.media, from(x), 'as sent')
     : x.action === 'drop' ? row(x.media, `<s>${from(x)}</s>`, 'left out')
-    : row(x.media, `<span class="from">${from(x)}</span> <span class="arr" aria-label="to">→</span> <b>${esc(x.to)}${x.max_height ? ' ' + x.max_height + 'p' : ''}${x.rate ? ' ' + x.rate / 1000 + ' kHz' : ''}</b>${x.kbps ? `<span class="det">at ${x.kbps} kbit/s</span>` : ''}`, 'converted', 'conv')).join('');
+    : row(x.media, `<span class="from">${from(x)}</span> <span class="arr" aria-label="to">→</span> <b>${esc(x.to)}${x.max_height ? ' ' + x.max_height + 'p' : ''}${x.rate ? ' ' + x.rate / 1000 + ' kHz' : ''}</b>${x.kbps ? ` <span class="det">· ${x.kbps} kbit/s</span>` : ''}`, 'converted', 'conv')).join('');
   const tracks = s ? s.tracks.map(t => trackLabel(t, s.height)) : [];
   if (!tracks.length) return `<div class="trk"><span></span><span class="v dim">Shown once the stream has been seen</span></div>`;
   return tracks.map(t => row(t.media, esc(t.text), 'as sent')).join('') + (tracks.some(t => t.media === 'audio') ? '' : row('audio', '<span class="dim">No sound from the camera</span>', ''));
@@ -748,7 +781,7 @@ function streamCards(g) {
     const note = !mine ? '' : spec && !(conv && conv.converts) ? `<div class="setnote">Set to ${esc(describeSpec(spec))}${conns.length ? (conv ? ': the stream already fits, so nothing is converted' : ': used from its next connection') : ': used when it connects'}.</div>`
       : !spec && conv && conv.converts ? `<div class="setnote">Converted because ${a ? esc(outLabel(a.output)) + ' needs it' : 'the play URL asks for it'}.</div>` : '';
     const state = conv && conv.converts && conv.state !== 'live' ? `<div class="setnote"><span class="dot ${esc(conv.state)}" style="display:inline-block;vertical-align:middle"></span> Conversion ${esc(STATE_TEXT[conv.state] || conv.state).toLowerCase()}</div>` : '';
-    return `<div class="scard${open ? ' editing' : ''}"><div class="top"><span class="dot${conns.length ? (playing ? ' live' : ' connecting') : ''}"></span><div class="nm"><button class="rowbtn" data-sel="stream" data-id="${esc(n)}" title="Open this stream">${esc(n)}</button><div class="meta">${meta}</div></div><div class="r">${conns.length ? fmtRate(rate).replace(/^(\S+) (.+)$/, '<b>$1</b> <small>$2</small>') : ''}</div></div>
+    return `<div class="scard${open ? ' editing' : ''}"><div class="top"><span class="dot${conns.length ? (playing ? ' live' : ' connecting') : ''}"></span><div class="nm"><button class="rowbtn" data-sel="stream" data-id="${esc(n)}" title="Open this stream">${esc(n)}</button>${conv && conv.converts ? '<span class="tag conv">converted</span>' : ''}<div class="meta">${meta}</div></div><div class="r">${conns.length ? fmtRate(rate).replace(/^(\S+) (.+)$/, '<b>$1</b> <small>$2</small>') : ''}</div></div>
       <div class="tracks">${outRows(s, conv)}</div>${note}${state}${conv && conv.last_error ? `<div class="err">${esc(conv.last_error)}</div>` : ''}${stats || change ? `<div class="foot">${stats}${change}</div>` : ''}${open ? fmtForm(g, n, names.length) : ''}</div>`;
   }).join('');
   const off = !data.converter ? '<div class="dim" style="font-size:12px;margin-top:6px">This build of umfula has no converter: streams that need converting fail with a message.</div>' : '';
@@ -821,28 +854,34 @@ function hkState(h) {
 function mtState(m) {
   return !m.running ? 'not running' + (m.last_error ? ': ' + m.last_error : '') : m.commissioned ? 'commissioned, not watched now' : 'waiting to be commissioned';
 }
+// A fact of a client, one row of an inset box.
+const rw = (k, v) => `<div class="rw"><span class="k">${k}</span><span class="v">${v}</span></div>`;
+// The pairing card of a HomeKit or Matter client: its state, and while it waits
+// to be paired the QR code, the number and what to do with them.
+function pairCard(a, o) {
+  if (!o.running) return `<div class="pcard bad"><div class="phead"><span class="dot closed"></span>Not running</div>${o.error ? `<div class="pnote">${esc(o.error)}</div>` : ''}</div>`;
+  if (o.done) return '';
+  if (!o.code) return `<div class="pcard wait"><div class="phead"><span class="dot checking"></span>${esc(o.wait)}</div><div class="pnote">${esc(o.nocode)}</div></div>`;
+  return `<div class="pcard wait"><div class="phead"><span class="dot checking"></span>${esc(o.wait)}</div>
+    <div class="pbody">${o.qr ? `<img src="/api/clients/${encodeURIComponent(a.id)}/qr.svg" width="124" height="124" alt="${esc(o.alt)} for ${esc(a.name)}">` : ''}<div class="pcode"><span class="lbl">${esc(o.label)}</span><div class="code">${esc(o.code)}</div><button class="btn small copybtn" type="button" data-url="${esc(o.code)}">Copy code</button></div></div>
+    <ol class="psteps">${o.steps.map(s => `<li><span>${s}</span></li>`).join('')}</ol></div>`;
+}
 function matterSection(a) {
   const m = a.matter || {};
-  const code = m.manual_code ? `<div style="font:600 24px ui-monospace,Menlo,monospace;letter-spacing:.04em;margin:6px 0 2px">${esc(m.manual_code)}</div>` : '';
-  const qr = m.qr_payload ? `<img src="/api/clients/${encodeURIComponent(a.id)}/qr.svg" width="132" height="132" alt="Matter QR code for ${esc(a.name)}" style="border-radius:8px;background:#fff;flex:none">` : '';
-  return `<h3>Matter</h3><div class="status"><span class="dot ${m.running ? (m.commissioned ? 'live' : 'checking') : 'closed'}"></span>${esc(m.running ? (m.commissioned ? 'Commissioned' : 'Waiting to be commissioned') : 'Not running')}</div>
-    ${!m.commissioned && (qr || code) ? `<div class="dim" style="margin-top:6px">In Home Assistant: Settings, Devices, Add device, Add Matter device, then scan this code or type the number. Home Assistant needs its Matter Server running.</div>
-    <div style="display:flex;gap:14px;align-items:center;margin-top:8px">${qr}${code}</div>` : m.running && !m.manual_code ? '<div class="dim" style="margin-top:6px">Waiting for the setup code from the Matter program…</div>' : ''}
-    <dl style="margin-top:8px">${a.sub ? `<dt>Live view, small</dt><dd><button class="rowbtn" data-sel="stream" data-id="${esc(a.sub)}">${esc(a.sub)}</button></dd>` : ''}<dt>Process</dt><dd>${m.running ? 'chip-camera-app, pid ' + esc(m.pid) + (m.port ? ', Matter port ' + esc(m.port) : '') : 'stopped'}${m.restarts ? ' · restarted ' + esc(m.restarts) + '×' : ''}</dd>
-    ${m.last_error ? `<dt>Last error</dt><dd class="err" style="margin:0">${esc(m.last_error)}</dd>` : ''}${m.commissioned && m.manual_code ? `<dt>Pairing code</dt><dd><code>${esc(m.manual_code)}</code></dd>` : ''}</dl>
-    <div class="dim" style="font-size:12px;margin-top:6px">Video is passed through as the camera sends it (H.264 only, no sound yet). Removing this client also removes it from every Matter controller.</div>`;
+  return `<h3>Matter</h3>${pairCard(a, { running: m.running, done: m.commissioned, error: m.last_error, wait: 'Waiting to be commissioned', code: m.manual_code, qr: !!m.qr_payload, alt: 'Matter QR code', label: 'Pairing code', nocode: 'Waiting for the setup code from the Matter program…',
+      steps: ['In Home Assistant, open <b>Settings</b>, <b>Devices</b>, <b>Add device</b>, <b>Add Matter device</b>.', 'Scan this code, or type the number.', 'Home Assistant needs its Matter Server running.'] })}
+    <div class="rows">${m.running && m.commissioned ? rw('Status', '<span class="dot live"></span>Commissioned') : ''}${a.sub ? rw('Live view, small', `<button class="rowbtn" data-sel="stream" data-id="${esc(a.sub)}">${esc(a.sub)}</button>`) : ''}${rw('Process', (m.running ? 'chip-camera-app, pid ' + esc(m.pid) + (m.port ? ', Matter port ' + esc(m.port) : '') : 'stopped') + (m.restarts ? ' · restarted ' + esc(m.restarts) + '×' : ''))}${m.commissioned && m.manual_code ? rw('Pairing code', `<code>${esc(m.manual_code)}</code>`) : ''}</div>
+    ${m.running && m.last_error ? `<div class="err">Last error: ${esc(m.last_error)}</div>` : ''}
+    <div class="pnote">Video is passed through as the camera sends it (H.264 only, no sound yet). Removing this client also removes it from every Matter controller.</div>`;
 }
 function homekitSection(a) {
   const h = a.homekit || {};
-  const code = h.setup_code ? `<div style="font:600 26px ui-monospace,Menlo,monospace;letter-spacing:.06em;margin:6px 0 2px">${esc(h.setup_code)}</div>` : '';
-  return `<h3>Apple Home</h3><div class="status"><span class="dot ${h.running ? (h.paired ? 'live' : 'checking') : 'closed'}"></span>${esc(h.running ? (h.paired ? 'Paired' : 'Waiting to be paired') : 'Not running')}</div>
-    ${!h.paired && h.setup_code ? `<div class="dim" style="margin-top:6px">In the Home app: Add Accessory, then scan this code with the iPhone camera. Or choose More options, pick <b>${esc(a.name)}</b> and type the number.</div>
-    <div style="display:flex;gap:14px;align-items:center;margin-top:8px"><img src="/api/clients/${encodeURIComponent(a.id)}/qr.svg" width="132" height="132" alt="HomeKit setup QR code for ${esc(a.name)}" style="border-radius:8px;background:#fff;flex:none">${code}</div>` : ''}
-    <dl style="margin-top:8px">${a.sub ? `<dt>Live view, small</dt><dd><button class="rowbtn" data-sel="stream" data-id="${esc(a.sub)}">${esc(a.sub)}</button></dd>` : ''}<dt>HomeKit port</dt><dd>${h.running ? esc(h.port || '') : 'not listening'}</dd>
-    <dt>HKSV3</dt><dd><label style="display:inline-flex;gap:6px;align-items:center"><input type="checkbox" id="hksv3" data-id="${esc(a.id)}" ${a.hksv3 ? 'checked' : ''}> H.265, iOS 27</label></dd>
-    ${h.last_error ? `<dt>Last error</dt><dd class="err" style="margin:0">${esc(h.last_error)}</dd>` : ''}${h.paired && h.setup_code ? `<dt>Setup code</dt><dd><code>${esc(h.setup_code)}</code></dd>` : ''}</dl>
-    <div class="dim" style="font-size:12px;margin-top:6px">Video goes out as the camera sends it when that is H.264 (converted otherwise); sound is converted to Opus for live view. Recording uses the main stream, and keeps it open while recording is on in Home. Removing this client also removes its pairing.</div>
-    <div class="dim" style="font-size:12px;margin-top:4px">HKSV3 (HomeKit Secure Video in iOS/tvOS 27): live view in H.265 tiers and recordings the camera uploads to iCloud itself. H.264 is converted to H.265 on this machine; an H.265 camera goes as it is. Needs a home hub on tvOS/HomePod 27. After switching, remove the camera in Home and add it again.</div>`;
+  return `<h3>Apple Home</h3>${pairCard(a, { running: h.running, done: h.paired, error: h.last_error, wait: 'Waiting to be paired', code: h.setup_code, qr: true, alt: 'HomeKit setup QR code', label: 'Setup code', nocode: 'Waiting for the setup code…',
+      steps: ['In the Home app, choose <b>Add Accessory</b>.', 'Scan this code with the iPhone camera.', `Or choose <b>More options</b>, pick <b>${esc(a.name)}</b> and type the code.`] })}
+    <div class="rows">${h.running && h.paired ? rw('Status', '<span class="dot live"></span>Paired') : ''}${a.sub ? rw('Live view, small', `<button class="rowbtn" data-sel="stream" data-id="${esc(a.sub)}">${esc(a.sub)}</button>`) : ''}${rw('HomeKit port', h.running ? esc(h.port || '') : 'not listening')}${h.paired && h.setup_code ? rw('Setup code', `<code>${esc(h.setup_code)}</code>`) : ''}${rw('<label for="hksv3">HKSV3<small>H.265, iOS 27</small></label>', `<input type="checkbox" class="sw" id="hksv3" data-id="${esc(a.id)}" ${a.hksv3 ? 'checked' : ''}>`)}</div>
+    ${h.running && h.last_error ? `<div class="err">Last error: ${esc(h.last_error)}</div>` : ''}
+    <div class="pnote">Video goes out as the camera sends it when that is H.264 (converted otherwise); sound is converted to Opus for live view. Recording uses the main stream, and keeps it open while recording is on in Home. Removing this client also removes its pairing.</div>
+    <div class="pnote"><b>HKSV3</b> (HomeKit Secure Video in iOS/tvOS 27): live view in H.265 tiers and recordings the camera uploads to iCloud itself. H.264 is converted to H.265 on this machine; an H.265 camera goes as it is. Needs a home hub on tvOS/HomePod 27. After switching, remove the camera in Home and add it again.</div>`;
 }
 function rtcState(w) {
   const n = (w.viewers || []).length;
@@ -881,9 +920,10 @@ function addedSection(a, connected) {
   // The id in the URL is how umfula knows a connection is this client's.
   const url = playUrl(a.stream) + (a.output === 'rtsp' ? '?client=' + encodeURIComponent(a.id) : '');
   const seen = (model.clients.find(g => g.added === a && g.conns.length) || {}).ip;
-  return `<h3>Added client</h3><dl><dt>Name</dt><dd>${esc(a.name)}</dd><dt>Output</dt><dd>${esc(outLabel(a.output))}</dd><dt>Stream</dt><dd><button class="rowbtn" data-sel="stream" data-id="${esc(a.stream)}">${esc(a.stream)}</button></dd>
-    ${a.output === 'rtsp' ? `<dt>Play URL</dt><dd><code>${esc(url)}</code></dd>` : ''}${a.output === 'rtsp' || a.output === 'onvif' ? `<dt>Address</dt><dd>${seen ? esc(seen) + ' · connected' : a.address ? esc(a.address) + ' · not connected now' : a.output === 'rtsp' ? 'shown once it connects with the play URL above' : 'shown once the NVR pulls video'}</dd>` : ''}<dt>Added</dt><dd>${new Date(a.created * 1000).toLocaleString()}</dd></dl>
-    <div class="actions">${a.output === 'rtsp' ? `<button class="btn" id="copy" data-url="${esc(url)}">Copy play URL</button>` : ''}<button class="btn" id="editclientbtn">Edit</button><button class="btn danger" id="rmclient" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove client</button></div><div id="msg"></div>${a.output === 'homekit' ? homekitSection(a) : a.output === 'matter' ? matterSection(a) : a.output === 'webrtc' ? webrtcSection(a) : a.output === 'hls' ? hlsSection(a) : a.output === 'onvif' ? onvifSection(a) : ''}`;
+  const when = new Date(a.created * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  return `<h3 class="sh">Added client<span class="sum">added ${esc(when)}</span></h3>${a.output === 'rtsp' ? linkRows([{ label: 'Play URL', url }]) : ''}
+    <div class="rows">${rw('Output', esc(outLabel(a.output)))}${rw('Stream', `<button class="rowbtn" data-sel="stream" data-id="${esc(a.stream)}">${esc(a.stream)}</button>`)}${a.output === 'rtsp' || a.output === 'onvif' ? rw('Address', seen ? '<span class="dot live"></span>' + esc(seen) + ' · connected' : a.address ? esc(a.address) + ' · not connected now' : a.output === 'rtsp' ? 'shown once it connects with the play URL' : 'shown once the NVR pulls video') : ''}</div>
+    <div class="actions"><button class="btn" id="editclientbtn">Edit</button><button class="btn danger end" id="rmclient" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Remove client</button></div><div id="msg"></div>${a.output === 'homekit' ? homekitSection(a) : a.output === 'matter' ? matterSection(a) : a.output === 'webrtc' ? webrtcSection(a) : a.output === 'hls' ? hlsSection(a) : a.output === 'onvif' ? onvifSection(a) : ''}`;
 }
 // Short names for the output tiles, and what the owner gets once the client is added.
 const OUT_UI = {
