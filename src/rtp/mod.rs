@@ -78,6 +78,15 @@ impl Packetizer {
         out.extend_from_slice(&self.octets.to_be_bytes());
     }
 
+    /// An empty RTCP receiver report (no report blocks, no timing): a keepalive while the
+    /// source is silent, so clients with a short read timeout (go2rtc: 5 s) don't drop the
+    /// stream during a short camera stall. It leaves their A/V sync alone, unlike an SR.
+    pub fn keepalive(&self, channel: u8, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[b'$', channel, 0, 8]);
+        out.extend_from_slice(&[0x80, 201, 0, 1]);
+        out.extend_from_slice(&self.ssrc.to_be_bytes());
+    }
+
     /// Writes one RTP packet whose payload is `parts` joined together.
     fn packet(
         &mut self,
@@ -198,6 +207,14 @@ mod tests {
         assert_eq!(&out[20..24], &320u32.to_be_bytes());
         assert_eq!(&out[24..28], &1u32.to_be_bytes());
         assert_eq!(&out[28..32], &160u32.to_be_bytes());
+    }
+
+    #[test]
+    fn keepalive_layout() {
+        let p = Packetizer::with_state(Codec::Passthrough, 8, 0x01020304, 10);
+        let mut out = Vec::new();
+        p.keepalive(3, &mut out);
+        assert_eq!(out, [b'$', 3, 0, 8, 0x80, 201, 0, 1, 1, 2, 3, 4]);
     }
 
     #[test]
