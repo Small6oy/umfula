@@ -28,6 +28,14 @@ rand = { version = "0.10", default-features = false, features = ["std", "std_rng
 socket2 = "0.6"
 # str0m -> dimpl -> rcgen 0.14.8 does not build with time >= 0.3.48 (see rs-matter examples/Cargo.toml).
 time = { version = ">=0.3, <0.3.48", default-features = false }
+# Push-AV recording: TLS cluster CSRs and certificates (rcgen, x509-parser), uploads over TLS (rustls). aws-lc-rs is
+# the crypto str0m already brings, so these add no other crypto library.
+aws-lc-rs = "1"
+rcgen = "0.14"
+x509-parser = "0.18"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.release]
 lto = "thin"
