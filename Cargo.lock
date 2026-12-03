@@ -2704,6 +2704,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "httparse",
+ "if-addrs",
  "libc",
  "md-5",
  "mdns-sd",
