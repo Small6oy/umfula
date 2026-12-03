@@ -70,7 +70,7 @@ use rs_matter::tlv::TLVArray;
 use rs_matter::transport::MatterBuffers;
 use rs_matter::utils::futures::{select, select4, Coalesce};
 use rs_matter::utils::init::InitMaybeUninit;
-use rs_matter::{clusters, devices, root_endpoint, Matter};
+use rs_matter::{clusters, devices, Matter};
 
 use static_cell::StaticCell;
 
@@ -84,6 +84,7 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 mod media;
 mod mdns;
+mod tls;
 
 // ---------------------------------------------------------------------------
 // Handler sizing
@@ -966,6 +967,9 @@ static TCP_BUFFERS: StaticCell<rs_matter::transport::network::tcp::TcpNetworkBuf
     StaticCell::new();
 static STATE: StaticCell<InteractionModelState> = StaticCell::new();
 static WEBRTC: StaticCell<WebRtc> = StaticCell::new();
+static TLS_STORE: StaticCell<tls::TlsStore> = StaticCell::new();
+static TLS_CERT: StaticCell<tls::TlsCertHandler> = StaticCell::new();
+static TLS_CLIENT: StaticCell<tls::TlsClientHandler> = StaticCell::new();
 static CAM_AV: StaticCell<CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV, 2>> =
     StaticCell::new();
 static SHARED: StaticCell<Str0mShared> = StaticCell::new();
@@ -1099,11 +1103,15 @@ fn main() -> Result<(), Error> {
         osd_enabled: None,
         reference_count: 0,
     });
+    // TLS certificates and endpoints for push-AV uploads, kept next to the Matter state.
+    let tls_store: &'static tls::TlsStore = TLS_STORE.init(tls::TlsStore::load(args.kvs.with_file_name("tls.json")));
+    let tls_cert = TLS_CERT.init(tls::TlsCertHandler::new(Dataver::new_rand(&mut rand), tls_store));
+    let tls_client = TLS_CLIENT.init(tls::TlsClientHandler::new(Dataver::new_rand(&mut rand), tls_store));
     let im = InteractionModel::new(
         matter,
         &crypto,
         buffers,
-        data_model(matter, rand, webrtc, cam_av),
+        data_model(matter, rand, webrtc, cam_av, tls_cert, tls_client),
         &kv,
         state,
     );
@@ -1171,7 +1179,15 @@ fn main() -> Result<(), Error> {
 
 const NODE: Node<'static> = Node {
     endpoints: &[
-        root_endpoint!(eth),
+        // The root endpoint with the TLS clusters, which the spec puts on endpoint 0.
+        Endpoint {
+            id: endpoints::ROOT_ENDPOINT_ID,
+            device_types: devices!(rs_matter::dm::devices::DEV_TYPE_ROOT_NODE),
+            clusters: clusters!(eth; tls::TlsCertHandler::CLUSTER, tls::TlsClientHandler::CLUSTER),
+            client_clusters: &[],
+            unique_id: None,
+            semantic_tags: &[],
+        },
         Endpoint::new(
             1,
             devices!(DEV_TYPE_CAMERA),
@@ -1190,6 +1206,8 @@ fn data_model<'a>(
     mut rand: impl Rng + Copy,
     webrtc: &'a WebRtc,
     cam_av: &'a CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV, 2>,
+    tls_cert: &'a tls::TlsCertHandler,
+    tls_client: &'a tls::TlsClientHandler,
 ) -> impl DataModel + 'a {
     (
         NODE,
@@ -1213,6 +1231,14 @@ fn data_model<'a>(
             .chain(
                 |e, c| e == 1 && c == WebRtc::CLUSTER.id,
                 WebRtcAdaptor(webrtc),
+            )
+            .chain(
+                |e, c| e == 0 && c == tls::TlsCertHandler::CLUSTER.id,
+                rs_matter::dm::clusters::decl::tls_certificate_management::HandlerAsyncAdaptor(tls_cert),
+            )
+            .chain(
+                |e, c| e == 0 && c == tls::TlsClientHandler::CLUSTER.id,
+                rs_matter::dm::clusters::decl::tls_client_management::HandlerAsyncAdaptor(tls_client),
             ),
     )
 }
