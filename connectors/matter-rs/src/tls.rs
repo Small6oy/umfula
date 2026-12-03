@@ -68,11 +68,9 @@ struct Data {
     endpoints: Vec<TlsEndpoint>,
 }
 
-/// What an upload to a TLS endpoint needs.
+/// What an upload to a TLS endpoint needs (it connects to the host and port of the transport's URL).
 #[derive(Clone)]
 pub struct EndpointTls {
-    pub host: String,
-    pub port: u16,
     pub root: Vec<u8>,
     /// The client certificate chain (certificate, then intermediates) and its key (PKCS#8 DER).
     pub client: Option<(Vec<Vec<u8>>, Vec<u8>)>,
@@ -146,7 +144,7 @@ impl TlsStore {
                 }
                 None => None,
             };
-            Some(EndpointTls { host: String::from_utf8_lossy(&ep.hostname).into_owned(), port: ep.port, root, client })
+            Some(EndpointTls { root, client })
         })
     }
 
@@ -344,6 +342,14 @@ fn write_client<P: TLVBuilderParent>(
 
 impl cert::ClusterAsyncHandler for TlsCertHandler {
     const CLUSTER: Cluster<'static> = Self::CLUSTER;
+
+    fn lifecycle(&self, _ctx: impl rs_matter::dm::HandlerContext, op: rs_matter::dm::LifecycleOp) -> Result<(), Error> {
+        // A removed fabric takes its certificates and TLS endpoints with it.
+        if let rs_matter::dm::LifecycleOp::FabricRemoval { fab_idx } = op {
+            self.store.remove_fabric(fab_idx.get());
+        }
+        Ok(())
+    }
 
     fn dataver(&self) -> u32 {
         self.dataver.get()

@@ -33,6 +33,7 @@ use crate::tls::{TlsStore, upload_config};
 const INVALID_TLS_ENDPOINT: u8 = 2;
 const INVALID_STREAM: u8 = 3;
 const INVALID_URL: u8 = 4;
+const INVALID_ZONE: u8 = 5;
 const INVALID_COMBINATION: u8 = 6;
 const INVALID_TRIGGER_TYPE: u8 = 7;
 const INVALID_TRANSPORT_STATUS: u8 = 8;
@@ -84,6 +85,8 @@ struct Options {
     segment_ms: u32,
     chunk_ms: u32,
     time: Option<TimeControl>,
+    /// The motion zones name a zone (this camera has none, only the whole picture).
+    named_zone: bool,
 }
 
 /// An https URL ending in '/': (host, port, path).
@@ -105,6 +108,12 @@ fn parse_options(o: &TransportOptionsStruct<'_>) -> Result<Options, PushAvError>
     let trigger_options = o.trigger_options().map_err(bad)?;
     let trigger = trigger_options.trigger_type().map_err(bad)?;
     let time = trigger_options.motion_time_control().map_err(bad)?.as_ref().and_then(TimeControl::from);
+    let mut named_zone = false;
+    if let Some(zones) = trigger_options.motion_zones().map_err(bad)?.and_then(|z| z.into_option()) {
+        for z in zones.iter() {
+            named_zone |= z.map_err(bad)?.zone().map_err(bad)?.into_option().is_some();
+        }
+    }
     let mut video = None;
     let mut audio = None;
     if let Some(list) = o.video_streams().map_err(bad)? {
@@ -147,6 +156,7 @@ fn parse_options(o: &TransportOptionsStruct<'_>) -> Result<Options, PushAvError>
         segment_ms: segment_ms.max(500),
         chunk_ms,
         time,
+        named_zone,
     })
 }
 
@@ -154,6 +164,8 @@ fn parse_options(o: &TransportOptionsStruct<'_>) -> Result<Options, PushAvError>
 pub enum RecEvent {
     Started { connection: u16, trigger: TransportTriggerTypeEnum, session: u64 },
     Ended { connection: u16, session: u64 },
+    /// The camera saw motion (a trigger for the Motion transports).
+    Motion,
 }
 
 /// A running push, as its transport sees it.
@@ -196,6 +208,9 @@ pub struct PushHooks {
     streams: Streams,
     events: async_channel::Sender<RecEvent>,
     work_dir: PathBuf,
+    /// An active Motion transport exists: the motion watcher runs (`watch_motion`).
+    motion_wanted: Arc<AtomicBool>,
+    motion_running: Arc<AtomicBool>,
 }
 
 impl PushHooks {
@@ -206,7 +221,16 @@ impl PushHooks {
         events: async_channel::Sender<RecEvent>,
         work_dir: PathBuf,
     ) -> Self {
-        Self { transports: Mutex::new(HashMap::new()), tls, media, streams, events, work_dir }
+        Self {
+            transports: Mutex::new(HashMap::new()),
+            tls,
+            media,
+            streams,
+            events,
+            work_dir,
+            motion_wanted: Arc::default(),
+            motion_running: Arc::default(),
+        }
     }
 
     /// Options that refer to things this camera has: the TLS endpoint, the streams, the URL.
@@ -249,6 +273,10 @@ impl PushHooks {
         }
         if o.video.is_none() && o.audio.is_none() {
             return Err(PushAvError::Status(INVALID_STREAM));
+        }
+        // There are no detection zones: only the whole picture (a null zone) can be asked for.
+        if o.named_zone {
+            return Err(PushAvError::Status(INVALID_ZONE));
         }
         Ok(())
     }
@@ -333,10 +361,52 @@ impl PushHooks {
         true
     }
 
+    /// Follows the camera's motion (umfula's motion source) while an active Motion transport exists: a thread
+    /// that turns "motion on" into RecEvent::Motion, stopping once no Motion transport is active.
+    fn watch_motion(&self, ts: &HashMap<u16, Transport>) {
+        let wanted = ts.values().any(|t| t.active && t.opts.trigger == TransportTriggerTypeEnum::Motion);
+        self.motion_wanted.store(wanted, Ordering::Relaxed);
+        if !wanted || self.motion_running.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let Some(media) = self.media.clone() else {
+            self.motion_running.store(false, Ordering::Relaxed);
+            return;
+        };
+        let (want, running, events) = (self.motion_wanted.clone(), self.motion_running.clone(), self.events.clone());
+        std::thread::spawn(move || {
+            info!("umfula-matter: following the motion of {}", media.stream);
+            while want.load(Ordering::Relaxed) {
+                let mut was = false;
+                let r = media.follow_motion(
+                    |state| {
+                        let on = state == Some(true);
+                        if on && !was {
+                            let _ = events.try_send(RecEvent::Motion);
+                        }
+                        was = on;
+                        want.load(Ordering::Relaxed)
+                    },
+                    || want.load(Ordering::Relaxed),
+                );
+                if let Err(e) = r {
+                    warn!("umfula-matter: motion: {e}");
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+            }
+            info!("umfula-matter: stopped following motion");
+            running.store(false, Ordering::Relaxed);
+        });
+    }
+
     /// Motion (from umfula's motion source): a trigger for every active Motion transport.
     pub fn motion(&self) {
         let mut ts = self.transports.lock().unwrap();
-        let ids: Vec<u16> = ts.iter().filter(|(_, t)| t.active && t.opts.trigger == TransportTriggerTypeEnum::Motion).map(|(id, _)| *id).collect();
+        let ids: Vec<u16> = ts
+            .iter()
+            .filter(|(_, t)| t.active && t.opts.trigger == TransportTriggerTypeEnum::Motion && !private(t.opts.usage))
+            .map(|(id, _)| *id)
+            .collect();
         for id in ids {
             let t = ts.get_mut(&id).unwrap();
             let time = t.opts.time.unwrap_or(DEFAULT_TIME);
@@ -385,6 +455,7 @@ impl PushAvStreamHooks for PushHooks {
             self.tls.add_ref(t.fabric, t.opts.tls_endpoint, -1);
             info!("umfula-matter: push transport {connection_id} deallocated");
         }
+        self.watch_motion(&self.transports.lock().unwrap());
         Ok(())
     }
 
@@ -401,6 +472,7 @@ impl PushAvStreamHooks for PushHooks {
         Self::stop_clip(t);
         t.opts = opts;
         info!("umfula-matter: push transport {connection_id} modified");
+        self.watch_motion(&ts);
         Ok(())
     }
 
@@ -411,6 +483,10 @@ impl PushAvStreamHooks for PushHooks {
             Some(id) => vec![id],
             None => ts.keys().copied().collect(),
         };
+        // Not while a privacy mode covers the push (recording or live streaming).
+        if active && ids.iter().any(|id| ts.get(id).is_some_and(|t| private(t.opts.usage))) {
+            return Err(PushAvError::InvalidInState);
+        }
         for id in ids {
             let Some(t) = ts.get_mut(&id) else { continue };
             if t.active == active {
@@ -428,6 +504,7 @@ impl PushAvStreamHooks for PushHooks {
                 Self::stop_clip(t);
             }
         }
+        self.watch_motion(&ts);
         Ok(())
     }
 

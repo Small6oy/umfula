@@ -123,6 +123,8 @@ impl Media {
 
 /// Talk, connector to umfula: one Opus packet for the camera's speaker.
 const TALK: u8 = 6;
+/// umfula to connector: the stream's motion (`on`, `off`, `none`).
+const MOTION: u8 = 7;
 
 /// The controller muted the speaker (`SpeakerMuted`): talk audio is dropped.
 pub static SPEAKER_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -170,6 +172,36 @@ impl Media {
 }
 
 impl Media {
+    /// Follows the stream's motion (`MOTION <stream>`): `f` gets each state (Some(moving), None = no motion
+    /// source) and says whether to go on; `keep` is asked every 2 s even when nothing changes.
+    pub fn follow_motion(&self, mut f: impl FnMut(Option<bool>) -> bool, keep: impl Fn() -> bool) -> std::io::Result<()> {
+        let mut s = UnixStream::connect(&self.socket)?;
+        s.write_all(format!("MOTION {}\n", self.stream).as_bytes())?;
+        s.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+        loop {
+            match read_msg(&mut s) {
+                Ok((MOTION, _, _, body)) => {
+                    let state = match body.as_slice() {
+                        b"on" => Some(true),
+                        b"off" => Some(false),
+                        _ => None,
+                    };
+                    if !f(state) {
+                        return Ok(());
+                    }
+                }
+                Ok((END, _, _, body)) => return Err(std::io::Error::other(String::from_utf8_lossy(&body).to_string())),
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    if !keep() {
+                        return Ok(());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// One JPEG of the stream now, `width` wide at most (umfula scales it; 0 = the camera's size).
     pub fn snapshot(&self, width: u16, quality: u8) -> std::io::Result<Vec<u8>> {
         let mut s = UnixStream::connect(&self.socket)?;
