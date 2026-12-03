@@ -326,6 +326,36 @@ mod tests {
         bc.close().await;
     }
 
+    /// Talk to a real camera while it gets a new viewer (go2rtc 1.10.0 fixed a deadlock there for Tapo):
+    /// four seconds of Opus silence on the backchannel, and a short session of its own (PLAY, as a key-frame
+    /// ask does) one second in. `UMFULA_TALK_TEST=rtsp://user:pass@cam/ch1 cargo test -- --ignored talk_while`.
+    #[tokio::test]
+    #[ignore]
+    async fn talk_while_a_viewer_opens() {
+        let url = std::env::var("UMFULA_TALK_TEST").expect("UMFULA_TALK_TEST");
+        let mut bc = Backchannel::open(&url).await.unwrap();
+        let viewer = {
+            let url = url.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let t = std::time::Instant::now();
+                let r = crate::rtspc::play_once(&url).await;
+                (r, t.elapsed())
+            })
+        };
+        for i in 0..200i64 {
+            bc.send(i * 20_000, &[0xf8, 0xff, 0xfe]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (r, took) = viewer.await.unwrap();
+        eprintln!("viewer session: {r:?} in {took:?}");
+        r.unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        eprintln!("camera received (got, lost): {:?}", bc.received());
+        assert!(bc.received().is_some_and(|(got, _)| got > 150), "no receiver report");
+        bc.close().await;
+    }
+
     #[test]
     fn no_backchannel_and_no_opus() {
         let plain = SDP.split("m=audio 0 RTP/AVP 0 8").next().unwrap();
