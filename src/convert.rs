@@ -122,6 +122,14 @@ pub struct Want {
     /// No sound at all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_audio: bool,
+    /// Adaptive bitrate (`abr`): the video is always re-encoded, and its
+    /// bitrate follows the viewers while it runs (the lowest of their asks,
+    /// see `ClientStats::want_kbps`). HomeKit live view and Matter use it:
+    /// they ask for a size and a bitrate and change the bitrate as the
+    /// network changes. `max_kbps` is then only the first ask and is left out
+    /// of the derived stream's name, so a new ask does not need a new stream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive: bool,
 }
 
 impl Want {
@@ -157,6 +165,7 @@ impl Want {
             },
             audio: pick(&output.audio, &owner.audio),
             no_audio: output.no_audio || owner.no_audio,
+            adaptive: output.adaptive || owner.adaptive,
         }
     }
 
@@ -171,6 +180,9 @@ impl Want {
         }
         if let Some(k) = self.max_kbps {
             parts.push(format!("{k}k"));
+        }
+        if self.adaptive {
+            parts.push("abr".into());
         }
         if self.no_audio {
             parts.push("noaudio".into());
@@ -187,6 +199,8 @@ impl Want {
             let p = part.to_ascii_lowercase();
             if p == "noaudio" {
                 w.no_audio = true;
+            } else if p == "abr" {
+                w.adaptive = true;
             } else if let Some(h) = p.strip_suffix('p').and_then(|n| n.parse::<u32>().ok()) {
                 if !(120..=4320).contains(&h) {
                     return Err(format!("{h}p is not a picture height umfula can scale to"));
@@ -227,6 +241,7 @@ impl Want {
                 "video" | "audio" => parts.push(v.to_string()),
                 "height" => parts.push(format!("{v}p")),
                 "kbps" => parts.push(format!("{v}k")),
+                "abr" if v != "0" => parts.push("abr".into()),
                 _ => {}
             }
         }
@@ -247,6 +262,9 @@ impl Want {
         }
         if let Some(k) = self.max_kbps {
             out.push(format!("up to {k} kbit/s"));
+        }
+        if self.adaptive {
+            out.push("bitrate follows the viewer".into());
         }
         if self.no_audio {
             out.push("no sound".into());
@@ -309,7 +327,9 @@ pub fn canonical(plan: &Plan, want: &Want) -> Want {
             Step::Video { to, max_height, .. } => {
                 w.video = vec![*to];
                 w.max_height = *max_height;
-                w.max_kbps = want.max_kbps;
+                // Adaptive: the rate is the viewers' and changes while the stream runs.
+                w.max_kbps = if want.adaptive { None } else { want.max_kbps };
+                w.adaptive = want.adaptive;
             }
             Step::Audio { to, .. } => w.audio = vec![*to],
             Step::Drop { .. } => w.no_audio = true,
@@ -357,7 +377,7 @@ fn plan_video(t: &Track, want: &Want, m: Measured) -> Step {
         (Some(max), Some(k)) => k <= max + max / 10,
         _ => true,
     };
-    if codec_ok && height_ok && rate_ok {
+    if codec_ok && height_ok && rate_ok && !want.adaptive {
         return Step::Copy;
     }
     let to = if codec_ok { have } else { want.video[0] };
@@ -368,7 +388,9 @@ fn plan_video(t: &Track, want: &Want, m: Measured) -> Step {
     if !height_ok {
         why.push(format!("up to {}p", want.max_height.unwrap_or(0)));
     }
-    if !rate_ok {
+    if want.adaptive {
+        why.push("bitrate follows the viewer".into());
+    } else if !rate_ok {
         why.push(format!("up to {} kbit/s", want.max_kbps.unwrap_or(0)));
     }
     let max_height = want.max_height.filter(|max| m.height.is_none_or(|h| h > *max));
@@ -616,15 +638,15 @@ impl Unwrap {
     }
 }
 
-/// Picture height from a key frame's SPS (hub form), when it has one.
-pub fn height_of(codec: Codec, frame: &[u8]) -> Option<u32> {
+/// Picture width and height from a key frame's SPS (hub form), when it has one.
+pub fn size_of(codec: Codec, frame: &[u8]) -> Option<(u32, u32)> {
     for nal in crate::rtp::nal_units(frame) {
         match codec {
             Codec::H264 if nal.first().map(|b| b & 0x1f) == Some(7) => {
-                return crate::h264::sps_size(nal).map(|(_, h)| h);
+                return crate::h264::sps_size(nal);
             }
             Codec::H265 if nal.first().map(|b| (b >> 1) & 0x3f) == Some(33) => {
-                return crate::h264::h265_sps_size(nal).map(|(_, h)| h);
+                return crate::h264::h265_sps_size(nal);
             }
             _ => {}
         }
@@ -638,6 +660,28 @@ mod tests {
 
     fn track(media: &str, codec: Codec, rtpmap: &str, rate: u32) -> Track {
         Track { media: media.into(), codec, payload_type: 96, clock_rate: rate, rtpmap: Some(rtpmap.into()), fmtp: None }
+    }
+
+    #[test]
+    fn adaptive_always_converts_and_keeps_the_rate_out_of_the_name() {
+        let info = StreamInfo { tracks: vec![track("video", Codec::H264, "H264/90000", 90000)] };
+        let m = Measured { height: Some(360), video_kbps: Some(300) };
+        // As the camera sends it, it would fit: without abr it is copied.
+        let plain = Want::parse("h264.720p.1000k").unwrap();
+        assert!(!plan(&info, &plain, m).changes());
+        let abr = Want::parse("h264.720p.299k.abr").unwrap();
+        assert!(abr.adaptive);
+        let p = plan(&info, &abr, m);
+        let Step::Video { kbps, max_height, .. } = &p.steps[0] else { panic!("{p:?}") };
+        assert_eq!((*kbps, *max_height), (299, None), "first rate = the ask; 360p source is not scaled");
+        let c = canonical(&p, &abr);
+        assert_eq!(c.spec(), "h264.abr", "no rate in the name");
+        assert_eq!(Want::parse(&c.spec()).unwrap(), c);
+        // 1440p source, 720p ask: scaled, still no rate in the name.
+        let m = Measured { height: Some(1440), video_kbps: Some(2500) };
+        let c = canonical(&plan(&info, &abr, m), &abr);
+        assert_eq!(c.spec(), "h264.720p.abr");
+        assert_eq!(Want::from_query("height=720&kbps=300&abr=1").unwrap().unwrap().spec(), "720p.300k.abr");
     }
 
     #[test]

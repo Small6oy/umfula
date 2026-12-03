@@ -145,6 +145,14 @@ fn supported_audio() -> Vec<u8> {
     out.done()
 }
 
+/// The picture height that fits a `width` x `height` box at the source's
+/// shape (16:9 when not known yet), even, at least 120.
+pub(super) fn fit_height(width: u16, height: u16, source: Option<(u32, u32)>) -> u32 {
+    let (sw, sh) = source.unwrap_or((16, 9));
+    let (w, h) = (width.max(1) as u32, height.max(1) as u32);
+    (h.min(w * sh / sw.max(1)) & !1).max(120)
+}
+
 fn b64(bytes: &[u8]) -> Value {
     json!(B64.encode(bytes))
 }
@@ -452,16 +460,65 @@ impl Camera {
         !st.slots[i].active || !st.opmode.homekit_active
     }
 
-    /// Which umfula stream a live view of this size reads: the smaller one
-    /// when the client has it and the view is small or its bit rate is low,
-    /// unless the other view already uses it.
-    fn choose_stream(&self, st: &State, i: usize, width: u16, max_kbps: u16) -> String {
-        let Some(sub) = self.cfg.sub.as_ref().filter(|s| **s != self.cfg.stream) else { return self.cfg.stream.clone() };
-        let small = width <= 640 || (max_kbps != 0 && max_kbps < 1000);
-        let main_kbps = self.hub.get(&self.cfg.stream).and_then(|s| s.measured().video_kbps).unwrap_or(0);
-        let over_budget = max_kbps != 0 && main_kbps != 0 && (max_kbps as u32) < main_kbps;
-        let _ = (st, i);
-        if small || over_budget { sub.clone() } else { self.cfg.stream.clone() }
+    /// What HomeKit Secure Video records: the main stream, scaled down to the
+    /// size Home selected and kept under its bitrate when it is bigger
+    /// (a 1440p camera records 1080p); as it is when it already fits.
+    pub fn recording_target(&self, selected: &[u8]) -> (String, crate::convert::Want) {
+        let main = self.cfg.stream.clone();
+        let mut want = self.recording_want();
+        // HKSV3 records its own H.265 tier.
+        if self.cfg.hksv3 {
+            return (main, want);
+        }
+        let Some((w, h, kbps)) = super::recorder::selected_video(selected).filter(|_| crate::converter::available()) else { return (main, want) };
+        let fit = fit_height(w, h, self.hub.get(&main).and_then(|s| s.size()));
+        want.video = vec![crate::convert::VideoCodec::H264];
+        want.max_height = Some(want.max_height.map_or(fit, |o| o.min(fit)));
+        if kbps > 0 {
+            want.max_kbps = Some(want.max_kbps.map_or(kbps, |o| o.min(kbps)));
+        }
+        (main, want)
+    }
+
+    /// Which umfula stream a live view of this size reads, and in what form.
+    ///
+    /// With the converter (the usual case) the view gets what it asked for,
+    /// as a certified camera does: the picture that fits the asked size at
+    /// the camera's shape, H.264, at the controller's bitrate, which then
+    /// follows its Reconfigures (`abr`). It is made from the smaller stream
+    /// when that is big enough, else from the main one. Views of the same
+    /// size share one conversion (at the lower of their bitrates).
+    ///
+    /// Without the converter: the camera's own streams as they are, the
+    /// smaller one when the view is small or its bitrate is low.
+    fn live_target(&self, width: u16, height: u16, max_kbps: u16) -> (String, crate::convert::Want) {
+        let main = self.cfg.stream.clone();
+        let sub = self.cfg.sub.clone().filter(|s| *s != main);
+        let mut want = self.cfg.want();
+        if !crate::converter::available() {
+            let Some(sub) = sub else { return (main, want) };
+            let small = width <= 640 || (max_kbps != 0 && max_kbps < 1000);
+            let main_kbps = self.hub.get(&main).and_then(|s| s.measured().video_kbps).unwrap_or(0);
+            let over_budget = max_kbps != 0 && main_kbps != 0 && (max_kbps as u32) < main_kbps;
+            return (if small || over_budget { sub } else { main }, want);
+        }
+        let size = |name: &str| self.hub.get(name).and_then(|s| s.size());
+        let fit = fit_height(width, height, size(&main));
+        let fit = want.max_height.map_or(fit, |h| h.min(fit));
+        // The smaller stream's height while it is not running: the usual 360.
+        let base = match sub {
+            Some(sub) if size(&sub).map_or(360, |(_, h)| h) >= fit => sub,
+            _ => main,
+        };
+        want.video = vec![crate::convert::VideoCodec::H264];
+        want.max_height = Some(fit);
+        want.max_kbps = match (max_kbps, want.max_kbps) {
+            (0, own) => own,
+            (k, Some(own)) => Some((k as u32).min(own)),
+            (k, None) => Some(k as u32),
+        };
+        want.adaptive = true;
+        (base, want)
     }
 
     /// Setup Endpoints: two UDP sockets, our address and ports, the SRTP keys and SSRCs. Returns the answer,
@@ -603,10 +660,10 @@ impl Camera {
                     0 => 1378,
                     m => m,
                 };
-                let stream = self.choose_stream(&st, i, width, max_kbps);
+                let (stream, mut want) = self.live_target(width, height, max_kbps);
+                let kbps = want.max_kbps.unwrap_or(0);
                 // Sound: HomeKit takes Opus here. The stream's own sound is converted to it, where
                 // this build can convert; otherwise the view is silent.
-                let mut want = self.cfg.want();
                 let mut audio = None;
                 if let Some(a) = tlv::get(&items, 3).and_then(tlv::parse) {
                     let codec = tlv::get_u8(&a, 1);
@@ -640,11 +697,12 @@ impl Camera {
                     talker: crate::talk::Talker::start(s.cfg.source.clone(), format!("HomeKit: {}", self.cfg.name), stream.clone()),
                     muted: st.speaker_muted.clone(),
                 });
-                info!(client = %self.cfg.name, "HomeKit: live view {i} start, {width}x{height}@{fps}, at most {max_kbps} kbit/s, payload type {payload_type}, MTU {mtu}: {stream}");
+                info!(client = %self.cfg.name, "HomeKit: live view {i} start, {width}x{height}@{fps}, at most {max_kbps} kbit/s, payload type {payload_type}, MTU {mtu}: {stream} as {}", want.describe());
                 let params = Params {
                     stream,
                     want,
                     label: format!("HomeKit: {}", self.cfg.name),
+                    kbps,
                     video_sock: p.video_sock,
                     video_dst: p.video_dst,
                     video_key: p.video_key,
@@ -680,8 +738,24 @@ impl Camera {
                     s.set_paused(command == 2);
                 }
             }
-            // Reconfigure: the stream is sent as the camera makes it, so there is nothing to change.
-            4 => debug!(client = %self.cfg.name, "HomeKit: live view {i} reconfigure (kept as is)"),
+            // Reconfigure: a new size and bitrate for the running view (Home lowers them when
+            // the network gets worse and raises them again).
+            4 => {
+                let video = tlv::get(&items, 2).and_then(tlv::parse);
+                let attrs = video.as_ref().and_then(|v| tlv::get(v, 3)).and_then(tlv::parse).unwrap_or_default();
+                let rtp = video.as_ref().and_then(|v| tlv::get(v, 4)).and_then(tlv::parse).unwrap_or_default();
+                let (width, height, fps) = (tlv::get_uint(&attrs, 1).unwrap_or(0) as u16, tlv::get_uint(&attrs, 2).unwrap_or(0) as u16, tlv::get_u8(&attrs, 3).unwrap_or(0));
+                let max_kbps = tlv::get_uint(&rtp, 3).unwrap_or(0) as u16;
+                match &st.slots[i].stream {
+                    Some(s) if width > 0 && height > 0 => {
+                        let (stream, want) = self.live_target(width, height, max_kbps);
+                        info!(client = %self.cfg.name, "HomeKit: live view {i} reconfigure, {width}x{height}@{fps}, at most {max_kbps} kbit/s: {stream} as {}", want.describe());
+                        let kbps = want.max_kbps.unwrap_or(0);
+                        s.retarget(super::stream::Retarget { stream, want, kbps });
+                    }
+                    _ => debug!(client = %self.cfg.name, "HomeKit: live view {i} reconfigure without a running view or a size"),
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -793,6 +867,7 @@ impl Camera {
                             muted: st.mic_muted.clone(),
                             talk,
                             hevc: true,
+                            kbps: 0,
                         };
                         match Stream::start(self.hub.clone(), params) {
                             Ok(s) => {
@@ -1529,6 +1604,22 @@ pub async fn follow_motion(cam: Arc<Camera>, motion: Arc<Motion>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_view_size_fits_the_asked_box_at_the_camera_shape() {
+        let v4 = Some((2560, 1440));
+        assert_eq!(fit_height(1920, 1080, v4), 1080);
+        assert_eq!(fit_height(1280, 720, v4), 720);
+        // 4:3 boxes: the 16:9 picture that fits inside.
+        assert_eq!(fit_height(640, 480, v4), 360);
+        assert_eq!(fit_height(1280, 960, v4), 720);
+        assert_eq!(fit_height(320, 240, v4), 180);
+        assert_eq!(fit_height(480, 270, None), 270);
+        assert_eq!(fit_height(320, 180, None), 180);
+        // 4:3 camera: the height is the limit.
+        assert_eq!(fit_height(1280, 720, Some((1280, 960))), 720);
+        assert_eq!(fit_height(0, 0, None), 120);
+    }
 
     /// The values the earlier connector (rhkd, HomeKit ADK) served, read with
     /// a HomeKit controller: Home has cached these for cameras paired under it.

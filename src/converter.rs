@@ -9,7 +9,9 @@
 //! Helper protocol (integers little-endian), see connectors/conv:
 //! - umfula -> helper: one JSON line describing the converted tracks, then
 //!   frames `[u8 id][u8 flags][u64 pts][u32 len][data]` (video Annex-B in
-//!   90 kHz, audio one raw frame in its input clock).
+//!   90 kHz, audio one raw frame in its input clock). Flags bit 1 marks a
+//!   control message instead of a frame: `data` = new video bitrate in
+//!   kbit/s (u32), for adaptive conversions (`abr`).
 //! - helper -> umfula: `1` packet `[u8 id][u8 flags][u64 pts][u32 len][data]`
 //!   (audio pts in its output clock), `2` config `[u8 id][u32 len][data]`
 //!   (AAC AudioSpecificConfig), `3` note `[u32 len][text]`.
@@ -28,7 +30,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast::error::RecvError, mpsc};
 use tracing::{debug, info};
 
-use crate::convert::{self, AudioCodec, Step, Unwrap};
+use crate::convert::{self, AudioCodec, Plan, Step, Unwrap};
 use crate::hub::{Derive, Item, SourceState, StreamInfo, StreamState, Track};
 
 const HELPER: &str = "umfula-conv";
@@ -96,7 +98,22 @@ pub async fn run(st: &Arc<StreamState>, d: &Derive) -> anyhow::Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let plan = convert::plan(&info, &d.want, base.measured());
+    let mut plan = convert::plan(&info, &d.want, base.measured());
+    // Adaptive: start at what the viewers ask (they register right after subscribing), but not above
+    // what the source gives at this size (the plan's own rate): more bits would not add picture.
+    let mut abr_kbps = 0u32;
+    let mut abr_ceiling = 0u32;
+    if d.want.adaptive {
+        for s in plan.steps.iter_mut() {
+            if let Step::Video { kbps, .. } = s {
+                abr_ceiling = *kbps;
+                if let Some(k) = st.requested_kbps() {
+                    *kbps = clamp_kbps(k).min(abr_ceiling);
+                }
+                abr_kbps = *kbps;
+            }
+        }
+    }
     *st.plan.lock().unwrap() = Some(convert::summary(&info, &plan));
 
     let mut lanes: Vec<Lane> = Vec::new();
@@ -274,6 +291,23 @@ pub async fn run(st: &Arc<StreamState>, d: &Derive) -> anyhow::Result<()> {
                 }
             }
             Event::Tick => {
+                // Adaptive: follow the viewers' lowest ask.
+                if abr_kbps > 0
+                    && let Some(ask) = st.requested_kbps().map(|k| clamp_kbps(k).min(abr_ceiling))
+                    && ask != abr_kbps
+                    && let Some(h) = helper.as_mut()
+                    && let Some(id) = lanes.iter().find(|l| matches!(l.step, Step::Video { .. })).and_then(|l| l.helper_id)
+                    && h.control(id, ask)
+                {
+                    info!(stream = %st.name, from = abr_kbps, to = ask, "conversion bitrate follows the viewer");
+                    abr_kbps = ask;
+                    for l in lanes.iter_mut() {
+                        if let Step::Video { kbps, .. } = &mut l.step {
+                            *kbps = ask;
+                        }
+                    }
+                    *st.plan.lock().unwrap() = Some(convert::summary(&info, &Plan { steps: lanes.iter().map(|l| l.step.clone()).collect() }));
+                }
                 if !ready && helper.is_none() {
                     ready = true;
                     publish_info(st, &mut lanes);
@@ -303,6 +337,11 @@ enum Event {
     Helper(Option<FromHelper>),
     BaseChanged,
     Tick,
+}
+
+/// The bitrates an adaptive conversion takes (kbit/s): HomeKit asks as low as ~130.
+fn clamp_kbps(k: u32) -> u32 {
+    k.clamp(64, 50_000)
 }
 
 fn lanes_index(lanes: &[Lane], id: u8) -> usize {
@@ -500,6 +539,17 @@ impl Helper {
         buf.extend_from_slice(&pts.to_le_bytes());
         buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
         buf.extend_from_slice(&data);
+        self.tx.try_send(buf).is_ok()
+    }
+
+    /// Asks the helper to encode track `id` at a new bitrate; false when its queue is full (try again).
+    fn control(&mut self, id: u8, kbps: u32) -> bool {
+        let mut buf = Vec::with_capacity(18);
+        buf.push(id);
+        buf.push(2);
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&kbps.to_le_bytes());
         self.tx.try_send(buf).is_ok()
     }
 

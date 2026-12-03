@@ -244,6 +244,10 @@ pub struct ClientStats {
     pub key_requests: AtomicU64,
     /// Asks the connection to end, so the client reconnects with new settings.
     pub kick: Notify,
+    /// The video bitrate this client asks for, in kbit/s (0 = none). An
+    /// adaptive conversion (`abr`) encodes at the lowest ask of its clients
+    /// and follows changes while it runs (HomeKit Reconfigure, Matter).
+    pub want_kbps: AtomicU32,
 }
 
 pub struct StreamState {
@@ -281,6 +285,8 @@ pub struct StreamState {
     /// from the last key frame's SPS (0 = not known).
     pub video_kbps: AtomicU32,
     pub height: AtomicU32,
+    /// Picture width from the same SPS (0 = not known).
+    pub width: AtomicU32,
     hub: Weak<Hub>,
 }
 
@@ -323,6 +329,17 @@ impl StreamState {
         let k = self.video_kbps.load(Ordering::Relaxed);
         let h = self.height.load(Ordering::Relaxed);
         convert::Measured { height: (h > 0).then_some(h), video_kbps: (k > 0).then_some(k) }
+    }
+
+    /// Picture size from the last key frame's SPS, when known.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        let (w, h) = (self.width.load(Ordering::Relaxed), self.height.load(Ordering::Relaxed));
+        (w > 0 && h > 0).then_some((w, h))
+    }
+
+    /// The lowest video bitrate the clients ask for (kbit/s), if any asks.
+    pub fn requested_kbps(&self) -> Option<u32> {
+        self.clients.lock().unwrap().values().map(|c| c.want_kbps.load(Ordering::Relaxed)).filter(|k| *k > 0).min()
     }
 
     pub fn hub(&self) -> Option<Arc<Hub>> {
@@ -591,6 +608,7 @@ fn spawn_stream(hub: &Weak<Hub>, name: &str, cfg: &StreamConfig, adopted: bool, 
         plan: Mutex::new(None),
         video_kbps: AtomicU32::new(0),
         height: AtomicU32::new(0),
+        width: AtomicU32::new(0),
         hub: hub.clone(),
     });
     let task = tokio::spawn(run_source(state.clone()));
@@ -848,6 +866,7 @@ impl Hub {
             dropped: AtomicU64::new(0),
             key_requests: AtomicU64::new(0),
             kick: Notify::new(),
+            want_kbps: AtomicU32::new(0),
         });
         st.clients.lock().unwrap().insert(client.id, client.clone());
         st.subscribers.fetch_add(1, Ordering::Relaxed);
@@ -1241,8 +1260,9 @@ async fn run_session(st: &Arc<StreamState>, clocks: &mut Vec<TrackClock>) -> any
                     if video {
                         st.video_frames.fetch_add(1, Ordering::Relaxed);
                         video_bytes += data.len() as u64;
-                        if *key && let Some(h) = convert::height_of(info.tracks[*track].codec, data) {
+                        if *key && let Some((w, h)) = convert::size_of(info.tracks[*track].codec, data) {
                             st.height.store(h, Ordering::Relaxed);
+                            st.width.store(w, Ordering::Relaxed);
                         }
                     }
                     st.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);

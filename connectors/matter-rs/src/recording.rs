@@ -283,7 +283,7 @@ impl PushHooks {
 
     /// Starts a push for transport `id` (a new CMAF session), lasting `duration_s` (0: until stopped).
     fn start_clip(&self, id: u16, t: &mut Transport, duration_s: u32) {
-        let Some(media) = self.media.clone() else {
+        let Some(media) = self.media.as_ref().map(Media::for_recording) else {
             warn!("umfula-matter: push {id}: no media socket");
             return;
         };
@@ -672,7 +672,7 @@ impl Job {
             width: w as u32,
             height: h as u32,
             frame_rate: 25,
-            video_bitrate: 2_000_000,
+            video_bitrate: if self.media.kbps > 0 { self.media.kbps.saturating_mul(1000) } else { 2_000_000 },
             audio_rate: 48_000,
             audio_channels: 1,
             audio_bitrate: 32_000,

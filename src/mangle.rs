@@ -93,7 +93,7 @@ m=video 0 RTP/AVP 98\r\na=rtpmap:98 H265/90000\r\na=fmtp:98 sprop-vps=QAE=;sprop
                 let params = crate::outputs::video::param_sets(&t);
                 let frame = m.bytes(&idr);
                 let _ = crate::outputs::video::annex_b(codec, &params, &frame, round % 2 == 0);
-                let _ = crate::convert::height_of(codec, &frame);
+                let _ = crate::convert::size_of(codec, &frame);
                 let _ = crate::convert::annex_b_to_avcc(&frame);
                 let _ = crate::convert::avcc_to_annex_b(&frame);
                 let mut p = crate::rtp::Packetizer::with_state(codec, 96, 1, m.next() as u16);

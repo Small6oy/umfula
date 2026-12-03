@@ -4,6 +4,12 @@
 //! It runs only between Start and End. The stream is subscribed through the
 //! hub like any client, so a live view shows on the status page and a stream
 //! that needs converting (HomeKit takes H.264) is read converted.
+//!
+//! The controller's bitrate is the view's ask on its subscription
+//! (`want_kbps`): an adaptive conversion encodes at it. A Reconfigure with a
+//! new bitrate only changes that ask; one with a new size moves the view to
+//! another stream, at that stream's next key frame, with the RTP clock
+//! running on (the old stream is sent until then).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -36,6 +42,8 @@ pub struct Params {
     pub want: Want,
     /// How the subscription shows on the status page.
     pub label: String,
+    /// The controller's video bitrate, kbit/s (0 = none given).
+    pub kbps: u32,
     pub video_sock: std::net::UdpSocket,
     pub video_dst: SocketAddr,
     pub video_key: [u8; 16],
@@ -75,9 +83,18 @@ pub struct AudioParams {
     pub clock_hz: u32,
 }
 
+/// A new size or bitrate for a running view (HomeKit Reconfigure).
+pub struct Retarget {
+    pub stream: String,
+    /// The video part; the sound stays as the view started.
+    pub want: Want,
+    pub kbps: u32,
+}
+
 /// A running live view. Dropping it stops it.
 pub struct Stream {
     task: tokio::task::JoinHandle<()>,
+    retarget: tokio::sync::mpsc::UnboundedSender<Retarget>,
     finished: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     sent: Arc<std::sync::atomic::AtomicU32>,
@@ -91,13 +108,19 @@ impl Stream {
         let paused = Arc::new(AtomicBool::new(false));
         let sent = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let (f, pa, se) = (finished.clone(), paused.clone(), sent.clone());
+        let (retarget, rrx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             let label = p.label.clone();
-            let why = run(hub, p, pa, se).await;
+            let why = run(hub, p, pa, se, rrx).await;
             info!(client = %label, "HomeKit live view ended: {why}");
             f.store(true, Ordering::Relaxed);
         });
-        Ok(Stream { task, finished, paused, sent })
+        Ok(Stream { task, retarget, finished, paused, sent })
+    }
+
+    /// Reconfigure: a new bitrate, or a new size (another stream).
+    pub fn retarget(&self, r: Retarget) {
+        let _ = self.retarget.send(r);
     }
 
     /// True when it ended by itself (the controller went away, the stream ended).
@@ -347,7 +370,28 @@ fn refused(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::ConnectionRefused
 }
 
-async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>, sent: Arc<std::sync::atomic::AtomicU32>) -> String {
+/// The same stream apart from the bitrate ask.
+fn same_tier(a: &Want, b: &Want) -> bool {
+    Want { max_kbps: None, ..a.clone() } == Want { max_kbps: None, ..b.clone() }
+}
+
+/// The first video track and its fmtp, when it is in the codec the view sends (H.265 for HKSV3, else H.264).
+fn video_track(info: &crate::hub::StreamInfo, hevc: bool) -> Option<(usize, Option<String>)> {
+    let (i, t) = info.tracks.iter().enumerate().find(|(_, t)| t.is_video())?;
+    (t.codec == if hevc { Codec::H265 } else { Codec::H264 }).then(|| (i, t.fmtp.clone()))
+}
+
+fn opus_track(info: &crate::hub::StreamInfo) -> Option<usize> {
+    info.tracks.iter().position(|t| !t.is_video() && t.rtpmap.as_deref().is_some_and(|r| r.to_ascii_lowercase().starts_with("opus/")))
+}
+
+async fn run(
+    hub: Arc<Hub>,
+    p: Params,
+    paused: Arc<AtomicBool>,
+    sent: Arc<std::sync::atomic::AtomicU32>,
+    mut retargets: tokio::sync::mpsc::UnboundedReceiver<Retarget>,
+) -> String {
     let nowhere = SocketAddr::from(([0, 0, 0, 0], 0));
     let (Ok(video), Ok(audio)) = (UdpSocket::from_std(p.video_sock), UdpSocket::from_std(p.audio_sock)) else {
         return "the UDP sockets could not be used".into();
@@ -359,17 +403,18 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>, sent: Arc<std::s
     let Some(mut sub) = hub.subscribe_want(&p.stream, &p.want, nowhere, &p.label).await else {
         return format!("no stream {}", p.stream);
     };
+    sub.client.want_kbps.store(p.kbps, Ordering::Relaxed);
     let Some(info) = sub.wait_info(Duration::from_secs(12)).await else {
         return format!("{} gave no picture in time", p.stream);
     };
-    let Some((track, t)) = info.tracks.iter().enumerate().find(|(_, t)| t.is_video()) else {
+    if !info.tracks.iter().any(|t| t.is_video()) {
         return format!("{} has no video", p.stream);
-    };
-    if t.codec != if p.hevc { Codec::H265 } else { Codec::H264 } {
-        return format!("{} is not {} and was not converted", p.stream, if p.hevc { "H.265" } else { "H.264" });
     }
+    let Some((mut track, fmtp)) = video_track(&info, p.hevc) else {
+        return format!("{} is not {} and was not converted", p.stream, if p.hevc { "H.265" } else { "H.264" });
+    };
     // Sound: the stream's Opus track, when the controller asked for Opus.
-    let opus = info.tracks.iter().position(|t| !t.is_video() && t.rtpmap.as_deref().is_some_and(|r| r.to_ascii_lowercase().starts_with("opus/")));
+    let opus = opus_track(&info);
     let mut sound = match (p.audio, opus) {
         (Some(a), Some(track)) => match audio.connect(a.dst).await {
             Ok(()) => Some(AudioOut {
@@ -395,20 +440,27 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>, sent: Arc<std::s
     let mut srtp = Srtp::new(&p.video_key, &p.video_salt);
     let mut pk = if p.hevc {
         let mut h = super::h265rtp::Packetizer::new(p.payload_type, p.video_ssrc, rand::random(), p.mtu);
-        if let Some((vps, sps, pps)) = t.fmtp.as_deref().and_then(super::h265rtp::params_from_fmtp) {
+        if let Some((vps, sps, pps)) = fmtp.as_deref().and_then(super::h265rtp::params_from_fmtp) {
             h.set_parameter_sets(&vps, &sps, &pps);
         }
         Video::H265(h)
     } else {
         let mut pk = Packetizer::new(p.payload_type, p.video_ssrc, rand::random(), p.mtu);
-        if let Some((sps, pps)) = t.fmtp.as_deref().and_then(crate::h264::parameter_sets_from_fmtp) {
+        if let Some((sps, pps)) = fmtp.as_deref().and_then(crate::h264::parameter_sets_from_fmtp) {
             pk.set_parameter_sets(&sps, &pps);
         }
         Video::H264(pk)
     };
     // HKSV3: (last source time, last time sent) for stamping with the live clock.
     let mut stamp: Option<(u32, u32)> = None;
-    let ts_offset: u32 = rand::random();
+    let mut ts_offset: u32 = rand::random();
+    // Reconfigure: where the view is going (stream, want, bitrate), the stream it is moving to
+    // (being subscribed, then waiting for its key frame), and the RTP time last sent.
+    let (mut stream_now, mut want_now, mut kbps_now) = (p.stream.clone(), p.want.clone(), p.kbps);
+    let mut switching: Option<tokio::task::JoinHandle<Option<crate::hub::Subscription>>> = None;
+    let mut next: Option<crate::hub::Subscription> = None;
+    let mut last_ts: Option<u32> = None;
+    let mut rebase = false;
     let started = Instant::now();
     let mut last_rx = Instant::now();
     let mut refused_since: Option<Instant> = None;
@@ -488,6 +540,91 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>, sent: Arc<std::s
                     None
                 }
                 _ = sub.info.changed() => return "the stream changed its format".into(),
+                Some(rt) = retargets.recv() => {
+                    let mut want = rt.want;
+                    want.audio = p.want.audio.clone();
+                    want.no_audio = p.want.no_audio;
+                    kbps_now = rt.kbps;
+                    if rt.stream == stream_now && same_tier(&want, &want_now) {
+                        // Only the bitrate: the conversion follows the new ask.
+                        sub.client.want_kbps.store(kbps_now, Ordering::Relaxed);
+                        if let Some(n) = &next {
+                            n.client.want_kbps.store(kbps_now, Ordering::Relaxed);
+                        }
+                        info!(client = %p.label, kbps = kbps_now, "HomeKit live view: new bitrate");
+                    } else {
+                        info!(client = %p.label, from = %stream_now, to = %rt.stream, want = %want.spec(), kbps = kbps_now, "HomeKit live view: moving to another size");
+                        stream_now = rt.stream;
+                        want_now = want;
+                        next = None;
+                        if let Some(h) = switching.take() {
+                            h.abort();
+                        }
+                        let (hub, s, w, label) = (hub.clone(), stream_now.clone(), want_now.clone(), p.label.clone());
+                        switching = Some(tokio::spawn(async move { hub.subscribe_want(&s, &w, nowhere, &label).await }));
+                    }
+                    None
+                }
+                r = async { match switching.as_mut() { Some(h) => h.await.ok().flatten(), None => std::future::pending().await } } => {
+                    switching = None;
+                    match r {
+                        Some(n) => {
+                            n.client.want_kbps.store(kbps_now, Ordering::Relaxed);
+                            // A key frame soon makes the move quick.
+                            if let Some(base) = n.stream.derive.as_ref().and_then(|d| hub.get(&d.base)) {
+                                base.want_key_frame();
+                            }
+                            next = Some(n);
+                        }
+                        None => info!(client = %p.label, "HomeKit live view: the other size could not be read, staying"),
+                    }
+                    None
+                }
+                r = async { match next.as_mut() { Some(n) => n.rx.recv().await, None => std::future::pending().await } } => {
+                    match r {
+                        Ok(item) => {
+                            let new_info = next.as_ref().and_then(|n| n.info.borrow().clone());
+                            let video = new_info.as_deref().and_then(|i| video_track(i, p.hevc));
+                            match (&*item, video) {
+                                (Item::Frame { track: tr, key: true, .. }, Some((vt, fmtp))) if *tr == vt => {
+                                    // Its key frame: move over.
+                                    sub = next.take().expect("next");
+                                    sub.info.mark_unchanged();
+                                    track = vt;
+                                    match &mut pk {
+                                        Video::H264(h) => {
+                                            if let Some((sps, pps)) = fmtp.as_deref().and_then(crate::h264::parameter_sets_from_fmtp) {
+                                                h.set_parameter_sets(&sps, &pps);
+                                            }
+                                        }
+                                        Video::H265(h) => {
+                                            if let Some((vps, sps, pps)) = fmtp.as_deref().and_then(super::h265rtp::params_from_fmtp) {
+                                                h.set_parameter_sets(&vps, &sps, &pps);
+                                            }
+                                        }
+                                    }
+                                    let new_opus = new_info.as_deref().and_then(opus_track);
+                                    if let Some(a) = sound.as_mut() {
+                                        match new_opus {
+                                            Some(t) => a.track = t,
+                                            None => sound = None,
+                                        }
+                                    }
+                                    backlog.clear();
+                                    rebase = true;
+                                    info!(client = %p.label, stream = %sub.stream.name, "HomeKit live view moved");
+                                    Some(item)
+                                }
+                                _ => None,
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => None,
+                        Err(RecvError::Closed) => {
+                            next = None;
+                            None
+                        }
+                    }
+                }
             }
         };
         let Some(item) = item else { continue };
@@ -516,6 +653,13 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>, sent: Arc<std::s
             continue;
         }
         need_key = false;
+        if rebase {
+            // The new stream's clock is its own: carry on one frame (at 30 fps) after the last.
+            if let Some(last) = last_ts {
+                ts_offset = last.wrapping_add(3000).wrapping_sub(*timestamp);
+            }
+            rebase = false;
+        }
         let ts = if p.hevc {
             // A viewer plays cached pictures jumpily for the whole view if they keep their old times: they go
             // out on the live clock, each later than the last; live ones keep the source's spacing.
@@ -533,6 +677,7 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>, sent: Arc<std::s
         } else {
             timestamp.wrapping_add(ts_offset)
         };
+        last_ts = Some(ts);
         let nals = crate::rtp::nal_units(data);
         let packets = pk.frame(&nals, ts);
         last_frame = Some((ts, Instant::now()));
