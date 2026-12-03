@@ -84,6 +84,7 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 mod media;
 mod mdns;
+mod recording;
 mod tls;
 
 // ---------------------------------------------------------------------------
@@ -109,7 +110,7 @@ type WebRtc =
 /// Stream usages advertised by the `CameraAVStreamManagement` cluster, in
 /// priority order (highest priority first). `LiveView` is the only usage
 /// currently relevant to WebRTC signaling with SmartThings / Google Home.
-const CAM_AV_STREAM_USAGES: &[StreamUsageEnum] = &[StreamUsageEnum::LiveView];
+const CAM_AV_STREAM_USAGES: &[StreamUsageEnum] = &[StreamUsageEnum::LiveView, StreamUsageEnum::Recording];
 
 /// One advertised `RateDistortionTradeOffPoints` operating point: H.264
 /// at 640x360 minimum, 500 kbps minimum bitrate. SmartThings inspects
@@ -190,6 +191,12 @@ impl CameraAvStreamHooks for Str0mCamHooks {
         // The camera's own speaker volume stays as set on the camera; muting drops talk audio here.
         info!("umfula-matter: speaker muted={muted} volume={volume}");
         media::SPEAKER_MUTED.store(muted, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn privacy_changed(&self, recording: bool, livestream: bool) {
+        info!("umfula-matter: privacy: recording {recording}, live view {livestream}");
+        media::PRIVATE_RECORDING.store(recording, std::sync::atomic::Ordering::Relaxed);
+        media::PRIVATE_LIVESTREAM.store(livestream, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -696,6 +703,10 @@ impl WebRtcHooks for Str0mHooks {
             sdp.len()
         );
 
+        if media::PRIVATE_LIVESTREAM.load(std::sync::atomic::Ordering::Relaxed) {
+            info!("umfula-matter: live view refused: live view privacy is on");
+            return Err(WebRtcError::InvalidInState);
+        }
         let offer = SdpOffer::from_sdp_string(sdp).map_err(|e| {
             warn!("umfula-matter: SDP offer parse failed: {e}");
             WebRtcError::DynamicConstraint
@@ -970,6 +981,15 @@ static WEBRTC: StaticCell<WebRtc> = StaticCell::new();
 static TLS_STORE: StaticCell<tls::TlsStore> = StaticCell::new();
 static TLS_CERT: StaticCell<tls::TlsCertHandler> = StaticCell::new();
 static TLS_CLIENT: StaticCell<tls::TlsClientHandler> = StaticCell::new();
+/// At most this many push transports (recordings to a server) at once.
+const PUSH_NC: usize = 4;
+type PushAv = rs_matter::dm::clusters::app::push_av_stream::PushAvStreamHandler<'static, &'static recording::PushHooks, PUSH_NC>;
+static PUSH_HOOKS: StaticCell<recording::PushHooks> = StaticCell::new();
+static PUSH_AV: StaticCell<PushAv> = StaticCell::new();
+const PUSH_FORMATS: &[rs_matter::dm::clusters::app::push_av_stream::SupportedFormat] = &[rs_matter::dm::clusters::app::push_av_stream::SupportedFormat {
+    container_format: rs_matter::dm::clusters::app::push_av_stream::ContainerFormatEnum::CMAF,
+    ingest_method: rs_matter::dm::clusters::app::push_av_stream::IngestMethodsEnum::CMAFIngest,
+}];
 static CAM_AV: StaticCell<CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV, 2>> =
     StaticCell::new();
 static SHARED: StaticCell<Str0mShared> = StaticCell::new();
@@ -1078,7 +1098,7 @@ fn main() -> Result<(), Error> {
         }),
         two_way_talk: rs_matter::dm::clusters::app::cam_av_stream::TwoWayTalkSupportTypeEnum::HalfDuplex,
     };
-    let cam_av = CAM_AV.init(CameraAvStreamHandler::new(
+    let cam_av: &'static CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV, 2> = CAM_AV.init(CameraAvStreamHandler::new(
         Dataver::new_rand(&mut rand),
         1,
         cam_av_config,
@@ -1107,11 +1127,31 @@ fn main() -> Result<(), Error> {
     let tls_store: &'static tls::TlsStore = TLS_STORE.init(tls::TlsStore::load(args.kvs.with_file_name("tls.json")));
     let tls_cert = TLS_CERT.init(tls::TlsCertHandler::new(Dataver::new_rand(&mut rand), tls_store));
     let tls_client = TLS_CLIENT.init(tls::TlsClientHandler::new(Dataver::new_rand(&mut rand), tls_store));
+    // Push AV: recordings uploaded to a controller's server (recording.rs).
+    let (rec_tx, rec_rx) = async_channel::unbounded::<recording::RecEvent>();
+    let cam_av_ref: &'static CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV, 2> = cam_av;
+    let streams = recording::Streams {
+        videos: Box::new(move || cam_av_ref.video_streams().iter().cloned().collect()),
+        audios: Box::new(move || cam_av_ref.audio_streams().iter().cloned().collect()),
+    };
+    let push_hooks: &'static recording::PushHooks = PUSH_HOOKS.init(recording::PushHooks::new(
+        tls_store,
+        shared.media.clone(),
+        streams,
+        rec_tx,
+        args.kvs.with_file_name("push"),
+    ));
+    let push_av: &'static PushAv = PUSH_AV.init(PushAv::new(
+        Dataver::new_rand(&mut rand),
+        1,
+        rs_matter::dm::clusters::app::push_av_stream::PushAvStreamConfig { supported_formats: PUSH_FORMATS },
+        push_hooks,
+    ));
     let im = InteractionModel::new(
         matter,
         &crypto,
         buffers,
-        data_model(matter, rand, webrtc, cam_av, tls_cert, tls_client),
+        data_model(matter, rand, webrtc, cam_av, tls_cert, tls_client, push_av),
         &kv,
         state,
     );
@@ -1168,8 +1208,33 @@ fn main() -> Result<(), Error> {
         matter.open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS, &crypto, &())?;
     }
 
+    // Push AV: the recorders' Begin/End events, and Continuous pushes starting new sessions.
+    let mut recordings = pin!(async {
+        loop {
+            let tick = async {
+                async_io::Timer::after(Duration::from_secs(5)).await;
+                None
+            };
+            match futures_lite::future::or(async { rec_rx.recv().await.ok() }, tick).await {
+                Some(recording::RecEvent::Started { connection, trigger, session }) => {
+                    if let Err(e) = push_av.transport_started(&im, connection, trigger, None, Some(session)) {
+                        warn!("umfula-matter: PushTransportBegin: {e:?}");
+                    }
+                }
+                Some(recording::RecEvent::Ended { connection, session }) => {
+                    if let Err(e) = push_av.transport_stopped(&im, connection, Some(session)) {
+                        warn!("umfula-matter: PushTransportEnd: {e:?}");
+                    }
+                }
+                None => push_hooks.tick(),
+            }
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), Error>(())
+    });
+
     let matter_core = select4(&mut transport, &mut mdns, &mut respond, &mut im_job).coalesce();
-    let all = select(matter_core, &mut driver).coalesce();
+    let all = select(matter_core, select(&mut driver, &mut recordings).coalesce()).coalesce();
     futures_lite::future::block_on(all)
 }
 
@@ -1195,7 +1260,8 @@ const NODE: Node<'static> = Node {
                 desc::DescHandler::CLUSTER,
                 groups::GroupsHandler::CLUSTER,
                 CameraAvStreamHandler::<Str0mCamHooks, CAM_AV_NV, 2>::CLUSTER_VIDEO_AUDIO_SPEAKER_SNAPSHOT,
-                WebRtc::CLUSTER
+                WebRtc::CLUSTER,
+                PushAv::CLUSTER
             ),
         ),
     ],
@@ -1208,6 +1274,7 @@ fn data_model<'a>(
     cam_av: &'a CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV, 2>,
     tls_cert: &'a tls::TlsCertHandler,
     tls_client: &'a tls::TlsClientHandler,
+    push_av: &'a PushAv,
 ) -> impl DataModel + 'a {
     (
         NODE,
@@ -1231,6 +1298,10 @@ fn data_model<'a>(
             .chain(
                 |e, c| e == 1 && c == WebRtc::CLUSTER.id,
                 WebRtcAdaptor(webrtc),
+            )
+            .chain(
+                |e, c| e == 1 && c == PushAv::CLUSTER.id,
+                rs_matter::dm::clusters::decl::push_av_stream_transport::HandlerAsyncAdaptor(push_av),
             )
             .chain(
                 |e, c| e == 0 && c == tls::TlsCertHandler::CLUSTER.id,

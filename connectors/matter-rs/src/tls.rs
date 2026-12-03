@@ -176,10 +176,15 @@ pub fn upload_config(t: &EndpointTls) -> Result<Arc<rustls::ClientConfig>, Strin
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(t.root.clone())).map_err(|e| format!("root certificate: {e}"))?;
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .map_err(|e| format!("root certificate: {e}"))?;
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
-        .with_root_certificates(roots);
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NameFallback { inner }));
     let cfg = match &t.client {
         Some((chain, key)) => builder
             .with_client_auth_cert(
@@ -190,6 +195,63 @@ pub fn upload_config(t: &EndpointTls) -> Result<Arc<rustls::ClientConfig>, Strin
         None => builder.with_no_client_auth(),
     };
     Ok(Arc::new(cfg))
+}
+
+/// The server's chain is checked against the provisioned root as usual; only the name check has a
+/// fallback, as OpenSSL (curl) has: a certificate without subjectAltName is taken for the host its
+/// subject CN names. The connectedhomeip push AV server's certificates are like that.
+#[derive(Debug)]
+struct NameFallback {
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for NameFallback {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        match self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp, now) {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName | rustls::CertificateError::NotValidForNameContext { .. },
+            )) if cn_names(end_entity, &server_name.to_str()) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+            r => r,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// The certificate has no subjectAltName and its subject CN is .
+fn cn_names(der: &[u8], host: &str) -> bool {
+    let Ok((_, c)) = x509_parser::parse_x509_certificate(der) else { return false };
+    if c.subject_alternative_name().ok().flatten().is_some() {
+        return false;
+    }
+    c.subject().iter_common_name().any(|cn| cn.as_str().is_ok_and(|n| n.eq_ignore_ascii_case(host)))
 }
 
 /// A new P-256 key pair (PKCS#8 DER).
@@ -781,6 +843,7 @@ mod tests {
         let nonce = [7u8; 32];
         let (csr, sig) = csr_and_nonce_signature(&key, &nonce).unwrap();
         assert_eq!(sig.len(), 64);
+        use x509_parser::prelude::FromDer;
         let (_, req) = x509_parser::certification_request::X509CertificationRequest::from_der(&csr).unwrap();
         let point = req.certification_request_info.subject_pki.subject_public_key.data.to_vec();
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &point).verify(&nonce, &sig).unwrap();

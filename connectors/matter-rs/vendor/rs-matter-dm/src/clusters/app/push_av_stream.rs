@@ -118,6 +118,17 @@ pub enum PushAvError {
     /// `INVALID_IN_STATE` — cluster-specific (e.g. trigger before
     /// allocate).
     InvalidInState,
+    /// umfula: `FAILURE` with this cluster status (`StatusCodeEnum`, e.g.
+    /// 2 = InvalidTLSEndpoint), stamped on the response by the handler.
+    Status(u8),
+}
+
+/// umfula: an error from a hook, with its cluster status (if any) set on the invoke.
+fn hook_error(ctx: &impl InvokeContext, e: PushAvError) -> Error {
+    if let PushAvError::Status(code) = e {
+        ctx.cmd().set_cluster_status(core::num::NonZeroU8::new(code));
+    }
+    e.into()
 }
 
 impl From<PushAvError> for Error {
@@ -128,6 +139,7 @@ impl From<PushAvError> for Error {
             PushAvError::ResourceExhausted => ErrorCode::ResourceExhausted.into(),
             PushAvError::DynamicConstraint => ErrorCode::ConstraintError.into(),
             PushAvError::InvalidInState => ErrorCode::InvalidInState.into(),
+            PushAvError::Status(_) => ErrorCode::Failure.into(),
         }
     }
 }
@@ -696,7 +708,8 @@ where
         let connection_id = self.alloc_id();
         self.hooks
             .on_allocate(connection_id, fab_idx, &request)
-            .await?;
+            .await
+            .map_err(|e| hook_error(&ctx, e))?;
 
         let pushed = self.state.lock(|cell| {
             let mut state = cell.borrow_mut();
@@ -744,7 +757,7 @@ where
             return Err(ErrorCode::NotFound.into());
         }
 
-        self.hooks.on_deallocate(connection_id).await?;
+        self.hooks.on_deallocate(connection_id).await.map_err(|e| hook_error(&ctx, e))?;
 
         self.state.lock(|cell| {
             let mut state = cell.borrow_mut();
@@ -783,7 +796,7 @@ where
 
         let stored_options = self.capture_options(&options)?;
 
-        self.hooks.on_modify(connection_id, &request).await?;
+        self.hooks.on_modify(connection_id, &request).await.map_err(|e| hook_error(&ctx, e))?;
 
         self.state.lock(|cell| {
             let mut state = cell.borrow_mut();
@@ -822,7 +835,10 @@ where
             }
         }
 
-        self.hooks.on_set_status(connection_id, status).await?;
+        self.hooks
+            .on_set_status(connection_id, status)
+            .await
+            .map_err(|e| hook_error(&ctx, e))?;
 
         let changed = self.set_status(fab_idx, connection_id, status);
         ctx.notify_own_attr_changed(AttributeId::CurrentConnections as _);
@@ -869,7 +885,8 @@ where
                 time_control,
                 user_defined.map(|s| s.0),
             )
-            .await?;
+            .await
+            .map_err(|e| hook_error(&ctx, e))?;
 
         let cmaf_session = self.hooks.cmaf_session_number(connection_id);
         let started = self.transport_started(
