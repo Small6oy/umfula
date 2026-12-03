@@ -1226,6 +1226,7 @@ fn main() -> Result<(), Error> {
                         warn!("umfula-matter: PushTransportEnd: {e:?}");
                     }
                 }
+                Some(recording::RecEvent::Motion) => push_hooks.motion(),
                 None => push_hooks.tick(),
             }
         }

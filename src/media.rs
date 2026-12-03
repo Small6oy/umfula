@@ -14,6 +14,9 @@
 //! - connector: `TALK <stream>\n` opens the camera's speaker (its RTSP backchannel, `talk.rs`): umfula
 //!   answers INFO `codec=opus backchannel=...` or END (why not), then the connector sends type 6 TALK
 //!   messages (one Opus packet each, timestamp in µs); closing the connection ends the backchannel;
+//! - connector: `MOTION <stream>\n` follows the stream's motion (the motion source HomeKit uses): umfula
+//!   sends type 7 MOTION messages, `on`, `off` or `none` (no motion source), first the state now, then
+//!   each change, until the connector closes the connection;
 //! - umfula: messages of a 16-byte header (type u8, flags u8, 0 u16,
 //!   length u32 BE, timestamp in µs i64 BE) and a payload.
 //!   Type 1 INFO `codec=h264 width=W height=H\n` (audio: `codec=aac
@@ -43,6 +46,7 @@ const END: u8 = 3;
 const PICTURE: u8 = 4;
 const NOPICTURE: u8 = 5;
 const TALK: u8 = 6;
+const MOTION: u8 = 7;
 
 /// Serves one connector. `allowed` are the streams it may open; `label` is
 /// how its subscriptions appear on the status page. `snapshots` answers
@@ -54,15 +58,17 @@ pub async fn serve(
     label: String,
     snapshots: Option<Arc<Snapshots>>,
     want: crate::convert::Want,
+    motion: Option<Arc<crate::motion::Motion>>,
 ) {
     loop {
         let Ok((conn, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
-        let (hub, allowed, label, snapshots, want) = (hub.clone(), allowed.clone(), label.clone(), snapshots.clone(), want.clone());
+        let (hub, allowed, label, snapshots, want, motion) =
+            (hub.clone(), allowed.clone(), label.clone(), snapshots.clone(), want.clone(), motion.clone());
         tokio::spawn(async move {
-            if let Err(e) = handle(conn, &hub, &allowed, &label, snapshots.as_deref(), &want).await {
+            if let Err(e) = handle(conn, &hub, &allowed, &label, snapshots.as_deref(), &want, motion.as_deref()).await {
                 debug!(client = %label, "media connection ended: {e}");
             }
         });
@@ -147,6 +153,7 @@ async fn handle(
     label: &str,
     snapshots: Option<&Snapshots>,
     want: &crate::convert::Want,
+    motion: Option<&crate::motion::Motion>,
 ) -> std::io::Result<()> {
     let (rd, mut wr) = conn.into_split();
     let mut rd = BufReader::new(rd);
@@ -157,6 +164,16 @@ async fn handle(
     let first = first.trim_end().to_string();
     if let Some(name) = first.strip_prefix("TALK ") {
         return talk(rd, wr, hub, allowed, label, name.trim()).await;
+    }
+    if let Some(name) = first.strip_prefix("MOTION ") {
+        let name = name.trim();
+        if !allowed.iter().any(|a| a == name) {
+            return send(&mut wr, END, 0, 0, b"stream not allowed for this client").await;
+        }
+        let Some(motion) = motion else {
+            return send(&mut wr, END, 0, 0, b"no motion source").await;
+        };
+        return follow_motion(rd, wr, motion, label, name).await;
     }
     let mut lines = rd.lines();
     let Some(rest) = first.strip_prefix("OPEN ").map(str::trim) else {
@@ -357,6 +374,49 @@ async fn talk(
         }
     }
     Ok(())
+}
+
+/// `MOTION <stream>`: the stream's motion now and at each change; motion stays on 10 s after the
+/// last moving object (as HomeKit's sensor does), so one walk past is one push.
+async fn follow_motion(
+    mut rd: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut wr: tokio::net::unix::OwnedWriteHalf,
+    motion: &crate::motion::Motion,
+    label: &str,
+    name: &str,
+) -> std::io::Result<()> {
+    const HOLD: Duration = Duration::from_secs(10);
+    info!(client = %label, stream = %name, "connector follows motion");
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut last_hit: Option<tokio::time::Instant> = None;
+    let mut sent: Option<&'static [u8]> = None;
+    let mut buf = [0u8; 64];
+    loop {
+        tokio::select! {
+            n = rd.read(&mut buf) => {
+                if n.unwrap_or(0) == 0 {
+                    info!(client = %label, stream = %name, "connector stopped following motion");
+                    return Ok(());
+                }
+            }
+            _ = tick.tick() => {
+                let reply = motion.query(name);
+                let now = tokio::time::Instant::now();
+                if reply.is_some_and(|r| r.motion) {
+                    last_hit = Some(now);
+                }
+                let state: &'static [u8] = match reply {
+                    None => b"none",
+                    Some(_) if last_hit.is_some_and(|t| now.duration_since(t) < HOLD) => b"on",
+                    Some(_) => b"off",
+                };
+                if sent != Some(state) {
+                    send(&mut wr, MOTION, 0, 0, state).await?;
+                    sent = Some(state);
+                }
+            }
+        }
+    }
 }
 
 /// `SNAP <width> <quality>`: width 0 (the camera's size) and quality 70 unless given.
