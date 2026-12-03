@@ -71,6 +71,7 @@ fn backchannel_codecs(sdp: &str) -> anyhow::Result<(String, Vec<(u8, String)>)> 
 }
 
 /// The backchannel's control URL and its Opus payload type.
+#[cfg(test)]
 fn backchannel_track(sdp: &str) -> anyhow::Result<(String, u8, String)> {
     let (control, codecs) = backchannel_codecs(sdp)?;
     let (pt, codec) = opus_of(&codecs)?;
