@@ -48,6 +48,17 @@ pub struct Params {
     pub audio: Option<AudioParams>,
     /// The microphone is muted in Home: no sound is sent.
     pub muted: Arc<AtomicBool>,
+    /// The controller's voice for the camera's speaker (its RTSP backchannel), when the camera has one.
+    pub talk: Option<TalkParams>,
+}
+
+/// Talk: the controller sends Opus on the audio socket, SRTP with the audio key, while the talk button is on.
+pub struct TalkParams {
+    pub key: [u8; 16],
+    pub salt: [u8; 14],
+    pub talker: crate::talk::Talker,
+    /// The speaker is muted in Home: the voice is dropped.
+    pub muted: Arc<AtomicBool>,
 }
 
 pub struct AudioParams {
@@ -346,7 +357,10 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>, sent: Arc<std::s
         },
         _ => None,
     };
-    info!(client = %p.label, stream = %sub.stream.name, to = %p.video_dst, sound = sound.is_some(), "HomeKit live view started");
+    // Talk: the controller's SRTP opened with its own key (one Srtp per direction).
+    let mut talk = p.talk.map(|t| (Srtp::new(&t.key, &t.salt), t));
+    let talk_t0 = Instant::now();
+    info!(client = %p.label, stream = %sub.stream.name, to = %p.video_dst, sound = sound.is_some(), talk = talk.is_some(), "HomeKit live view started");
     let mut srtp = Srtp::new(&p.video_key, &p.video_salt);
     let mut pk = Packetizer::new(p.payload_type, p.video_ssrc, rand::random(), p.mtu);
     if let Some((sps, pps)) = t.fmtp.as_deref().and_then(crate::h264::parameter_sets_from_fmtp) {
@@ -395,9 +409,22 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>, sent: Arc<std::s
                     }
                     None
                 }
-                // Audio reports count as a sign of life too.
+                // Audio reports count as a sign of life too; RTP on it is the controller's voice.
                 r = audio.recv(&mut arx_buf) => {
-                    if r.is_ok() { last_rx = Instant::now(); }
+                    if let Ok(n) = r {
+                        last_rx = Instant::now();
+                        let rtcp = n > 1 && (192..=223).contains(&arx_buf[1]);
+                        if let (false, Some((srtp, t))) = (rtcp, talk.as_mut()) {
+                            let mut pkt = arx_buf[..n].to_vec();
+                            match srtp.unprotect_rtp(&mut pkt) {
+                                Some(r) if !t.muted.load(Ordering::Relaxed) && !r.is_empty() => {
+                                    t.talker.send(talk_t0.elapsed().as_micros() as i64, pkt[r].to_vec());
+                                }
+                                Some(_) => {}
+                                None => debug!(client = %p.label, "HomeKit: a sound packet from the controller did not authenticate"),
+                            }
+                        }
+                    }
                     None
                 }
                 _ = reports.tick() => {

@@ -13,7 +13,7 @@ use md5::{Digest, Md5};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 const REQUIRE: &str = "www.onvif.org/ver20/backchannel";
 const KEEPALIVE: Duration = Duration::from_secs(20);
@@ -382,6 +382,84 @@ impl Backchannel {
 impl Drop for Backchannel {
     fn drop(&mut self) {
         self.drain.abort();
+    }
+}
+
+/// Talk that comes and goes within a session (HomeKit sends sound only while the talk button is on): the
+/// backchannel opens on the first packet and closes after [`TALK_IDLE`] without one. Dropping every
+/// `Talker` ends it.
+#[derive(Clone)]
+pub struct Talker {
+    tx: tokio::sync::mpsc::Sender<(i64, Vec<u8>)>,
+}
+
+/// Quiet this long and the camera's backchannel closes; the next packet opens it again.
+pub const TALK_IDLE: Duration = Duration::from_secs(3);
+/// After the camera refused the backchannel, wait this long before asking again.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+
+impl Talker {
+    /// `source` is the camera's RTSP URL; `label` names the client in the log.
+    pub fn start(source: String, label: String, stream: String) -> Talker {
+        let (tx, rx) = tokio::sync::mpsc::channel(100);
+        tokio::spawn(talker(rx, source, label, stream));
+        Talker { tx }
+    }
+
+    /// One Opus packet; dropped when the camera is not keeping up.
+    pub fn send(&self, ts_us: i64, opus: Vec<u8>) {
+        let _ = self.tx.try_send((ts_us, opus));
+    }
+}
+
+async fn talker(mut rx: tokio::sync::mpsc::Receiver<(i64, Vec<u8>)>, source: String, label: String, stream: String) {
+    let mut bc: Option<Backchannel> = None;
+    let mut sent = 0u64;
+    let mut refused_at: Option<tokio::time::Instant> = None;
+    async fn end(bc: Backchannel, sent: u64, label: &str, stream: &str, why: &str) {
+        let received = bc.received().map(|(got, lost)| format!(" (the camera reported {got} received, {lost} lost)")).unwrap_or_default();
+        bc.close().await;
+        info!(client = %label, stream = %stream, "talk ended ({why}), {sent} packets to the camera{received}");
+    }
+    loop {
+        let next = match bc {
+            Some(_) => match tokio::time::timeout(TALK_IDLE, rx.recv()).await {
+                Ok(n) => n,
+                Err(_) => {
+                    end(bc.take().unwrap(), sent, &label, &stream, "quiet").await;
+                    continue;
+                }
+            },
+            None => rx.recv().await,
+        };
+        let Some((ts, opus)) = next else {
+            if let Some(b) = bc.take() {
+                end(b, sent, &label, &stream, "the view ended").await;
+            }
+            return;
+        };
+        if bc.is_none() {
+            if refused_at.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
+                continue;
+            }
+            match Backchannel::open(&source).await {
+                Ok(b) => {
+                    info!(client = %label, stream = %stream, "talk: the camera's backchannel is open, {}", b.offered);
+                    bc = Some(b);
+                    sent = 0;
+                }
+                Err(e) => {
+                    warn!(client = %label, stream = %stream, "talk: {e:#}");
+                    refused_at = Some(tokio::time::Instant::now());
+                    continue;
+                }
+            }
+        }
+        if let Err(e) = bc.as_mut().unwrap().send(ts, &opus).await {
+            end(bc.take().unwrap(), sent, &label, &stream, &format!("{e:#}")).await;
+        } else {
+            sent += 1;
+        }
     }
 }
 

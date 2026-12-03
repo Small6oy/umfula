@@ -45,7 +45,7 @@ use crate::outputs::snapshot::Snapshots;
 
 /// Goes up when the services or characteristics in `camera.rs` change, so
 /// controllers read them again.
-const DATABASE_VERSION: u8 = 2;
+const DATABASE_VERSION: u8 = 3;
 /// Where the store remembers which database version it last served.
 const KEY_DATABASE: u8 = 0x04;
 
