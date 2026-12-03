@@ -203,6 +203,9 @@ pub trait CameraAvStreamHooks: MaybeSendSync {
 
     /// umfula: `SpeakerMuted` or `SpeakerVolumeLevel` was written (only with the `SPEAKER` feature).
     fn speaker_changed(&self, _muted: bool, _volume: u8) {}
+
+    /// umfula: `SoftRecordingPrivacyModeEnabled` or `SoftLivestreamPrivacyModeEnabled` was written (`PRIVACY`).
+    fn privacy_changed(&self, _recording: bool, _livestream: bool) {}
 }
 
 impl<T> CameraAvStreamHooks for &T
@@ -236,6 +239,10 @@ where
 
     fn speaker_changed(&self, muted: bool, volume: u8) {
         (*self).speaker_changed(muted, volume)
+    }
+
+    fn privacy_changed(&self, recording: bool, livestream: bool) {
+        (*self).privacy_changed(recording, livestream)
     }
 }
 
@@ -306,6 +313,8 @@ struct State<const NV: usize, const NA: usize> {
     stream_usage_priorities: Vec<StreamUsageEnum, MAX_STREAM_USAGES>,
     speaker_muted: bool,
     speaker_volume: u8,
+    soft_recording_privacy: bool,
+    soft_livestream_privacy: bool,
 }
 
 impl<const NV: usize, const NA: usize> State<NV, NA> {
@@ -317,6 +326,8 @@ impl<const NV: usize, const NA: usize> State<NV, NA> {
             stream_usage_priorities: Vec::new(),
             speaker_muted: false,
             speaker_volume: 80,
+            soft_recording_privacy: false,
+            soft_livestream_privacy: false,
         }
     }
 
@@ -437,10 +448,10 @@ where
                 | decl::CommandId::SetStreamPriorities
         ));
 
-    /// umfula: `VIDEO`, `AUDIO`, `SPEAKER` (two-way talk) and `SNAPSHOT`.
+    /// umfula: `VIDEO`, `AUDIO`, `SPEAKER` (two-way talk), `SNAPSHOT` and `PRIVACY` (soft privacy modes).
     pub const CLUSTER_VIDEO_AUDIO_SPEAKER_SNAPSHOT: Cluster<'static> = decl::FULL_CLUSTER
         .with_revision(1)
-        .with_features(decl::Feature::VIDEO.bits() | decl::Feature::AUDIO.bits() | decl::Feature::SPEAKER.bits() | decl::Feature::SNAPSHOT.bits())
+        .with_features(decl::Feature::VIDEO.bits() | decl::Feature::AUDIO.bits() | decl::Feature::SPEAKER.bits() | decl::Feature::SNAPSHOT.bits() | decl::Feature::PRIVACY.bits())
         .with_attrs(with!(
             required;
             AttributeId::MaxConcurrentEncoders
@@ -456,6 +467,8 @@ where
                 | AttributeId::SpeakerVolumeLevel
                 | AttributeId::SpeakerMaxLevel
                 | AttributeId::SpeakerMinLevel
+                | AttributeId::SoftRecordingPrivacyModeEnabled
+                | AttributeId::SoftLivestreamPrivacyModeEnabled
                 | AttributeId::SupportedStreamUsages
                 | AttributeId::StreamUsagePriorities
                 | AttributeId::AllocatedVideoStreams
@@ -1206,6 +1219,38 @@ where
             st.speaker_muted
         });
         self.hooks.speaker_changed(muted, value);
+        self.dataver.changed();
+        ctx.notify_changed();
+        Ok(())
+    }
+
+    async fn soft_recording_privacy_mode_enabled(&self, _ctx: impl ReadContext) -> Result<bool, Error> {
+        Ok(self.state.lock(|c| c.borrow().soft_recording_privacy))
+    }
+
+    async fn set_soft_recording_privacy_mode_enabled(&self, ctx: impl WriteContext, value: bool) -> Result<(), Error> {
+        let livestream = self.state.lock(|c| {
+            let mut st = c.borrow_mut();
+            st.soft_recording_privacy = value;
+            st.soft_livestream_privacy
+        });
+        self.hooks.privacy_changed(value, livestream);
+        self.dataver.changed();
+        ctx.notify_changed();
+        Ok(())
+    }
+
+    async fn soft_livestream_privacy_mode_enabled(&self, _ctx: impl ReadContext) -> Result<bool, Error> {
+        Ok(self.state.lock(|c| c.borrow().soft_livestream_privacy))
+    }
+
+    async fn set_soft_livestream_privacy_mode_enabled(&self, ctx: impl WriteContext, value: bool) -> Result<(), Error> {
+        let recording = self.state.lock(|c| {
+            let mut st = c.borrow_mut();
+            st.soft_livestream_privacy = value;
+            st.soft_recording_privacy
+        });
+        self.hooks.privacy_changed(recording, value);
         self.dataver.changed();
         ctx.notify_changed();
         Ok(())

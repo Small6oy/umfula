@@ -6,12 +6,4 @@ description = "CMAF/DASH writer for umfula's Matter camera (push-AV clips), in p
 license = "MIT"
 publish = false
 
-# Built on its own (connectors/matter/build.sh), linked into chip-camera-app as a static library.
-[workspace]
-
-[lib]
-crate-type = ["staticlib", "rlib"]
-
-[profile.release]
-lto = true
-codegen-units = 1
+# A library of the Matter connector (connectors/matter-rs: recording.rs).

@@ -127,6 +127,10 @@ const TALK: u8 = 6;
 /// The controller muted the speaker (`SpeakerMuted`): talk audio is dropped.
 pub static SPEAKER_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The controller turned on a soft privacy mode (Camera AV Stream Management): no recordings, no live view.
+pub static PRIVATE_RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static PRIVATE_LIVESTREAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Media {
     /// Sends the controller's voice to the camera's speaker through umfula (`TALK <stream>`, then TALK
     /// messages: one Opus packet each, timestamp in microseconds) on a thread of its own, until `rx`
