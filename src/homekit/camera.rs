@@ -470,6 +470,10 @@ impl Camera {
         if self.cfg.hksv3 {
             return (main, want);
         }
+        // Clips carry AAC: other sound (garage-cam's L16 from wyze-bridge) is converted, else they are silent.
+        if crate::converter::available() && sound_needs_aac(&want, self.hub.get(&main).and_then(|s| s.info_now()).as_deref()) {
+            want.audio = vec![crate::convert::AudioCodec::Aac];
+        }
         let Some((w, h, kbps)) = super::recorder::selected_video(selected).filter(|_| crate::converter::available()) else { return (main, want) };
         let fit = fit_height(w, h, self.hub.get(&main).and_then(|s| s.size()));
         want.video = vec![crate::convert::VideoCodec::H264];
@@ -1601,9 +1605,42 @@ pub async fn follow_motion(cam: Arc<Camera>, motion: Arc<Motion>) {
     }
 }
 
+/// Whether a classic HKSV recording of this stream has to ask for AAC: it has sound, none of it AAC, and the
+/// client did not already choose its sound.
+fn sound_needs_aac(want: &crate::convert::Want, info: Option<&crate::hub::StreamInfo>) -> bool {
+    use crate::hub::Codec;
+    let Some(info) = info else { return false };
+    let mut audio = info.tracks.iter().filter(|t| !t.is_video()).peekable();
+    !want.no_audio && want.audio.is_empty() && audio.peek().is_some() && audio.all(|t| t.codec != Codec::Aac)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recordings_ask_for_aac_only_when_the_sound_is_something_else() {
+        use crate::convert::{AudioCodec, Want};
+        use crate::hub::{Codec, StreamInfo, Track};
+        let t = |media: &str, codec: Codec, rtpmap: &str| Track {
+            media: media.into(),
+            codec,
+            payload_type: 96,
+            clock_rate: 16000,
+            rtpmap: Some(rtpmap.into()),
+            fmtp: None,
+        };
+        let video = t("video", Codec::H264, "H264/90000");
+        let l16 = StreamInfo { tracks: vec![video.clone(), t("audio", Codec::Passthrough, "L16/16000/1")] };
+        let aac = StreamInfo { tracks: vec![video.clone(), t("audio", Codec::Aac, "mpeg4-generic/16000/1")] };
+        let silent = StreamInfo { tracks: vec![video] };
+        assert!(sound_needs_aac(&Want::default(), Some(&l16)), "garage-cam: L16 gets converted");
+        assert!(!sound_needs_aac(&Want::default(), Some(&aac)), "AAC cameras stay as they are");
+        assert!(!sound_needs_aac(&Want::default(), Some(&silent)), "no sound, nothing to convert");
+        assert!(!sound_needs_aac(&Want::default(), None), "not running yet: as it is");
+        assert!(!sound_needs_aac(&Want { no_audio: true, ..Default::default() }, Some(&l16)));
+        assert!(!sound_needs_aac(&Want { audio: vec![AudioCodec::Opus], ..Default::default() }, Some(&l16)));
+    }
 
     #[test]
     fn live_view_size_fits_the_asked_box_at_the_camera_shape() {
