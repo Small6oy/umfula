@@ -4,6 +4,12 @@
 //! (TCP interleaved); a UDP request is answered with 461 so the client falls
 //! back to TCP.
 //!
+//! Talk: a client that asks for the ONVIF backchannel (DESCRIBE with
+//! `Require: www.onvif.org/ver20/backchannel`) gets the camera's own
+//! backchannel track (the codecs the camera lists, `sendonly`) after the
+//! stream's tracks. RTP it sends on that track goes to the camera unchanged
+//! (`talk.rs`); the camera's backchannel opens on the first packet.
+//!
 //! The request flow follows xiu's `protocol/rtsp/src/session/server_session.rs`
 //! (https://github.com/harlanc/xiu, MIT) as a reference; the code is new.
 
@@ -69,8 +75,8 @@ impl Request {
 #[derive(Debug, PartialEq, Eq)]
 enum Message {
     Request(Request),
-    /// Interleaved data from the client (RTCP receiver reports); ignored.
-    Interleaved,
+    /// Interleaved data from the client: receiver reports (ignored), or talk on the backchannel track.
+    Interleaved { channel: u8, data: Vec<u8> },
 }
 
 /// Takes one complete message off the front of `buf`, if there is one.
@@ -90,8 +96,10 @@ fn parse_message(buf: &mut BytesMut) -> anyhow::Result<Option<Message>> {
         if buf.len() < len {
             return Ok(None);
         }
+        let channel = buf[1];
+        let data = buf[4..len].to_vec();
         buf.advance(len);
-        return Ok(Some(Message::Interleaved));
+        return Ok(Some(Message::Interleaved { channel, data }));
     }
     let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         if buf.len() > MAX_REQUEST {
@@ -182,6 +190,26 @@ fn parse_interleaved(transport: &str, default: (u8, u8)) -> Option<(u8, u8)> {
     None
 }
 
+/// The backchannel track a client was offered, and once set up, its channel and talker.
+struct Backchannel {
+    /// Its track number: after the stream's own tracks.
+    track: usize,
+    source: String,
+    channel: Option<u8>,
+    talker: Option<crate::talk::Talker>,
+}
+
+/// The SDP lines of the backchannel track.
+fn backchannel_sdp(track: usize, codecs: &[(u8, String)]) -> String {
+    let pts: Vec<String> = codecs.iter().map(|(pt, _)| pt.to_string()).collect();
+    let mut m = format!("m=audio 0 RTP/AVP {}\r\na=control:trackID={track}\r\n", pts.join(" "));
+    for (pt, rtpmap) in codecs {
+        m.push_str(&format!("a=rtpmap:{pt} {rtpmap}\r\n"));
+    }
+    m.push_str("a=sendonly\r\n");
+    m
+}
+
 struct TrackOut {
     rtp_channel: u8,
     rtcp_channel: u8,
@@ -204,6 +232,7 @@ struct Conn {
     /// Cached frames since the last key frame, sent right after the PLAY reply.
     backlog: Vec<Arc<Item>>,
     out: Vec<u8>,
+    backchannel: Option<Backchannel>,
 }
 
 enum Flow {
@@ -233,6 +262,7 @@ impl Conn {
             need_key: true,
             backlog: Vec::new(),
             out: Vec::with_capacity(64 * 1024),
+            backchannel: None,
         }
     }
 
@@ -241,10 +271,13 @@ impl Conn {
         let mut buf = BytesMut::with_capacity(4096);
         loop {
             while let Some(msg) = parse_message(&mut buf)? {
-                if let Message::Request(req) = msg
-                    && let Flow::Close = self.handle(&req, &mut wr).await?
-                {
-                    return Ok(());
+                match msg {
+                    Message::Request(req) => {
+                        if let Flow::Close = self.handle(&req, &mut wr).await? {
+                            return Ok(());
+                        }
+                    }
+                    Message::Interleaved { channel, data } => self.talk(channel, data),
                 }
             }
             for item in std::mem::take(&mut self.backlog) {
@@ -289,6 +322,27 @@ impl Conn {
                 Event::Kicked => bail!("client settings changed on the page"),
             }
         }
+    }
+
+    /// A packet on the backchannel track goes to the camera (its talker starts on the first one).
+    fn talk(&mut self, channel: u8, data: Vec<u8>) {
+        let Some(bc) = self.backchannel.as_mut() else { return };
+        if bc.channel != Some(channel) {
+            return;
+        }
+        let stream = self.asked.clone().unwrap_or_default();
+        let peer = self.peer;
+        let talker = bc
+            .talker
+            .get_or_insert_with(|| crate::talk::Talker::start_raw(bc.source.clone(), format!("RTSP {peer}"), stream));
+        talker.send(0, data);
+    }
+
+    /// The camera behind a stream (a converted stream: its base), when its source is RTSP.
+    fn camera_source(&self, name: &str) -> Option<String> {
+        let base = crate::convert::split_derived(name).map(|(b, _)| b.to_string()).unwrap_or_else(|| name.to_string());
+        let s = self.hub.streams().into_iter().find(|s| s.name == base)?;
+        s.cfg.source.starts_with("rtsp://").then(|| s.cfg.source.clone())
     }
 
     fn has_video(&self) -> bool {
@@ -417,6 +471,24 @@ impl Conn {
                 Ok(()) => {
                     let info = self.info.as_ref().expect("attached");
                     body = sdp::build(&name, info);
+                    let wants_talk = req.header("Require").is_some_and(|r| r.contains("www.onvif.org/ver20/backchannel"));
+                    if wants_talk && self.backchannel.is_none() {
+                        let tracks = info.tracks.len();
+                        // Without a backchannel at the camera the client gets the stream alone, as if it had not asked.
+                        if let Some(source) = self.camera_source(&name) {
+                            match crate::talk::probe(&source).await {
+                                Ok(codecs) => {
+                                    if !body.ends_with("\r\n") {
+                                        body.push_str("\r\n");
+                                    }
+                                    body.push_str(&backchannel_sdp(tracks, &codecs));
+                                    info!(peer = %self.peer, stream = %name, "backchannel offered: {}", codecs.iter().map(|c| c.1.as_str()).collect::<Vec<_>>().join(", "));
+                                    self.backchannel = Some(Backchannel { track: tracks, source, channel: None, talker: None });
+                                }
+                                Err(e) => debug!(peer = %self.peer, stream = %name, "no backchannel: {e:#}"),
+                            }
+                        }
+                    }
                     let base = req.url.split(['?', '#']).next().unwrap_or(&req.url);
                     extra.push(("Content-Base", format!("{}/", base.trim_end_matches('/'))));
                     extra.push(("Content-Type", "application/sdp".into()));
@@ -424,6 +496,21 @@ impl Conn {
                 }
                 Err(e) => status = e,
             },
+            "SETUP" if track.is_some() && self.backchannel.as_ref().is_some_and(|b| Some(b.track) == track) => {
+                let t = track.unwrap_or(0);
+                let default = ((t * 2) as u8, (t * 2 + 1) as u8);
+                status = match req.header("Transport").and_then(|tr| parse_interleaved(tr, default)) {
+                    Some((rtp, rtcp)) => {
+                        if let Some(bc) = self.backchannel.as_mut() {
+                            bc.channel = Some(rtp);
+                        }
+                        extra.push(("Transport", format!("RTP/AVP/TCP;unicast;interleaved={rtp}-{rtcp}")));
+                        extra.push(("Session", format!("{};timeout=60", self.session_id)));
+                        (200, "OK")
+                    }
+                    None => (461, "Unsupported Transport"),
+                };
+            }
             "SETUP" => {
                 status = match self.setup(&name, track, req).await {
                     Ok(transport) => {
@@ -435,7 +522,8 @@ impl Conn {
                 }
             }
             "PLAY" => {
-                if self.tracks.iter().any(Option::is_some) {
+                let talk_only = self.backchannel.as_ref().is_some_and(|b| b.channel.is_some());
+                if self.tracks.iter().any(Option::is_some) || talk_only {
                     self.playing = true;
                     self.need_key = self.has_video();
                     if let Some(sub) = &self.sub {
@@ -580,11 +668,18 @@ SET_PARAMETER rtsp://h/front RTSP/1.0\r\ncseq: 2\r\nContent-Length: 3\r\n\r\nxyz
         let Message::Request(r) = &got[0] else { panic!() };
         assert_eq!(r.method, "OPTIONS");
         assert_eq!(r.header("cseq"), Some("1"));
-        assert_eq!(got[1], Message::Interleaved);
+        assert_eq!(got[1], Message::Interleaved { channel: 1, data: b"ab".to_vec() });
         let Message::Request(r) = &got[2] else { panic!() };
         assert_eq!(r.method, "SET_PARAMETER");
         assert_eq!(r.header("CSeq"), Some("2"));
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn backchannel_track_in_sdp() {
+        let m = backchannel_sdp(2, &[(0, "PCMU/8000".into()), (112, "opus/48000/2".into())]);
+        assert_eq!(m, "m=audio 0 RTP/AVP 0 112\r\na=control:trackID=2\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:112 opus/48000/2\r\na=sendonly\r\n");
+        assert_eq!(parse_target("rtsp://h:8594/garage-cam/trackID=2"), ("garage-cam".to_string(), Some(2)));
     }
 
     #[test]
