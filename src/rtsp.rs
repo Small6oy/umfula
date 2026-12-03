@@ -592,4 +592,21 @@ SET_PARAMETER rtsp://h/front RTSP/1.0\r\ncseq: 2\r\nContent-Length: 3\r\n\r\nxyz
         let mut buf = BytesMut::from(&b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"[..]);
         assert!(parse_message(&mut buf).is_err());
     }
+
+    /// Client requests never panic the parser, however mangled.
+    #[test]
+    fn mangled_requests_never_panic() {
+        let mut m = crate::mangle::Mangler::new(0x857);
+        let req = b"SETUP rtsp://h:8594/front/trackID=1?client=1a2b RTSP/1.0\r\nCSeq: 3\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\nContent-Length: 2\r\n\r\nab$\x01\x00\x02xy";
+        for _ in 0..20_000 {
+            let mut buf = BytesMut::from(&m.bytes(req)[..]);
+            while let Ok(Some(msg)) = parse_message(&mut buf) {
+                if let Message::Request(r) = msg {
+                    let _ = parse_target(&r.url);
+                    let _ = parse_client_tag(&r.url);
+                    let _ = r.header("Transport").map(|t| parse_interleaved(t, (0, 1)));
+                }
+            }
+        }
+    }
 }
