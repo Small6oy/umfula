@@ -181,6 +181,8 @@ struct Pipeline<'a> {
     in_codec: Codec,
     out_codec: Codec,
     kbps: u32,
+    /// The frame rate the encoder was opened with.
+    fps: u32,
     max_height: Option<u32>,
     decoder: Decoder,
     signal: VideoSignal,
@@ -225,6 +227,7 @@ pub fn run(device: &str, t: &TrackSpec, rx: Receiver<Frame>, out: &Out) {
         in_codec,
         out_codec,
         kbps,
+        fps: 25,
         max_height: t.output.max_height,
         decoder,
         signal: VideoSignal::default(),
@@ -240,6 +243,12 @@ pub fn run(device: &str, t: &TrackSpec, rx: Receiver<Frame>, out: &Out) {
     let mut started = false;
     let mut have_signal = false;
     for f in rx.iter() {
+        if f.control {
+            if let Ok(b) = <[u8; 4]>::try_from(&f.data[..]) {
+                p.set_kbps(u32::from_le_bytes(b));
+            }
+            continue;
+        }
         if !started {
             if !f.key {
                 continue; // wait for the first key frame
@@ -392,7 +401,37 @@ impl Pipeline<'_> {
         self.encode(pts, key, dst)
     }
 
+    /// A new bitrate while running: the encoder takes it from the next picture (VBR, peak 1.5x).
+    fn set_kbps(&mut self, kbps: u32) {
+        if kbps == 0 || kbps == self.kbps {
+            return;
+        }
+        let from = self.kbps;
+        self.kbps = kbps;
+        let res = match self.encoder.as_mut() {
+            // Not open yet: it opens at the new rate.
+            None => Ok(()),
+            Some(Encoder::H264(enc, _)) => enc
+                .tune(Tunings {
+                    rate_control: RateControl::VariableBitrate { target: kbps as u64 * 1000, max: kbps as u64 * 1500 },
+                    framerate: self.fps,
+                    min_quality: 10,
+                    max_quality: 51,
+                })
+                .map_err(|e| anyhow::anyhow!("{e:?}")),
+            Some(Encoder::H265(enc)) => {
+                enc.set_kbps(kbps);
+                Ok(())
+            }
+        };
+        match res {
+            Ok(()) => self.out.note(&format!("video track {}: bitrate {from} -> {kbps} kbit/s", self.id)),
+            Err(e) => self.out.note(&format!("video track {}: bitrate change to {kbps} kbit/s refused: {e:#}", self.id)),
+        }
+    }
+
     fn open_encoder(&mut self, fps: u32) -> anyhow::Result<()> {
+        self.fps = fps;
         let (tw, th, cw, ch) = self.size.unwrap();
         self.encoder = Some(match self.out_codec {
             Codec::H264 => {

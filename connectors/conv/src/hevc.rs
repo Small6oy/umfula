@@ -313,6 +313,12 @@ impl Encoder {
 
     /// Encodes one picture (an NV12 surface of the coded size). Returns the access unit, Annex-B,
     /// with VPS, SPS and PPS in front of every IDR.
+    /// A new bitrate, used from the next picture (rate-control parameters go with every picture).
+    pub fn set_kbps(&mut self, kbps: u32) {
+        self.bitrate = kbps.saturating_mul(1000);
+        self.max_bitrate = self.bitrate.saturating_add(self.bitrate / 2);
+    }
+
     pub fn encode(&mut self, input: Rc<Surface<()>>, idr: bool) -> anyhow::Result<Vec<u8>> {
         let idr = idr || !self.started;
         self.started = true;

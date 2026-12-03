@@ -154,6 +154,16 @@ pub fn selected_lengths(selected: &[u8]) -> (u32, u32) {
     (if prebuffer == 0 { 4000 } else { prebuffer.min(8000) }, if fragment == 0 { 4000 } else { fragment.clamp(1000, 10_000) })
 }
 
+/// The video Home selected for recordings: width, height and bitrate (kbit/s).
+pub fn selected_video(selected: &[u8]) -> Option<(u16, u16, u32)> {
+    let top = tlv::parse(selected)?;
+    let video = tlv::parse(tlv::get(&top, 2)?)?;
+    let params = tlv::get(&video, 2).and_then(tlv::parse).unwrap_or_default();
+    let attrs = tlv::parse(tlv::get(&video, 3)?)?;
+    let (w, h) = (tlv::get_uint(&attrs, 1)? as u16, tlv::get_uint(&attrs, 2)? as u16);
+    Some((w, h, tlv::get_uint(&params, 3).unwrap_or(0) as u32))
+}
+
 /// AAC audio described by the SDP (mpeg4-generic with a config).
 fn aac(t: &Track) -> Option<fmp4::Audio> {
     if t.is_video() || t.codec != Codec::Aac {
@@ -284,7 +294,10 @@ async fn reader(rec: Arc<Recorder>) {
             let Some(cam) = rec.camera.upgrade() else { return };
             let r = cam.recording();
             let wanted = r.active && cam.homekit_active() && (cam.motion_now().is_some() || rec.busy());
-            wanted.then(|| (cam.hub().clone(), cam.client().stream.clone(), cam.recording_want(), selected_lengths(&r.selected).0))
+            wanted.then(|| {
+                let (stream, want) = cam.recording_target(&r.selected);
+                (cam.hub().clone(), stream, want, selected_lengths(&r.selected).0)
+            })
         };
         let Some((hub, stream, want, prebuffer_ms)) = plan else {
             {
@@ -331,7 +344,7 @@ async fn reader(rec: Arc<Recorder>) {
             q.audio_config = audio.as_ref().map(|(_, a)| fmp4::Audio { rate: a.rate, channels: a.channels, config: a.config.clone() });
             q.prebuffer_ms = prebuffer_ms;
         }
-        info!(client = %rec.label, "HomeKit recording: keeping the last {prebuffer_ms} ms of {stream}{}", if audio.is_some() { " with sound" } else { "" });
+        info!(client = %rec.label, "HomeKit recording: keeping the last {prebuffer_ms} ms of {}{}", sub.stream.name, if audio.is_some() { " with sound" } else { "" });
         let mut vclock = Clock::new(VIDEO_RATE);
         let mut aclock = Clock::new(audio.as_ref().map(|(_, a)| a.rate).unwrap_or(AUDIO_RATE));
         let mut backlog: Vec<Arc<Item>> = sub.start_live();
@@ -350,9 +363,10 @@ async fn reader(rec: Arc<Recorder>) {
                     },
                     _ = rec.wake.notified() => {
                         // Re-check whether the stream is still wanted.
+                        // A new selected configuration (another size or bitrate) starts over on the new stream.
                         let still = rec.camera.upgrade().is_some_and(|cam| {
                             let r = cam.recording();
-                            r.active && cam.homekit_active() && (cam.motion_now().is_some() || rec.busy())
+                            r.active && cam.homekit_active() && (cam.motion_now().is_some() || rec.busy()) && cam.recording_target(&r.selected) == (stream.clone(), want.clone())
                         });
                         if still { continue } else { break }
                     }
@@ -670,6 +684,21 @@ mod tests {
         q.trim();
         assert!(q.bytes <= IDLE_MAX_BYTES);
         assert!(q.video.front().unwrap().key);
+    }
+
+    #[test]
+    fn selected_video_is_read() {
+        // As HAP-NodeJS writes it: video config = codec, parameters (profile, level, bitrate, I-frame interval), attributes.
+        let mut params = tlv::Writer::new();
+        params.u8(1, 1).u8(2, 2).u32(3, 2000).u32(4, 4000);
+        let mut attrs = tlv::Writer::new();
+        attrs.u16(1, 1920).u16(2, 1080).u8(3, 30);
+        let mut video = tlv::Writer::new();
+        video.u8(1, 0).put(2, &params.0).put(3, &attrs.0);
+        let mut top = tlv::Writer::new();
+        top.put(2, &video.0);
+        assert_eq!(selected_video(&top.0), Some((1920, 1080, 2000)));
+        assert_eq!(selected_video(&[]), None);
     }
 
     #[test]

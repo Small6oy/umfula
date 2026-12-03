@@ -179,10 +179,26 @@ async fn handle(
     let Some(rest) = first.strip_prefix("OPEN ").map(str::trim) else {
         return send(&mut wr, END, 0, 0, b"expected OPEN").await;
     };
-    let (name, audio, opus) = match rest.rsplit_once(' ') {
-        Some((n, "audio")) => (n.trim(), true, false),
-        Some((n, "opus")) => (n.trim(), true, true),
-        _ => (rest, false, false),
+    // `OPEN <stream> [audio|opus] [as=<spec>]`: `as` asks for a form (size, bitrate, `abr`), as the
+    // connector's controller allocated it; taken where this build can convert.
+    let (mut name, mut audio, mut opus, mut asked) = (rest, false, false, None);
+    while let Some((n, last)) = name.rsplit_once(' ') {
+        match last {
+            "audio" => audio = true,
+            "opus" => (audio, opus) = (true, true),
+            s if s.starts_with("as=") => asked = Some(&s[3..]),
+            _ => break,
+        }
+        name = n.trim();
+    }
+    let shaped;
+    let want = match asked.map(crate::convert::Want::parse) {
+        Some(Ok(a)) if crate::converter::available() => {
+            shaped = crate::convert::Want::merge(&a, want);
+            &shaped
+        }
+        Some(Err(e)) => return send(&mut wr, END, 0, 0, format!("bad form: {e}").as_bytes()).await,
+        _ => want,
     };
     if !allowed.iter().any(|a| a == name) {
         return send(&mut wr, END, 0, 0, b"stream not allowed for this client").await;
@@ -256,6 +272,9 @@ async fn handle(
                     let Some(s) = sub.as_mut() else {
                         return send(&mut wr, END, 0, 0, b"stream removed").await;
                     };
+                    if want.adaptive {
+                        s.client.want_kbps.store(want.max_kbps.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+                    }
                     if opus {
                         let found = s.wait_info(Duration::from_secs(12)).await.and_then(|i| i.tracks.iter().position(is_opus));
                         let Some(i) = found else {

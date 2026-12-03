@@ -2,6 +2,8 @@
 //!
 //! stdin: one JSON line (device and the tracks to convert), then frames
 //!   `[u8 id][u8 flags][u64 pts][u32 len][data]` (little-endian; flags bit 0 = key frame).
+//!   Flags bit 1 = control, not a frame: `data` = the video track's new bitrate in kbit/s (u32);
+//!   the running encoder takes it from its next picture.
 //! stdout: `[u8 type]` then
 //!   1 packet  `[u8 id][u8 flags][u64 pts][u32 len][data]`
 //!   2 config  `[u8 id][u32 len][data]` (AAC AudioSpecificConfig, before that track's first packet)
@@ -63,6 +65,8 @@ pub struct Frame {
     pub key: bool,
     pub pts: u64,
     pub data: Vec<u8>,
+    /// A control message (new bitrate), not a picture.
+    pub control: bool,
 }
 
 /// The shared stdout. Every message is written whole and flushed.
@@ -132,10 +136,12 @@ fn main() {
     };
 
     let mut senders: Vec<Option<SyncSender<Frame>>> = vec![None; 256];
+    let mut is_video = [false; 256];
     let mut workers = Vec::new();
     for t in header.tracks {
         let (tx, rx) = sync_channel::<Frame>(256);
         senders[t.id as usize] = Some(tx);
+        is_video[t.id as usize] = t.kind == "video";
         let out = out.clone();
         let device = header.device.clone();
         let name = format!("{}-{}", t.kind, t.id);
@@ -154,6 +160,7 @@ fn main() {
         }
         let id = head[0];
         let key = head[1] & 1 != 0;
+        let control = head[1] & 2 != 0;
         let pts = u64::from_le_bytes(head[2..10].try_into().unwrap());
         let len = u32::from_le_bytes(head[10..14].try_into().unwrap()) as usize;
         if len > 64 << 20 {
@@ -163,9 +170,12 @@ fn main() {
         if input.read_exact(&mut data).is_err() {
             break;
         }
+        if control && !is_video[id as usize] {
+            continue;
+        }
         if let Some(tx) = &senders[id as usize] {
             // A worker that ended has reported why; drop its frames.
-            let _ = tx.send(Frame { key, pts, data });
+            let _ = tx.send(Frame { key, pts, data, control });
         }
     }
     drop(senders);

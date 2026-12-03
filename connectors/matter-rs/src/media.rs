@@ -20,24 +20,105 @@ pub struct Media {
     pub stream: String,
     /// The camera's smaller stream, for small views, and its size.
     pub sub: Option<(String, (u16, u16))>,
+    /// The main stream's size, when known.
+    pub main_size: Option<(u16, u16)>,
+    /// The form asked of umfula (`OPEN <stream> as=<spec>`, e.g. `h264.720p.2000k.abr`): the
+    /// size and bitrate the controller allocated. None: the stream as the camera sends it.
+    pub spec: Option<String>,
+    /// The allocated video bitrate in kbit/s (0: none).
+    pub kbps: u32,
 }
 
-/// The largest size the controller allocated last (live view asks just before it starts).
-pub static WANTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// What a controller allocated (VideoStreamAllocate): the largest picture and bitrate it takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ask {
+    pub width: u16,
+    pub height: u16,
+    pub kbps: u32,
+}
+
+/// The last allocation for live view, and for recording (stream usage), so neither overrides the other.
+pub static LIVE_ASK: std::sync::Mutex<Option<Ask>> = std::sync::Mutex::new(None);
+pub static REC_ASK: std::sync::Mutex<Option<Ask>> = std::sync::Mutex::new(None);
+
+/// The picture height that fits `ask` at the source's shape (16:9 when not known), even, at least 120.
+fn fit_height(ask: Ask, source: Option<(u16, u16)>) -> u32 {
+    let (sw, sh) = source.map(|(w, h)| (w as u32, h as u32)).unwrap_or((16, 9));
+    let (w, h) = (ask.width.max(1) as u32, ask.height.max(1) as u32);
+    (h.min(w * sh / sw.max(1)) & !1).max(120)
+}
 
 impl Media {
-    /// The stream to send: the camera's smaller stream only when the controller allocated no more than its
-    /// size, else the main stream. Controllers allocate a cap (matter.js asks for 1280x720) and show what
-    /// comes; Home Assistant had the main stream before 0.18.0 and keeps it.
+    /// Live view: what the controller allocated, made by umfula from the smaller stream when that is
+    /// big enough, else from the main one; H.264 at the allocated size and bitrate (`abr`). Without an
+    /// allocation: the main stream as it is.
     pub fn for_view(&self) -> Media {
-        let wanted = WANTED.load(std::sync::atomic::Ordering::Relaxed);
-        let (w, h) = ((wanted >> 16) as u16, wanted as u16);
-        match &self.sub {
-            Some((name, (sw, sh))) if wanted != 0 && w <= *sw && h <= *sh => {
-                Media { stream: name.clone(), sub: None, ..self.clone() }
-            }
-            _ => self.clone(),
+        self.shaped(*LIVE_ASK.lock().unwrap(), true)
+    }
+
+    /// Recording (push transport): the recording allocation's size and bitrate, from the main stream,
+    /// left as it is when it already fits.
+    pub fn for_recording(&self) -> Media {
+        self.shaped(*REC_ASK.lock().unwrap(), false)
+    }
+
+    fn shaped(&self, ask: Option<Ask>, live: bool) -> Media {
+        let Some(ask) = ask.filter(|a| a.width > 0 && a.height > 0) else { return self.clone() };
+        let fit = fit_height(ask, self.main_size);
+        let base = match &self.sub {
+            Some((name, (_, sh))) if live && *sh as u32 >= fit => name.clone(),
+            _ => self.stream.clone(),
+        };
+        let mut spec = format!("h264.{fit}p");
+        if ask.kbps > 0 {
+            spec.push_str(&format!(".{}k", ask.kbps.clamp(64, 100_000)));
         }
+        if live {
+            spec.push_str(".abr");
+        }
+        Media { stream: base, sub: None, spec: Some(spec), kbps: ask.kbps, ..self.clone() }
+    }
+
+    /// The OPEN line for this media (video, or with `opus` the sound, which takes no form).
+    fn open_line(&self, opus: bool) -> String {
+        match (&self.spec, opus) {
+            (_, true) => format!("OPEN {} opus\n", self.stream),
+            (Some(spec), false) => format!("OPEN {} as={spec}\n", self.stream),
+            (None, false) => format!("OPEN {}\n", self.stream),
+        }
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    fn media() -> Media {
+        Media {
+            socket: "/x".into(),
+            stream: "cam".into(),
+            sub: Some(("cam_sub".into(), (640, 360))),
+            main_size: Some((2560, 1440)),
+            spec: None,
+            kbps: 0,
+        }
+    }
+
+    #[test]
+    fn allocations_shape_the_stream() {
+        let m = media();
+        assert!(m.shaped(None, true).spec.is_none(), "no allocation: as it is");
+        // matter.js / Home Assistant: a 1280x720 cap.
+        let v = m.shaped(Some(Ask { width: 1280, height: 720, kbps: 2000 }), true);
+        assert_eq!((v.stream.as_str(), v.spec.as_deref()), ("cam", Some("h264.720p.2000k.abr")));
+        assert_eq!(v.open_line(false), "OPEN cam as=h264.720p.2000k.abr\n");
+        assert_eq!(v.open_line(true), "OPEN cam opus\n");
+        // Small: from the smaller stream.
+        let v = m.shaped(Some(Ask { width: 640, height: 480, kbps: 0 }), true);
+        assert_eq!((v.stream.as_str(), v.spec.as_deref()), ("cam_sub", Some("h264.360p.abr")));
+        // Recording: main, capped, not adaptive.
+        let r = m.shaped(Some(Ask { width: 1920, height: 1080, kbps: 3000 }), false);
+        assert_eq!((r.stream.as_str(), r.spec.as_deref()), ("cam", Some("h264.1080p.3000k")));
     }
 }
 
@@ -68,7 +149,8 @@ impl Media {
         let rings = std::env::var("UMFULA_RINGS").ok()?;
         let stream = rings.split(',').find_map(|r| r.strip_prefix("main="))?.to_string();
         let sub_name = rings.split(',').find_map(|r| r.strip_prefix("sub=")).map(str::to_string);
-        let mut me = Self { socket, stream, sub: None };
+        let mut me = Self { socket, stream, sub: None, main_size: None, spec: None, kbps: 0 };
+        me.main_size = me.info().ok().as_deref().and_then(size);
         if let Some(name) = sub_name {
             let probe = Media { stream: name.clone(), sub: None, ..me.clone() };
             if let Some(size) = probe.info().ok().as_deref().and_then(size) {
@@ -78,10 +160,10 @@ impl Media {
         Some(me)
     }
 
-    /// The stream's description (`codec=h264 width=W height=H`); does not start the stream.
+    /// The stream's description (`codec=h264 width=W height=H`, of the asked form); does not start the stream.
     pub fn info(&self) -> std::io::Result<String> {
         let mut s = UnixStream::connect(&self.socket)?;
-        s.write_all(format!("OPEN {}\n", self.stream).as_bytes())?;
+        s.write_all(self.open_line(false).as_bytes())?;
         match read_msg(&mut s)? {
             (INFO, _, _, body) => Ok(String::from_utf8_lossy(&body).trim().to_string()),
             (_, _, _, body) => Err(std::io::Error::other(String::from_utf8_lossy(&body).to_string())),
@@ -101,7 +183,7 @@ impl Media {
 
     fn pump(&self, tx: &async_channel::Sender<Frame>, opus: bool) -> std::io::Result<()> {
         let mut s = UnixStream::connect(&self.socket)?;
-        s.write_all(format!("OPEN {}{}\n", self.stream, if opus { " opus" } else { "" }).as_bytes())?;
+        s.write_all(self.open_line(opus).as_bytes())?;
         let (kind, _, _, body) = read_msg(&mut s)?;
         if kind != INFO {
             return Err(std::io::Error::other(String::from_utf8_lossy(&body).to_string()));

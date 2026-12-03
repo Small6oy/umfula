@@ -133,11 +133,13 @@ struct Str0mCamHooks {
 impl CameraAvStreamHooks for Str0mCamHooks {
     async fn allocate_video(&self, stream: &VideoStream) -> Result<(), CamAvError> {
         info!(
-            "cam-av: allocate video #{} {}x{}@{}fps",
-            stream.video_stream_id, stream.max_width, stream.max_height, stream.max_frame_rate
+            "cam-av: allocate video #{} {:?} {}x{}@{}fps, {}-{} bit/s",
+            stream.video_stream_id, stream.stream_usage, stream.max_width, stream.max_height, stream.max_frame_rate, stream.min_bit_rate, stream.max_bit_rate
         );
-        // remembered to pick the camera's stream when the view starts.
-        media::WANTED.store((stream.max_width as u32) << 16 | stream.max_height as u32, std::sync::atomic::Ordering::Relaxed);
+        // Remembered per use, to shape the stream when the view or a recording starts.
+        let ask = media::Ask { width: stream.max_width, height: stream.max_height, kbps: stream.max_bit_rate / 1000 };
+        let slot = if stream.stream_usage == StreamUsageEnum::Recording { &media::REC_ASK } else { &media::LIVE_ASK };
+        *slot.lock().unwrap() = Some(ask);
         Ok(())
     }
 
@@ -337,10 +339,10 @@ async fn session_loop(session: NewSession) {
         outbound_tx,
         media,
     } = session;
-    // the smaller stream when the view the controller allocated fits it.
+    // What the controller allocated: size and bitrate (made by umfula's converter).
     let media = media.map(|m| m.for_view());
     if let Some(m) = &media {
-        info!("umfula-matter[{id}]: view from {}", m.stream);
+        info!("umfula-matter[{id}]: view from {} as {}", m.stream, m.spec.as_deref().unwrap_or("the camera sends it"));
     }
     // live frames, started once the video track is negotiated and connected.
     let mut live: Option<async_channel::Receiver<media::Frame>> = None;

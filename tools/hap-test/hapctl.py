@@ -402,8 +402,12 @@ async def stream(p, svc, width, height, kbps, secs, my_ip):
                            "-an", "-map", "0:v", "-f", "null", "-", "-map", "0:v", "-vf", "fps=1", "-update", "1", "-q:v", "4", "-y", "/work/state/last.jpg"],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     await asyncio.sleep(0.7)
-    video = tlv((1, 0), (2, tlv((1, 1), (2, 2), (3, 0))), (3, tlv((1, struct.pack("<H", width)), (2, struct.pack("<H", height)), (3, 30))),
-                (4, tlv((1, 99), (2, os.urandom(4)), (3, struct.pack("<H", kbps)), (4, struct.pack("<f", 0.5)), (5, struct.pack("<H", 1378)))))
+    ssrc4 = os.urandom(4)
+    vtlv = lambda w, h, k: tlv((1, 0), (2, tlv((1, 1), (2, 2), (3, 0))), (3, tlv((1, struct.pack("<H", w)), (2, struct.pack("<H", h)), (3, 30))),
+                               (4, tlv((1, 99), (2, ssrc4), (3, struct.pack("<H", k)), (4, struct.pack("<f", 0.5)), (5, struct.pack("<H", 1378)))))
+    video = vtlv(width, height, kbps)
+    # HAPCTL_RECONF="6:640:360:132,14:1280:720:299": Reconfigure at 6 s to 640x360 at 132 kbit/s, and so on (as Home does).
+    reconf = sorted((float(t), int(w), int(h), int(k)) for t, w, h, k in (x.split(":") for x in os.environ.get("HAPCTL_RECONF", "").split(",") if x))
     audio = tlv((1, 3), (2, tlv((1, 1), (2, 0), (3, 1), (4, 20))), (3, tlv((1, 110), (2, os.urandom(4)), (3, struct.pack("<H", 24)), (4, struct.pack("<f", 5.0)), (6, 13))), (4, 0))
     loop = asyncio.get_event_loop()
     t0 = loop.time()
@@ -444,6 +448,10 @@ async def stream(p, svc, width, height, kbps, secs, my_ip):
             arx.sendto(talk_srtp.protect(pkt), talk_to)
             talk_seq, talk_ts, talk_next, talk_sent = talk_seq + 1, talk_ts + 320, (talk_next or loop.time() - t0) + 0.02, talk_sent + 1
             idle = False
+        if reconf and loop.time() - t0 >= reconf[0][0]:
+            _, rw, rh, rk = reconf.pop(0)
+            r = await p.put_characteristics([(1, selected_iid, b64(tlv((1, tlv((1, sid), (2, 4))), (2, vtlv(rw, rh, rk)))))])
+            print(f"reconfigure at {loop.time() - t0:.1f} s: {rw}x{rh} at {rk} kbit/s:", r or "ok")
         if src and loop.time() - last_keepalive > 2:
             rx.sendto(bytes([0x80, 201, 0, 1, 0, 0, 0, 1]) + bytes(14), src)
             last_keepalive = loop.time()
@@ -500,6 +508,12 @@ async def stream(p, svc, width, height, kbps, secs, my_ip):
         stats["frames"] += pkt[1] >> 7
     h264.close()
     took = loop.time() - t0
+    # Received video per second (payload bytes, RTP only).
+    per_s = {}
+    for at, pkt in got_video:
+        if not 200 <= pkt[1] <= 204:
+            per_s[int(at)] = per_s.get(int(at), 0) + len(pkt) - 22
+    print("video kbit/s per second:", " ".join(f"{per_s.get(s, 0) * 8 // 1000}" for s in range(int(took) + 1)))
     print(f"received {stats['rtp']} RTP + {stats['rtcp']} RTCP packets from {src}, {stats['bytes'] * 8 / took / 1000:.0f} kbit/s, first after {stats['first'] or -1:.2f} s, "
           f"{stats['frames']} frames ({stats['key']} key), gaps {stats['lost']}, failed tags {stats['bad_tag']}, NAL types {sorted(stats['nal_types'])}")
     if au["rtp"]:
@@ -524,6 +538,14 @@ async def stream(p, svc, width, height, kbps, secs, my_ip):
     print("ffmpeg (its own SRTP):", m[0].strip() if m else "no stream found", "| frames decoded:", frames[-1] if frames else 0, "| complaints:", len(errs), [e[-60:] for e in errs[:2]])
     probe = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v", "-show_entries", "stream=codec_name,profile,width,height,nb_read_frames", "-of", "csv=p=0", "/work/state/last.h264"], capture_output=True, text=True)
     print("our decrypt -> ffprobe:", probe.stdout.strip(), "| decode errors:", len(probe.stderr.strip().splitlines()))
+    sizes = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "frame=width,height", "-of", "csv=p=0", "/work/state/last.h264"], capture_output=True, text=True).stdout.split()
+    runs = []
+    for s in sizes:
+        if runs and runs[-1][0] == s:
+            runs[-1][1] += 1
+        else:
+            runs.append([s, 1])
+    print("picture sizes in order (size x frames):", ", ".join(f"{s.replace(',', 'x')} x{n}" for s, n in runs))
     got = await p.get_characteristics([(1, status_iid)])
     print("streaming status while running:", base64.b64decode(got[(1, status_iid)]["value"]).hex())
     r = await p.put_characteristics([(1, selected_iid, b64(tlv((1, tlv((1, sid), (2, 0))))))])
