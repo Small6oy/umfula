@@ -42,6 +42,10 @@ const SELECTED: u64 = 5;
 const SETUP_ENDPOINTS: u64 = 6;
 const ACTIVE: u64 = 7;
 const MIC_MUTE: u64 = 65;
+// Speaker: talk, through the camera's RTSP backchannel.
+const SPEAKER: u64 = 72;
+const SPEAKER_MUTE: u64 = 73;
+const SPEAKER_VOLUME: u64 = 74;
 // Motion sensor.
 const MOTION: u64 = 80;
 const MOTION_DETECTED: u64 = 81;
@@ -198,6 +202,9 @@ struct State {
     slots: [Slot; 2],
     /// Shared with the running live views.
     mic_muted: Arc<std::sync::atomic::AtomicBool>,
+    speaker_muted: Arc<std::sync::atomic::AtomicBool>,
+    /// Kept for Home; the camera's own speaker volume is set on the camera.
+    speaker_volume: u8,
     opmode: OpMode,
     recording: Recording,
     /// None: no motion source answers.
@@ -233,7 +240,7 @@ impl Camera {
             _ => Recording::default(),
         };
         let slot = || Slot { active: true, ..Default::default() };
-        let state = State { slots: [slot(), slot()], mic_muted: Arc::default(), opmode, recording, motion: None, classes: [false; CLASSES.len()] };
+        let state = State { slots: [slot(), slot()], mic_muted: Arc::default(), speaker_muted: Arc::default(), speaker_volume: 100, opmode, recording, motion: None, classes: [false; CLASSES.len()] };
         Arc::new_cyclic(|me: &std::sync::Weak<Camera>| {
             let data_stream = Some(super::hds::DataStreams::new(me.clone(), format!("HomeKit: {}", cfg.name)));
             let paired = std::sync::atomic::AtomicBool::new(store.is_paired());
@@ -500,6 +507,13 @@ impl Camera {
                         });
                     }
                 }
+                // Talk: to the camera the stream comes from, over its backchannel (asked for on the first packet).
+                let talk = self.hub.streams().into_iter().find(|s| s.name == stream).map(|s| super::stream::TalkParams {
+                    key: p.audio_key,
+                    salt: p.audio_salt,
+                    talker: crate::talk::Talker::start(s.cfg.source.clone(), format!("HomeKit: {}", self.cfg.name), stream.clone()),
+                    muted: st.speaker_muted.clone(),
+                });
                 info!(client = %self.cfg.name, "HomeKit: live view {i} start, {width}x{height}@{fps}, at most {max_kbps} kbit/s, payload type {payload_type}, MTU {mtu}: {stream}");
                 let params = Params {
                     stream,
@@ -515,6 +529,7 @@ impl Camera {
                     audio_sock: p.audio_sock,
                     audio,
                     muted: st.mic_muted.clone(),
+                    talk,
                 };
                 match Stream::start(self.hub.clone(), params) {
                     Ok(s) => {
@@ -604,6 +619,13 @@ impl Accessory for Camera {
             camera(CAMERA[0], true),
             camera(CAMERA[1], false),
             Service { iid: 64, ty: "112", primary: false, linked: vec![], characteristics: vec![C::new(MIC_MUTE, "11A", "bool", RW)] },
+            Service {
+                iid: SPEAKER,
+                ty: "113",
+                primary: false,
+                linked: vec![],
+                characteristics: vec![C::new(SPEAKER_MUTE, "11A", "bool", RW), C::new(SPEAKER_VOLUME, "119", "uint8", RW).range(0, 100, 1)],
+            },
             Self::motion_service(MOTION, "Motion"),
             Service {
                 iid: 96,
@@ -692,6 +714,8 @@ impl Accessory for Camera {
             HARDWARE => json!("1"),
             PROTOCOL_VERSION => json!("1.1.0"),
             MIC_MUTE => json!(st.mic_muted.load(std::sync::atomic::Ordering::Relaxed) as u8),
+            SPEAKER_MUTE => json!(st.speaker_muted.load(std::sync::atomic::Ordering::Relaxed) as u8),
+            SPEAKER_VOLUME => json!(st.speaker_volume),
             MOTION_DETECTED => json!(st.motion.unwrap_or(false) as u8),
             MOTION_ACTIVE => json!(st.motion.is_some() as u8),
             83 | 84 => json!("Motion"),
@@ -743,6 +767,19 @@ impl Accessory for Camera {
             MIC_MUTE => {
                 let v = on()?;
                 if st.mic_muted.swap(v, std::sync::atomic::Ordering::Relaxed) != v {
+                    self.raise(iid, Some(ctx.session));
+                }
+            }
+            SPEAKER_MUTE => {
+                let v = on()?;
+                if st.speaker_muted.swap(v, std::sync::atomic::Ordering::Relaxed) != v {
+                    self.raise(iid, Some(ctx.session));
+                }
+            }
+            SPEAKER_VOLUME => {
+                let v = value.as_u64().filter(|v| *v <= 100).ok_or(status::INVALID_VALUE)? as u8;
+                if st.speaker_volume != v {
+                    st.speaker_volume = v;
                     self.raise(iid, Some(ctx.session));
                 }
             }

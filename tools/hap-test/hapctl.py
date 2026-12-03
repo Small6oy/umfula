@@ -11,7 +11,8 @@
   hapctl.py record <name> <seconds>  recording (HomeKit Secure Video): switch it on, open a data stream, ask for a
                                      recording, check what arrives with ffprobe, close
   hapctl.py stream <name> <service iid> <width> <height> <kbit/s> <seconds> [own ip]
-                                     live view: set up, start, let FFmpeg receive and decode the SRTP, end
+                                     live view: set up, start, let FFmpeg receive and decode the SRTP, end;
+                                     with HAPCTL_TALK=1 it also talks (Opus silence to the accessory)
 
 State is kept in /work/state so a pairing survives between runs.
 """
@@ -337,6 +338,21 @@ class SrtpCheck:
             iv[8 + i] ^= b
         return self.C(self.A.AES(self.k), self.M.CTR(bytes(iv))).decryptor().update(body[12:])
 
+    def protect(self, pkt):
+        """Sender side (talk): encrypt an RTP packet with a 12-byte header and append the tag."""
+        import struct
+        seq = struct.unpack(">H", pkt[2:4])[0]
+        if self.last is not None and seq < self.last and self.last - seq > 0x8000:
+            self.roc += 1
+        self.last = seq
+        iv = bytearray(self.s + b"\0\0")
+        for i in range(4):
+            iv[4 + i] ^= pkt[8 + i]
+        for i, b in enumerate(((self.roc << 16) | seq).to_bytes(6, "big")):
+            iv[8 + i] ^= b
+        body = pkt[:12] + self.C(self.A.AES(self.k), self.M.CTR(bytes(iv))).encryptor().update(pkt[12:])
+        return body + self.tag(self.a, body + struct.pack(">I", self.roc))
+
     def rtcp_ok(self, pkt):
         return self.tag(self.ca, pkt[:-10]) == pkt[-10:]
 
@@ -391,6 +407,12 @@ async def stream(p, svc, width, height, kbps, secs, my_ip):
     assert not r, f"Start: {r}"
     check = SrtpCheck(key, salt)
     acheck = SrtpCheck(akey, asalt)
+    # Talk (HAPCTL_TALK=1): Opus silence to the accessory's audio port, 20 ms per packet, with our audio key.
+    talk = os.environ.get("HAPCTL_TALK") == "1"
+    # To our own address (the accessory's port), so the packets come from the address we gave it: the
+    # accessory takes sound only from there, and the address it names may be a Docker bridge on this host.
+    talk_to = (my_ip, struct.unpack("<H", first(addr, 4) or b"\0\0")[0])
+    talk_srtp, talk_seq, talk_ts, talk_ssrc, talk_next, talk_sent = SrtpCheck(akey, asalt), 1000, 0, os.urandom(4), 0.0, 0
     au = dict(rtp=0, rtcp=0, bad_tag=0, steps={}, tocs={}, sizes=[], last_ts=None, first=None, pt=set())
     opus_out = []
     stats = dict(rtp=0, rtcp=0, bad_tag=0, bytes=0, first=None, lost=0, frames=0, key=0, nal_types=set())
@@ -413,6 +435,11 @@ async def stream(p, svc, width, height, kbps, secs, my_ip):
                 idle = False
         except BlockingIOError:
             pass
+        if talk and loop.time() - t0 >= talk_next and loop.time() - t0 > 1.0:
+            pkt = bytes([0x80, 110]) + struct.pack(">HI", talk_seq & 0xFFFF, talk_ts & 0xFFFFFFFF) + talk_ssrc + bytes([0xF8, 0xFF, 0xFE])
+            arx.sendto(talk_srtp.protect(pkt), talk_to)
+            talk_seq, talk_ts, talk_next, talk_sent = talk_seq + 1, talk_ts + 320, (talk_next or loop.time() - t0) + 0.02, talk_sent + 1
+            idle = False
         if src and loop.time() - last_keepalive > 2:
             rx.sendto(bytes([0x80, 201, 0, 1, 0, 0, 0, 1]) + bytes(14), src)
             last_keepalive = loop.time()
@@ -488,6 +515,8 @@ async def stream(p, svc, width, height, kbps, secs, my_ip):
     m = re.findall(r"Stream #0:0.*", text)
     frames = re.findall(r"frame=\s*(\d+)", text)
     errs = [l for l in text.splitlines() if re.search(r"error|corrupt|missed|invalid|concealing|auth", l, re.I)]
+    if talk:
+        print("talk: sent", talk_sent, "Opus packets to", talk_to)
     print("ffmpeg (its own SRTP):", m[0].strip() if m else "no stream found", "| frames decoded:", frames[-1] if frames else 0, "| complaints:", len(errs), [e[-60:] for e in errs[:2]])
     probe = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v", "-show_entries", "stream=codec_name,profile,width,height,nb_read_frames", "-of", "csv=p=0", "/work/state/last.h264"], capture_output=True, text=True)
     print("our decrypt -> ffprobe:", probe.stdout.strip(), "| decode errors:", len(probe.stderr.strip().splitlines()))

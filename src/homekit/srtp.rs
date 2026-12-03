@@ -1,6 +1,7 @@
 //! SRTP and SRTCP with AES_CM_128_HMAC_SHA1_80 (RFC 3711), the one suite
-//! HomeKit live view uses. Sending only: what the controller sends back
-//! (receiver reports) is taken as a sign of life and not opened.
+//! HomeKit live view uses. Sending, and receiving RTP (the controller's voice
+//! for the camera's speaker); its receiver reports are taken as a sign of life
+//! and not opened.
 
 use aes::Aes128;
 use aes::cipher::{KeyIvInit, StreamCipher};
@@ -34,6 +35,16 @@ fn derive(master: &[u8; 16], salt: &[u8; 14], label: u8, out: &mut [u8]) {
     Ctr::new(master.into(), &iv.into()).apply_keystream(out);
 }
 
+/// The RTP header's length: 12 bytes, the CSRC list and a header extension.
+fn header_len(pkt: &[u8]) -> Option<usize> {
+    let mut h = 12 + 4 * (pkt.first()? & 0x0F) as usize;
+    if pkt[0] & 0x10 != 0 {
+        let words = u16::from_be_bytes([*pkt.get(h + 2)?, *pkt.get(h + 3)?]) as usize;
+        h += 4 + 4 * words;
+    }
+    (h <= pkt.len()).then_some(h)
+}
+
 fn tag(key: &[u8; 20], parts: &[&[u8]]) -> [u8; TAG] {
     let mut mac = Hmac::<Sha1>::new_from_slice(key).expect("any key length");
     for p in parts {
@@ -65,8 +76,7 @@ impl Srtp {
         s
     }
 
-    /// Encrypts the payload of an RTP packet (12-byte header, no extensions)
-    /// in place and appends the tag. Packets must come in sequence order.
+    /// Encrypts the payload of an RTP packet in place and appends the tag. Packets must come in sequence order.
     pub fn protect_rtp(&mut self, pkt: &mut Vec<u8>) {
         if pkt.len() < 12 {
             return;
@@ -88,9 +98,65 @@ impl Srtp {
         for (i, b) in index.to_be_bytes()[2..].iter().enumerate() {
             iv[8 + i] ^= b;
         }
-        Ctr::new((&self.rtp_key).into(), &iv.into()).apply_keystream(&mut pkt[12..]);
+        let h = header_len(pkt).unwrap_or(12);
+        Ctr::new((&self.rtp_key).into(), &iv.into()).apply_keystream(&mut pkt[h..]);
         let t = tag(&self.rtp_auth, &[pkt, &self.roc.to_be_bytes()]);
         pkt.extend(t);
+    }
+
+    /// Checks and decrypts an SRTP packet from the other side in place (the tag
+    /// is removed) and returns where its payload is. None when it does not
+    /// authenticate or is malformed. Keep one `Srtp` per direction: the
+    /// rollover counter is guessed from the highest sequence number seen
+    /// (RFC 3711, 3.3.1).
+    pub fn unprotect_rtp(&mut self, pkt: &mut Vec<u8>) -> Option<std::ops::Range<usize>> {
+        if pkt.len() < 12 + TAG || pkt[0] >> 6 != 2 {
+            return None;
+        }
+        let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
+        let roc = match self.last_seq {
+            None => self.roc,
+            Some(s_l) if s_l < 0x8000 => {
+                if seq > s_l && seq - s_l > 0x8000 { self.roc.wrapping_sub(1) } else { self.roc }
+            }
+            Some(s_l) => {
+                if seq < s_l - 0x8000 { self.roc.wrapping_add(1) } else { self.roc }
+            }
+        };
+        let n = pkt.len() - TAG;
+        if tag(&self.rtp_auth, &[&pkt[..n], &roc.to_be_bytes()]) != pkt[n..] {
+            return None;
+        }
+        pkt.truncate(n);
+        let h = header_len(pkt)?;
+        let index = (roc as u64) << 16 | seq as u64;
+        let mut iv = [0u8; 16];
+        iv[..14].copy_from_slice(&self.rtp_salt);
+        for i in 0..4 {
+            iv[4 + i] ^= pkt[8 + i];
+        }
+        for (i, b) in index.to_be_bytes()[2..].iter().enumerate() {
+            iv[8 + i] ^= b;
+        }
+        Ctr::new((&self.rtp_key).into(), &iv.into()).apply_keystream(&mut pkt[h..]);
+        match self.last_seq {
+            None => self.last_seq = Some(seq),
+            Some(_) if roc == self.roc.wrapping_add(1) => {
+                self.roc = roc;
+                self.last_seq = Some(seq);
+            }
+            Some(s_l) if roc == self.roc && seq > s_l => self.last_seq = Some(seq),
+            _ => {}
+        }
+        let mut end = pkt.len();
+        if pkt[0] & 0x20 != 0 {
+            let pad = *pkt.last()? as usize;
+            if pad == 0 || h + pad > end {
+                return None;
+            }
+            end -= pad;
+        }
+        Some(h..end)
     }
 
     /// Encrypts an RTCP compound packet (after its first 8 bytes) in place and
@@ -147,6 +213,37 @@ mod tests {
         s.protect_rtp(&mut pkt);
         assert_eq!(pkt[12..44].to_vec(), hex("E03EAD0935C95E80E166B16DD92B4EB4D23513162B02D0F72A43A2FE4A5F97AB"));
         assert_eq!(pkt.len(), 12 + 32 + TAG);
+    }
+
+    #[test]
+    fn what_one_side_protects_the_other_opens() {
+        let (mut tx, mut rx) = (Srtp::new(&[7; 16], &[8; 14]), Srtp::new(&[7; 16], &[8; 14]));
+        // Across a sequence number wrap, and one packet late.
+        let mut sent = Vec::new();
+        for seq in [65533u16, 65534, 65535, 0, 1, 2] {
+            let mut pkt = vec![0x80, 110, (seq >> 8) as u8, seq as u8, 0, 0, 1, 0, 9, 9, 9, 9, 0xF8, seq as u8, 0xFE];
+            tx.protect_rtp(&mut pkt);
+            sent.push(pkt);
+        }
+        sent.swap(3, 4);
+        for pkt in &sent {
+            let mut p = pkt.clone();
+            let r = rx.unprotect_rtp(&mut p).expect("authenticates");
+            assert_eq!(p[r.start], 0xF8);
+            assert_eq!(p[r.end - 1], 0xFE);
+        }
+        assert_eq!(rx.roc, 1);
+        // A changed byte does not authenticate.
+        let mut bad = sent[5].clone();
+        bad[13] ^= 1;
+        assert!(rx.unprotect_rtp(&mut bad).is_none());
+        // A header extension and padding are skipped.
+        let mut tx2 = Srtp::new(&[3; 16], &[4; 14]);
+        let mut rx2 = Srtp::new(&[3; 16], &[4; 14]);
+        let mut pkt = vec![0xB0, 110, 0, 5, 0, 0, 0, 1, 1, 1, 1, 1, 0xBE, 0xDE, 0, 1, 0x10, 0xAA, 0, 0, 0x55, 0x66, 0, 2];
+        tx2.protect_rtp(&mut pkt);
+        let r = rx2.unprotect_rtp(&mut pkt).unwrap();
+        assert_eq!(&pkt[r], &[0x55, 0x66]);
     }
 
     #[test]
