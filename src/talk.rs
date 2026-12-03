@@ -5,6 +5,9 @@
 //! controller's Opus packets go to the camera as they come: Thingino's rsd takes opus/48000/2 and decodes it
 //! for the speaker. Nothing is decoded or re-encoded here. One RTSP session per talker, open only while it
 //! talks: dropping the [`Backchannel`] ends it (TEARDOWN, then the connection closes).
+//!
+//! RTSP clients of umfula can talk too (`rtsp.rs`): umfula offers the camera's own backchannel track and
+//! forwards their RTP packets to the camera unchanged ([`Talker::start_raw`], [`probe`]).
 
 use std::time::Duration;
 
@@ -41,8 +44,8 @@ pub struct Backchannel {
     pub offered: String,
 }
 
-/// The backchannel in a DESCRIBE answer: (control, Opus payload type).
-fn backchannel_track(sdp: &str) -> anyhow::Result<(String, u8, String)> {
+/// The backchannel in a DESCRIBE answer: its control URL and its codecs (payload type, rtpmap), as offered.
+fn backchannel_codecs(sdp: &str) -> anyhow::Result<(String, Vec<(u8, String)>)> {
     let mut sections: Vec<Vec<&str>> = vec![Vec::new()];
     for l in sdp.lines().map(str::trim) {
         if l.starts_with("m=") {
@@ -61,26 +64,86 @@ fn backchannel_track(sdp: &str) -> anyhow::Result<(String, u8, String)> {
         .filter_map(|l| l.strip_prefix("a=rtpmap:"))
         .filter_map(|r| r.split_once(' ').and_then(|(pt, c)| Some((pt.parse().ok()?, c.to_string()))))
         .collect();
-    let (pt, codec) = codecs
+    if codecs.is_empty() {
+        bail!("the camera's backchannel lists no codec");
+    }
+    Ok((control.to_string(), codecs))
+}
+
+/// The backchannel's control URL and its Opus payload type.
+fn backchannel_track(sdp: &str) -> anyhow::Result<(String, u8, String)> {
+    let (control, codecs) = backchannel_codecs(sdp)?;
+    let (pt, codec) = opus_of(&codecs)?;
+    Ok((control, pt, codec))
+}
+
+fn opus_of(codecs: &[(u8, String)]) -> anyhow::Result<(u8, String)> {
+    codecs
         .iter()
         .find(|(_, c)| c.to_ascii_lowercase().starts_with("opus/48000"))
-        .ok_or_else(|| anyhow!("the camera's backchannel takes no Opus (it offers {})", codecs.iter().map(|c| c.1.as_str()).collect::<Vec<_>>().join(", ")))?;
-    Ok((control.to_string(), *pt, codec.clone()))
+        .cloned()
+        .ok_or_else(|| anyhow!("the camera's backchannel takes no Opus (it offers {})", codecs.iter().map(|c| c.1.as_str()).collect::<Vec<_>>().join(", ")))
+}
+
+/// DESCRIBE with the backchannel required: (base URL, backchannel control, its codecs).
+async fn describe_backchannel(s: &mut Session) -> anyhow::Result<(String, String, Vec<(u8, String)>)> {
+    let describe = s.describe(&[("Require", REQUIRE)]).await?;
+    if describe.status == 551 {
+        bail!("the camera offers no backchannel (551 Option not supported)");
+    }
+    if describe.status != 200 {
+        bail!("DESCRIBE answered {}", describe.status);
+    }
+    let base = describe.header("Content-Base").map(str::to_string).unwrap_or_else(|| s.uri.clone());
+    let (control, codecs) = backchannel_codecs(&describe.body)?;
+    Ok((base, control, codecs))
+}
+
+/// How long [`probe`] keeps a camera's answer.
+pub const PROBE_TTL: Duration = Duration::from_secs(600);
+
+/// Which backchannel codecs a camera takes, from a DESCRIBE alone (nothing is set up). Remembered for
+/// [`PROBE_TTL`] per source, so clients connecting one after another ask the camera once.
+pub async fn probe(source: &str) -> anyhow::Result<Vec<(u8, String)>> {
+    type Cache = std::collections::HashMap<String, (std::time::Instant, Result<Vec<(u8, String)>, String>)>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((at, r)) = cache.lock().unwrap().get(source)
+        && at.elapsed() < PROBE_TTL
+    {
+        return r.clone().map_err(|e| anyhow!(e));
+    }
+    let r = async {
+        let mut s = Session::connect(source).await?;
+        let (_, _, codecs) = describe_backchannel(&mut s).await?;
+        Ok::<_, anyhow::Error>(codecs)
+    }
+    .await
+    .map_err(|e| format!("{e:#}"));
+    cache.lock().unwrap().insert(source.to_string(), (std::time::Instant::now(), r.clone()));
+    r.map_err(|e| anyhow!(e))
 }
 
 impl Backchannel {
-    /// Opens the backchannel of the camera at `source` (an RTSP URL, credentials included).
+    /// Opens the backchannel of the camera at `source` (an RTSP URL, credentials included) for Opus.
     pub async fn open(source: &str) -> anyhow::Result<Backchannel> {
+        Self::open_with(source, true).await
+    }
+
+    /// Opens it for packets forwarded as they are ([`Backchannel::forward`]): any codec the camera lists.
+    pub async fn open_raw(source: &str) -> anyhow::Result<Backchannel> {
+        Self::open_with(source, false).await
+    }
+
+    async fn open_with(source: &str, opus: bool) -> anyhow::Result<Backchannel> {
         let mut s = Session::connect(source).await?;
-        let describe = s.describe(&[("Require", REQUIRE)]).await?;
-        if describe.status == 551 {
-            bail!("the camera offers no backchannel (551 Option not supported)");
-        }
-        if describe.status != 200 {
-            bail!("DESCRIBE answered {}", describe.status);
-        }
-        let base = describe.header("Content-Base").map(str::to_string).unwrap_or_else(|| s.uri.clone());
-        let (control, pt, codec) = backchannel_track(&describe.body)?;
+        let (base, control, codecs) = describe_backchannel(&mut s).await?;
+        let (pt, offered) = if opus {
+            let (pt, codec) = opus_of(&codecs)?;
+            (pt, format!("{codec} (PT {pt})"))
+        } else {
+            (codecs[0].0, codecs.iter().map(|(pt, c)| format!("{c} (PT {pt})")).collect::<Vec<_>>().join(", "))
+        };
         let setup_url = resolve(&base, &control);
 
         let setup = s.call("SETUP", &setup_url, &[("Transport", "RTP/AVP/TCP;unicast;interleaved=0-1"), ("Require", REQUIRE)]).await?;
@@ -147,7 +210,7 @@ impl Backchannel {
             sent: 0,
             last_keepalive: tokio::time::Instant::now(),
             drain,
-            offered: format!("{codec} (PT {pt})"),
+            offered,
         })
     }
 
@@ -171,6 +234,30 @@ impl Backchannel {
         self.seq = self.seq.wrapping_add(1);
         self.sent += 1;
         self.wr.write_all(&p).await?;
+        if self.last_keepalive.elapsed() >= KEEPALIVE {
+            self.keepalive().await?;
+        }
+        Ok(())
+    }
+
+    /// Forwards one RTP packet as it is (an RTSP client's backchannel packet; its payload type is one the
+    /// camera listed).
+    pub async fn forward(&mut self, rtp: &[u8]) -> anyhow::Result<()> {
+        if self.drain.is_finished() {
+            bail!("the camera closed the backchannel");
+        }
+        if rtp.len() < 12 || rtp.len() > u16::MAX as usize {
+            return Ok(());
+        }
+        if self.sent == 0 {
+            self.first_seq = u16::from_be_bytes([rtp[2], rtp[3]]);
+        }
+        let mut p = Vec::with_capacity(4 + rtp.len());
+        p.extend_from_slice(&[b'$', 0]);
+        p.extend_from_slice(&(rtp.len() as u16).to_be_bytes());
+        p.extend_from_slice(rtp);
+        self.wr.write_all(&p).await?;
+        self.sent += 1;
         if self.last_keepalive.elapsed() >= KEEPALIVE {
             self.keepalive().await?;
         }
@@ -215,6 +302,13 @@ pub struct Talker {
     tx: tokio::sync::mpsc::Sender<(i64, Vec<u8>)>,
 }
 
+/// A Talker's packets: Opus to be put in RTP, or RTP packets to forward as they are.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Opus,
+    Raw,
+}
+
 /// Quiet this long and the camera's backchannel closes; the next packet opens it again.
 pub const TALK_IDLE: Duration = Duration::from_secs(3);
 /// After the camera refused the backchannel, wait this long before asking again.
@@ -224,7 +318,14 @@ impl Talker {
     /// `source` is the camera's RTSP URL; `label` names the client in the log.
     pub fn start(source: String, label: String, stream: String) -> Talker {
         let (tx, rx) = tokio::sync::mpsc::channel(100);
-        tokio::spawn(talker(rx, source, label, stream));
+        tokio::spawn(talker(rx, source, label, stream, Mode::Opus));
+        Talker { tx }
+    }
+
+    /// For whole RTP packets ([`Talker::send`], any timestamp): forwarded to the camera unchanged.
+    pub fn start_raw(source: String, label: String, stream: String) -> Talker {
+        let (tx, rx) = tokio::sync::mpsc::channel(100);
+        tokio::spawn(talker(rx, source, label, stream, Mode::Raw));
         Talker { tx }
     }
 
@@ -234,7 +335,7 @@ impl Talker {
     }
 }
 
-async fn talker(mut rx: tokio::sync::mpsc::Receiver<(i64, Vec<u8>)>, source: String, label: String, stream: String) {
+async fn talker(mut rx: tokio::sync::mpsc::Receiver<(i64, Vec<u8>)>, source: String, label: String, stream: String, mode: Mode) {
     let mut bc: Option<Backchannel> = None;
     let mut sent = 0u64;
     let mut refused_at: Option<tokio::time::Instant> = None;
@@ -264,7 +365,11 @@ async fn talker(mut rx: tokio::sync::mpsc::Receiver<(i64, Vec<u8>)>, source: Str
             if refused_at.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
                 continue;
             }
-            match Backchannel::open(&source).await {
+            let opened = match mode {
+                Mode::Opus => Backchannel::open(&source).await,
+                Mode::Raw => Backchannel::open_raw(&source).await,
+            };
+            match opened {
                 Ok(b) => {
                     info!(client = %label, stream = %stream, "talk: the camera's backchannel is open, {}", b.offered);
                     bc = Some(b);
@@ -277,7 +382,12 @@ async fn talker(mut rx: tokio::sync::mpsc::Receiver<(i64, Vec<u8>)>, source: Str
                 }
             }
         }
-        if let Err(e) = bc.as_mut().unwrap().send(ts, &opus).await {
+        let b = bc.as_mut().unwrap();
+        let r = match mode {
+            Mode::Opus => b.send(ts, &opus).await,
+            Mode::Raw => b.forward(&opus).await,
+        };
+        if let Err(e) = r {
             end(bc.take().unwrap(), sent, &label, &stream, &format!("{e:#}")).await;
         } else {
             sent += 1;
@@ -303,6 +413,8 @@ mod tests {
 
     #[test]
     fn finds_the_thingino_backchannel() {
+        let (_, all) = backchannel_codecs(SDP).unwrap();
+        assert_eq!(all.iter().map(|c| c.0).collect::<Vec<_>>(), vec![0, 8, 112, 113, 114]);
         let (control, pt, codec) = backchannel_track(SDP).unwrap();
         assert_eq!((control.as_str(), pt, codec.as_str()), ("backchannel", 112, "opus/48000/2"));
         assert_eq!(resolve("rtsp://cam:554/ch0/", &control), "rtsp://cam:554/ch0/backchannel");
