@@ -245,7 +245,7 @@ const fmtSize = b => b >= 1e9 ? (b/1e9).toFixed(2) + ' GB' : b >= 1e6 ? (b/1e6).
 const fmtDur = s => s == null ? '–' : s >= 86400 ? Math.floor(s/86400) + ' d ' + Math.floor(s%86400/3600) + ' h' : s >= 3600 ? Math.floor(s/3600) + ' h ' + Math.floor(s%3600/60) + ' min' : s >= 60 ? Math.floor(s/60) + ' min ' + (s%60) + ' s' : s + ' s';
 const STATE_TEXT = { live: 'Live', idle: 'Idle', connecting: 'Connecting', retrying: 'Retrying' };
 
-let data = null, model = null, selected = null, hover = null, listView = false;
+let data = null, model = null, selected = null, hover = null, hoverLink = null, listView = false;
 const snaps = {};             // stream -> { url } or { err }: the last snapshot taken from the page
 const prev = new Map();      // key -> {bytes, t}
 const rates = new Map();     // key -> bit/s
@@ -370,7 +370,7 @@ function layout() {
   const maxRate = Math.max(1, ...model.streams.map(s => s.inRate || 0), ...model.clients.map(g => g.rate || 0));
   const width = r => r ? 1.5 + 4.5 * Math.sqrt(r / maxRate) : 1;
   for (const n of nodes) for (const r of n.rows) {
-    links.push({ x1: n.x + n.w, y1: r.y + ROW / 2, x2: hub.x, y2: hub.y + hub.h / 2, rate: r.s.inRate, w: width(r.s.inRate), keys: ['st:' + r.s.name, n.d.id] });
+    links.push({ id: 'in:' + r.s.name, s: r.s, x1: n.x + n.w, y1: r.y + ROW / 2, x2: hub.x, y2: hub.y + hub.h / 2, rate: r.s.inRate, w: width(r.s.inRate), keys: ['st:' + r.s.name, n.d.id] });
     hits.push({ x: n.x, y: r.y, w: n.w, h: ROW, sel: { type: 'stream', id: r.s.name } });
   }
   for (const n of nodes) hits.push({ x: n.x, y: n.y, w: n.w, h: HEAD, sel: { type: 'device', id: n.d.id } });
@@ -387,9 +387,9 @@ function layout() {
     }
     if (!per.size && n.g.added) per.set(n.g.added.stream, { stream: n.g.added.stream, r: 0, conv: null });
     let i = 0;
-    for (const e of per.values()) {
+    for (const [k, e] of per) {
       const off = (i++ - (per.size - 1) / 2) * 7;
-      links.push({ x1: hub.x + hub.w, y1: hub.y + hub.h / 2, x2: n.x, y2: n.y + n.h / 2 + off, rate: e.r, w: width(e.r), keys: ['st:' + e.stream, n.g.id], conv: e.conv });
+      links.push({ id: 'out:' + n.g.id + ':' + k, s: model.streams.find(s => s.name === e.stream), x1: hub.x + hub.w, y1: hub.y + hub.h / 2, x2: n.x, y2: n.y + n.h / 2 + off, rate: e.r, w: width(e.r), keys: ['st:' + e.stream, n.g.id], conv: e.conv });
     }
     hits.push({ x: n.x, y: n.y, w: n.w, h: n.h, sel: { type: 'client', id: n.g.id } });
   }
@@ -439,7 +439,7 @@ function draw(now = performance.now()) {
   colTitle('Cameras and sources', model.devices.length, model.hub.live + ' of ' + model.streams.length + ' streams live', PAD, lay.leftW, false, css.in);
   colTitle('Clients', model.clients.length, conns + (conns === 1 ? ' connection' : ' connections'), W - PAD - lay.rightW, lay.rightW, true, css.out);
   ctx.textAlign = 'left';
-  const focus = selKeys(hover) || selKeys(selected);
+  const focus = selKeys(hover) || (hoverLink && (links.find(l => l.id === hoverLink) || {}).keys) || selKeys(selected);
   // links
   for (const l of links) {
     const on = !focus || l.keys.some(k => focus.includes(k));
@@ -454,15 +454,17 @@ function draw(now = performance.now()) {
     } else { ctx.strokeStyle = l.conv ? css.conv : css.muted; ctx.lineWidth = 1; ctx.setLineDash([3, 5]); ctx.globalAlpha *= 0.6; ctx.stroke(); }
   }
   ctx.setLineDash([]); ctx.globalAlpha = 1;
-  // what a converted link changes, just before the client it goes to
-  ctx.font = '600 11px system-ui, sans-serif'; ctx.textAlign = 'right';
-  for (const l of links) if (l.conv) {
-    const on = !focus || l.keys.some(k => focus.includes(k));
-    const text = convShort(l.conv);
-    const tw = ctx.measureText(text).width + 10;
-    ctx.globalAlpha = on ? 1 : 0.25;
-    rr(l.x2 - 10 - tw, l.y2 - 19, tw, 16, 8); ctx.fillStyle = css.surface; ctx.fill(); ctx.strokeStyle = css.conv; ctx.lineWidth = 1; ctx.stroke();
-    ctx.fillStyle = css.conv; ctx.fillText(text, l.x2 - 15, l.y2 - 10.5);
+  // the hovered link: what it carries (as sent) or what it changes (converted), at its middle
+  const hl = hoverLink && links.find(l => l.id === hoverLink);
+  if (hl) {
+    const text = linkLabel(hl);
+    if (text) {
+      ctx.font = '600 11px system-ui, sans-serif'; ctx.textAlign = 'center';
+      const tw = ctx.measureText(text).width + 12, mx = (hl.x1 + hl.x2) / 2, my = (hl.y1 + hl.y2) / 2;
+      const x = Math.max(2, Math.min(W - tw - 2, mx - tw / 2)), color = hl.conv ? css.conv : css.flow;
+      rr(x, my - 20, tw, 17, 8); ctx.fillStyle = css.surface; ctx.fill(); ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.stroke();
+      ctx.fillStyle = color; ctx.fillText(text, x + tw / 2, my - 11);
+    }
   }
   ctx.globalAlpha = 1; ctx.textAlign = 'left';
   // legend, under umfula, once something is converted
@@ -561,8 +563,25 @@ function hitAt(ev) {
   for (const h of hits) if (x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h) return h.sel;
   return null;
 }
-cv.addEventListener('mousemove', ev => { const h = hitAt(ev); if (JSON.stringify(h) !== JSON.stringify(hover)) { hover = h; cv.style.cursor = h ? 'pointer' : 'default'; draw(); } });
-cv.addEventListener('mouseleave', () => { hover = null; draw(); });
+// The link under the pointer (only where no box is): a band a few pixels either side of the curve.
+function linkAt(ev) {
+  const r = cv.getBoundingClientRect(), dpr = devicePixelRatio || 1, x = (ev.clientX - r.left) * dpr, y = (ev.clientY - r.top) * dpr;
+  ctx.save(); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  let found = null;
+  for (let i = links.length - 1; i >= 0 && !found; i--) {
+    const l = links[i], dx = (l.x2 - l.x1) * 0.5, p = new Path2D();
+    p.moveTo(l.x1, l.y1); p.bezierCurveTo(l.x1 + dx, l.y1, l.x2 - dx, l.y2, l.x2, l.y2);
+    ctx.lineWidth = Math.max(8, l.w + 6);
+    if (ctx.isPointInStroke(p, x, y)) found = l.id;
+  }
+  ctx.restore();
+  return found;
+}
+cv.addEventListener('mousemove', ev => {
+  const h = hitAt(ev), lk = h ? null : linkAt(ev);
+  if (JSON.stringify(h) !== JSON.stringify(hover) || lk !== hoverLink) { hover = h; hoverLink = lk; cv.style.cursor = h ? 'pointer' : 'default'; draw(); }
+});
+cv.addEventListener('mouseleave', () => { hover = null; hoverLink = null; draw(); });
 cv.addEventListener('click', ev => select(hitAt(ev)));
 document.addEventListener('keydown', ev => { if (ev.key === 'Escape') select(null); });
 $('close').onclick = () => select(null);
@@ -598,11 +617,17 @@ function chart(key, two, labelA, labelB) {
 }
 // ---- conversion: what a client accepts and what it gets
 const CODEC_OUT = { h264: 'H.264', h265: 'H.265', aac: 'AAC', opus: 'Opus', pcma: 'G.711', pcmu: 'G.711' };
-// "H.264 → H.265 · AAC → Opus" from a conversion's plan
-function convShort(conv) {
-  const t = (conv.plan && conv.plan.tracks) || [];
-  const parts = t.filter(x => x.action === 'convert').map(x => x.from === x.to ? x.to + (x.max_height ? ' ' + x.max_height + 'p' : ' ' + x.kbps + ' kbit/s') : x.from + ' → ' + x.to + (x.max_height ? ' ' + x.max_height + 'p' : ''));
-  return parts.join(' · ') || 'converted';
+// A link's hover label: "H.264 → H.265 · AAC" when converted, else what the stream sends, "H.264 1440p · AAC 16 kHz".
+function linkLabel(l) {
+  if (l.conv) {
+    const t = (l.conv.plan && l.conv.plan.tracks) || [];
+    return t.filter(x => x.action !== 'drop').map(x => x.action === 'copy' ? x.from
+      : x.from === x.to ? x.to + (x.max_height ? ' ' + x.max_height + 'p' : x.kbps ? ' ' + x.kbps + ' kbit/s' : '')
+      : x.from + ' → ' + x.to + (x.max_height ? ' ' + x.max_height + 'p' : '')).join(' · ') || 'converted';
+  }
+  const s = l.s;
+  if (!s || !(s.tracks || []).length) return 'codec not known yet';
+  return s.tracks.map(t => trackLabel(t, s.height).text).join(' · ');
 }
 function convLines(conv) {
   const t = (conv.plan && conv.plan.tracks) || [];
