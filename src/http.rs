@@ -219,6 +219,8 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
                 "video_frames": s.video_frames.load(Ordering::Relaxed),
                 "bytes": s.bytes.load(Ordering::Relaxed),
                 "connects": s.connects.load(Ordering::Relaxed),
+                "key_frames": s.key_frames.load(Ordering::Relaxed),
+                "key_asks": s.key_asks.load(Ordering::Relaxed),
                 "dropped": s.dropped.load(Ordering::Relaxed),
             })
         })

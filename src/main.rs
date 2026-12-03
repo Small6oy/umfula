@@ -20,6 +20,7 @@ mod onvif;
 mod outputs;
 mod rtp;
 mod rtsp;
+mod rtspc;
 mod sdp;
 mod store;
 mod talk;

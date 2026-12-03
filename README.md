@@ -84,10 +84,15 @@ Per-stream settings:
 | `queue_frames` | `256` | Frames buffered per client before a slow client starts losing frames. |
 | `key_frame_cache` | `true` | Keep the video since the camera's last key frame and send it first to a new client, so the picture starts at once. See below. |
 | `key_frame_cache_max_secs` | `4` | The oldest cached key frame a new client starts from. Past this it waits for the next key frame. `0` = no limit. |
+| `request_key_frames` | `true` | When a new client would have to wait for the next key frame, ask the camera for one (see below). |
 
 Stream names may use letters, digits, `-`, `_` and `.`.
 
 **Key-frame cache.** Video can only start at a key frame, and cameras send one every one to several seconds. With the cache on, a client that joins a stream that is already running gets the frames since the last key frame straight away, then live video. The cost is memory for those frames (one key-frame interval per connected source, at most 8 MB) and a start that is behind live by up to one key-frame interval in players that do not catch up. To keep that delay small, a client is only given the cache while its key frame is at most `key_frame_cache_max_secs` old (4 s by default); later in a long key-frame interval it waits for the next key frame instead, so a live view starts at most 4 s behind. HLS always takes the whole cache: it becomes the first segment. Turn the cache off for a stream where the lowest delay matters more than a fast start. It does not help the first client of an on-demand stream, which still waits for the camera to connect.
+
+**Asking the camera for a key frame.** When a new client cannot start from the cache (its key frame is too old, or the cache is off), umfula asks the camera for a key frame: it opens a short session of its own (DESCRIBE, SETUP of the video, PLAY, TEARDOWN). Thingino cameras answer every PLAY with a key frame on all their streams, so the video umfula already receives gets one within a fraction of a second. This happens at most once every 10 s per stream, only once the source has been live for 3 s, and stops for good (until a restart) after three asks in a row bring no key frame, which is what a camera or restreamer that does not do this looks like. `/api/streams` shows `key_frames` and `key_asks` per stream. Set `request_key_frames = false` to turn it off for a stream.
+
+**WebRTC picture loss.** A browser that loses video packets first asks for them again (NACK; umfula resends from a buffer of the last 1024 packets, at most 3 s old). If the picture still breaks, it asks for a key frame (PLI or FIR). umfula then sends the frames since the last key frame again from the cache, at most once a second (counted as the viewer's `key_requests`), and asks the camera for a key frame when the cache has none.
 
 ## Status page
 
