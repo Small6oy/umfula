@@ -26,6 +26,18 @@
 - `src/clusters/app/push_av_stream.rs`: `FindTransport` without the Large Message quality (the cluster's own command
   list, `COMMANDS`). The spec marks it L, but the connectedhomeip cluster takes it over any session and
   TC_PAVST_2_8 expects NOT_FOUND from a second fabric over UDP.
+- `src/clusters/app/push_av_stream.rs`: `PushAvError::InvalidCommand` and `AlreadyExists` (motion option checks,
+  TC_PAVST_2_3).
+- `src/clusters/app/push_av_stream.rs`: `UpdateMotionZoneOptions` (command 8, Matter 1.5.1, not in the IDL the
+  clusters are generated from): its command metadata (`UPDATE_MOTION_ZONE_OPTIONS`, in `COMMANDS` and the cluster's
+  command list), `PushAvStreamHandler::update_motion_zone_options` (checks as the connectedhomeip cluster, rewrites
+  the stored options' `MotionZones` / `MotionSensitivity`) and `PushAvStreamHooks::on_update_motion_zones`. The
+  connector routes the command to it (`../src/zones.rs`, `PushAvAdaptor`) (TC_PAVST_2_15).
+- `src/clusters/app/push_av_stream.rs`: `PushAvStreamHooks::resolved_streams`: a connection that named its streams
+  the old way (`VideoStreamID` / `AudioStreamID`, maybe null) is stored with the IDs the camera chose and with
+  `VideoStreams` / `AudioStreams` lists ("video" / "audio"), as the connectedhomeip cluster (TC_PAVST_2_11).
+- `src/clusters/app/zone_mgmt.rs`: `ZoneMgmtHandler::zones`, `triggers`, `current_sensitivity` and `restore`, so
+  the connector can keep zones and triggers across restarts (`zones.json`).
 - `src/clusters/acl.rs`: the unit tests' `AttrDetails` get `large_payload` (see below).
 
 `rs-matter-dm-core` 0.5.1 and `rs-matter-im` 0.5.1, also through `[patch.crates-io]`, unchanged apart from:

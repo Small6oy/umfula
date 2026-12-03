@@ -79,7 +79,7 @@ use crate::dm::{
     InvokeContext, LifecycleOp, ReadContext,
 };
 use crate::error::{Error, ErrorCode};
-use crate::tlv::{TLVBuilderParent, TLVElement, TLVSequence, TLVTag, ToTLV};
+use crate::tlv::{TLVBuilderParent, TLVElement, TLVSequence, TLVTag, TLVWrite, ToTLV};
 use crate::utils::storage::{Vec, WriteBuf};
 use crate::utils::sync::blocking::Mutex;
 use crate::utils::futures::select;
@@ -125,6 +125,10 @@ pub enum PushAvError {
     /// umfula: `FAILURE` with this cluster status (`StatusCodeEnum`, e.g.
     /// 2 = InvalidTLSEndpoint), stamped on the response by the handler.
     Status(u8),
+    /// umfula: `INVALID_COMMAND` (e.g. motion options that do not fit the features, TC_PAVST_2_3).
+    InvalidCommand,
+    /// umfula: `ALREADY_EXISTS` (e.g. a zone named twice in the motion zones).
+    AlreadyExists,
 }
 
 /// umfula: an error from a hook, with its cluster status (if any) set on the invoke.
@@ -145,6 +149,8 @@ impl From<PushAvError> for Error {
             PushAvError::InvalidInState => ErrorCode::InvalidInState.into(),
             PushAvError::Status(_) => ErrorCode::Failure.into(),
             PushAvError::DynamicConstraintError => ErrorCode::DynamicConstraintError.into(),
+            PushAvError::InvalidCommand => ErrorCode::InvalidCommand.into(),
+            PushAvError::AlreadyExists => ErrorCode::AlreadyExists.into(),
         }
     }
 }
@@ -183,23 +189,89 @@ pub struct PushConnection {
 /// The cluster's commands as the generated metadata has them, except that FindTransport does not
 /// need a large-message session: the connectedhomeip cluster takes it over any session and its
 /// certification test TC_PAVST_2_8 expects NOT_FOUND over a plain one (umfula patch).
-const N_COMMANDS: usize = decl::FULL_CLUSTER.commands.len();
+/// umfula: `UpdateMotionZoneOptions` (Matter 1.5.1, provisional): not in the IDL this crate is
+/// generated from, so its metadata is added here and it is served by [`PushAvStreamHandler::update_motion_zone_options`].
+pub const UPDATE_MOTION_ZONE_OPTIONS: u32 = 8;
+
+const N_COMMANDS: usize = decl::FULL_CLUSTER.commands.len() + 1;
 const COMMANDS: [Command; N_COMMANDS] = {
     let src = decl::FULL_CLUSTER.commands;
     let mut out = [const { Command::new(0, None, Access::empty()) }; N_COMMANDS];
+    let mut fabric_access = Access::empty();
     let mut i = 0;
-    while i < N_COMMANDS {
+    while i < src.len() {
         let c = &src[i];
         let access = if c.id == decl::CommandId::FindTransport as u32 {
             c.access.difference(Access::LARGE_MESSAGE)
         } else {
             c.access
         };
+        if c.id == decl::CommandId::DeallocatePushTransport as u32 {
+            fabric_access = c.access;
+        }
         out[i] = Command::new(c.id, c.resp_id, access);
         i += 1;
     }
+    // Like DeallocatePushTransport: fabric-scoped, Operate.
+    out[src.len()] = Command::new(UPDATE_MOTION_ZONE_OPTIONS, None, fabric_access);
     out
 };
+
+/// umfula: stored options with the streams named the old way filled in (see
+/// [`PushAvStreamHooks::resolved_streams`]): `VideoStreamID` (1) / `AudioStreamID` (2) set, and
+/// `VideoStreams` (9) / `AudioStreams` (10) added when absent.
+fn with_streams(
+    stored: &[u8],
+    video: Option<u16>,
+    audio: Option<u16>,
+) -> Result<Vec<u8, MAX_TRANSPORT_OPTIONS_BYTES>, Error> {
+    let mut buf = [0u8; MAX_TRANSPORT_OPTIONS_BYTES];
+    let mut wb = WriteBuf::new(&mut buf);
+    let (mut has_videos, mut has_audios) = (false, false);
+    wb.start_struct(&TLVTag::Anonymous)?;
+    for e in TLVElement::new(stored).r#struct()?.iter() {
+        let e = e?;
+        let TLVTag::Context(tag) = e.tag()? else { continue };
+        match (tag, video, audio) {
+            (1, Some(v), _) => wb.u16(&TLVTag::Context(1), v)?,
+            (2, _, Some(a)) => wb.u16(&TLVTag::Context(2), a)?,
+            _ => {
+                has_videos |= tag == 9;
+                has_audios |= tag == 10;
+                e.to_tlv(&TLVTag::Context(tag), &mut wb)?;
+            }
+        }
+    }
+    for (tag, id, name, has) in [(9u8, video, "video", has_videos), (10u8, audio, "audio", has_audios)] {
+        if let (Some(id), false) = (id, has) {
+            wb.start_array(&TLVTag::Context(tag))?;
+            wb.start_struct(&TLVTag::Anonymous)?;
+            wb.utf8(&TLVTag::Context(0), name)?;
+            wb.u16(&TLVTag::Context(1), id)?;
+            wb.end_container()?;
+            wb.end_container()?;
+        }
+    }
+    wb.end_container()?;
+    let mut out: Vec<u8, MAX_TRANSPORT_OPTIONS_BYTES> = Vec::new();
+    out.extend_from_slice(wb.as_slice())
+        .map_err(|_| Error::from(ErrorCode::ResourceExhausted))?;
+    Ok(out)
+}
+
+/// umfula: the cluster's commands, UpdateMotionZoneOptions included.
+fn umfula_cmds(cmd: &Command, _: u16, _: u32) -> bool {
+    cmd.id == UPDATE_MOTION_ZONE_OPTIONS
+        || matches!(
+            decl::CommandId::try_from(cmd.id),
+            Ok(decl::CommandId::AllocatePushTransport
+                | decl::CommandId::DeallocatePushTransport
+                | decl::CommandId::ModifyPushTransport
+                | decl::CommandId::SetTransportStatus
+                | decl::CommandId::ManuallyTriggerTransport
+                | decl::CommandId::FindTransport)
+        )
+}
 
 /// Static configuration for a [`PushAvStreamHandler`]. Currently just
 /// the supported-formats catalogue; expand here when you need
@@ -281,6 +353,24 @@ pub trait PushAvStreamHooks: MaybeSendSync {
         async { Ok(()) }
     }
 
+    /// umfula: the streams a new connection that named them the old way (`VideoStreamID` /
+    /// `AudioStreamID`, maybe null = the camera picks) ends up with: (video, audio). The stored
+    /// options then carry these IDs and the `VideoStreams` / `AudioStreams` lists ("video" /
+    /// "audio"), as the connectedhomeip cluster keeps them (TC_PAVST_2_11).
+    fn resolved_streams(&self, _connection_id: u16) -> (Option<u16>, Option<u16>) {
+        (None, None)
+    }
+
+    /// umfula: `UpdateMotionZoneOptions` changed the motion zones or sensitivity of connection
+    /// `connection_id` (already checked); `options` are its new options. `Err` leaves them as they were.
+    fn on_update_motion_zones(
+        &self,
+        _connection_id: u16,
+        _options: &TransportOptionsStruct<'_>,
+    ) -> impl core::future::Future<Output = Result<(), PushAvError>> + MaybeSend {
+        async { Ok(()) }
+    }
+
     /// The number of the CMAF session connection `connection_id` uploads,
     /// for its `PushTransportBegin` / `PushTransportEnd` events.
     fn cmaf_session_number(&self, _connection_id: u16) -> Option<u64> {
@@ -332,6 +422,18 @@ where
         user_defined: Option<&[u8]>,
     ) -> impl core::future::Future<Output = Result<(), PushAvError>> {
         (*self).on_manually_trigger(connection_id, activation_reason, time_control, user_defined)
+    }
+
+    fn on_update_motion_zones(
+        &self,
+        connection_id: u16,
+        options: &TransportOptionsStruct<'_>,
+    ) -> impl core::future::Future<Output = Result<(), PushAvError>> {
+        (*self).on_update_motion_zones(connection_id, options)
+    }
+
+    fn resolved_streams(&self, connection_id: u16) -> (Option<u16>, Option<u16>) {
+        (*self).resolved_streams(connection_id)
     }
 
     fn cmaf_session_number(&self, connection_id: u16) -> Option<u64> {
@@ -386,14 +488,7 @@ where
             required;
             AttributeId::SupportedFormats | AttributeId::CurrentConnections
         ))
-        .with_cmds(with!(
-            decl::CommandId::AllocatePushTransport
-                | decl::CommandId::DeallocatePushTransport
-                | decl::CommandId::ModifyPushTransport
-                | decl::CommandId::SetTransportStatus
-                | decl::CommandId::ManuallyTriggerTransport
-                | decl::CommandId::FindTransport
-        ));
+        .with_cmds(umfula_cmds);
 
     /// Construct a new handler.
     pub const fn new(
@@ -620,6 +715,126 @@ where
 
     /// Capture `options` (a request-side `TransportOptionsStruct`)
     /// into a fresh raw-TLV buffer.
+    /// umfula: `UpdateMotionZoneOptions` (command [`UPDATE_MOTION_ZONE_OPTIONS`]), checked as the
+    /// connectedhomeip cluster does: the connection (of the invoking fabric) and its Motion trigger,
+    /// the transport sensitivity (none with PerZoneSensitivity, else 1-10), the zone list (at most
+    /// `max_zones`, no zone twice, a 1-10 sensitivity per zone with PerZoneSensitivity and none
+    /// without), then each named zone (`zone_known`, else InvalidZone). The stored options get the
+    /// new `MotionZones` / `MotionSensitivity`, after the hook agrees.
+    pub async fn update_motion_zone_options(
+        &self,
+        ctx: &impl InvokeContext,
+        per_zone_sensitivity: bool,
+        max_zones: usize,
+        zone_known: impl Fn(u16) -> bool,
+    ) -> Result<(), Error> {
+        const INVALID_ZONE: u8 = 5;
+        let fab_idx = ctx.cmd().fab_idx;
+        let data = ctx.data();
+        let fields = data.r#struct()?;
+        let connection_id = fields.ctx(0)?.u16()?;
+        let zones = fields.find_ctx(1)?;
+        let sensitivity = fields.find_ctx(2)?;
+        let stored = self
+            .state
+            .lock(|cell| {
+                cell.borrow()
+                    .connections
+                    .iter()
+                    .find(|c| c.connection_id == connection_id && c.fabric_index == fab_idx)
+                    .map(|c| c.transport_options.clone())
+            })
+            .ok_or(Error::from(ErrorCode::NotFound))?;
+        let options = TransportOptionsStruct::new(TLVElement::new(&stored));
+        if options.trigger_options()?.trigger_type()? != TransportTriggerTypeEnum::Motion {
+            return Err(ErrorCode::InvalidCommand.into());
+        }
+        if !sensitivity.is_empty() {
+            if per_zone_sensitivity {
+                return Err(ErrorCode::InvalidCommand.into());
+            }
+            if sensitivity.null().is_err() && !(1..=10).contains(&sensitivity.u8()?) {
+                return Err(ErrorCode::ConstraintError.into());
+            }
+        }
+        if !zones.is_empty() && zones.null().is_err() {
+            let list = zones.array().map_err(|_| Error::from(ErrorCode::InvalidCommand))?;
+            let mut ids: Vec<Option<u16>, 32> = Vec::new();
+            for z in list.iter() {
+                let _ = ids.push(TransportZoneOptionsStruct::new(z?).zone()?.into_option());
+            }
+            if ids.len() > max_zones || list.iter().count() > ids.len() {
+                return Err(ErrorCode::DynamicConstraintError.into());
+            }
+            for (i, z) in list.iter().enumerate() {
+                let z = TransportZoneOptionsStruct::new(z?);
+                if ids[..i].contains(&ids[i]) {
+                    return Err(ErrorCode::AlreadyExists.into());
+                }
+                match (per_zone_sensitivity, z.sensitivity()?) {
+                    (true, None) | (false, Some(_)) => return Err(ErrorCode::InvalidCommand.into()),
+                    (true, Some(s)) if !(1..=10).contains(&s) => return Err(ErrorCode::ConstraintError.into()),
+                    _ => {}
+                }
+            }
+            if ids.iter().flatten().any(|id| !zone_known(*id)) {
+                ctx.cmd().set_cluster_status(core::num::NonZeroU8::new(INVALID_ZONE));
+                return Err(ErrorCode::Failure.into());
+            }
+        }
+
+        // The options again, with the trigger options' zones (1) and sensitivity (2) replaced.
+        let mut buf = [0u8; MAX_TRANSPORT_OPTIONS_BYTES];
+        let mut wb = WriteBuf::new(&mut buf);
+        wb.start_struct(&TLVTag::Anonymous)?;
+        for e in TLVElement::new(&stored).r#struct()?.iter() {
+            let e = e?;
+            let TLVTag::Context(tag) = e.tag()? else { continue };
+            if tag != 5 {
+                e.to_tlv(&TLVTag::Context(tag), &mut wb)?;
+                continue;
+            }
+            wb.start_struct(&TLVTag::Context(5))?;
+            for t in e.r#struct()?.iter() {
+                let t = t?;
+                let TLVTag::Context(ttag) = t.tag()? else { continue };
+                if (ttag == 1 && !zones.is_empty()) || (ttag == 2 && !sensitivity.is_empty()) {
+                    continue;
+                }
+                t.to_tlv(&TLVTag::Context(ttag), &mut wb)?;
+            }
+            if !zones.is_empty() {
+                zones.to_tlv(&TLVTag::Context(1), &mut wb)?;
+            }
+            if !sensitivity.is_empty() {
+                sensitivity.to_tlv(&TLVTag::Context(2), &mut wb)?;
+            }
+            wb.end_container()?;
+        }
+        wb.end_container()?;
+        let mut updated: Vec<u8, MAX_TRANSPORT_OPTIONS_BYTES> = Vec::new();
+        updated
+            .extend_from_slice(wb.as_slice())
+            .map_err(|_| Error::from(ErrorCode::ResourceExhausted))?;
+
+        self.hooks
+            .on_update_motion_zones(connection_id, &TransportOptionsStruct::new(TLVElement::new(&updated)))
+            .await
+            .map_err(|e| hook_error(ctx, e))?;
+        self.state.lock(|cell| {
+            if let Some(c) = cell
+                .borrow_mut()
+                .connections
+                .iter_mut()
+                .find(|c| c.connection_id == connection_id)
+            {
+                c.transport_options = updated;
+            }
+        });
+        ctx.notify_own_attr_changed(AttributeId::CurrentConnections as _);
+        Ok(())
+    }
+
     fn capture_options(
         &self,
         options: &TransportOptionsStruct<'_>,
@@ -793,6 +1008,10 @@ where
             .on_allocate(connection_id, fab_idx, &request)
             .await
             .map_err(|e| hook_error(&ctx, e))?;
+        let stored_options = match self.hooks.resolved_streams(connection_id) {
+            (None, None) => stored_options,
+            (video, audio) => with_streams(&stored_options, video, audio)?,
+        };
 
         let pushed = self.state.lock(|cell| {
             let mut state = cell.borrow_mut();

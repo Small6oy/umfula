@@ -19,7 +19,8 @@
 //!
 //! Started from rs-matter's `webrtc_camera` example (Apache-2.0). The picture, sound and snapshots come from umfula over
 //! its media socket (`media.rs`); WebRTC is str0m. Clusters on endpoint 1: Camera AV Stream Management (video, audio,
-//! snapshots) and WebRTC Transport Provider.
+//! snapshots), WebRTC Transport Provider, Push AV Stream Transport (recordings, `recording.rs`) and Zone Management
+//! (motion zones, `zones.rs`).
 //!
 //! All on one thread: `matter.run`, mDNS, the responder and the interaction model are joined in one `select` with
 //! `drive`, a `LocalExecutor` that runs one `session_loop` per WebRTC session. The `WebRtcHooks` methods run on the
@@ -86,6 +87,7 @@ mod media;
 mod mdns;
 mod recording;
 mod tls;
+mod zones;
 
 // ---------------------------------------------------------------------------
 // Handler sizing
@@ -981,6 +983,8 @@ static TCP_BUFFERS: StaticCell<rs_matter::transport::network::tcp::TcpNetworkBuf
 static STATE: StaticCell<InteractionModelState> = StaticCell::new();
 static WEBRTC: StaticCell<WebRtc> = StaticCell::new();
 static TLS_STORE: StaticCell<tls::TlsStore> = StaticCell::new();
+static ZONE_HOOKS: StaticCell<zones::ZoneHooks> = StaticCell::new();
+static ZONE_MGMT: StaticCell<zones::ZoneMgmt> = StaticCell::new();
 static TLS_CERT: StaticCell<tls::TlsCertHandler> = StaticCell::new();
 static TLS_CLIENT: StaticCell<tls::TlsClientHandler> = StaticCell::new();
 /// At most this many push transports (recordings to a server) at once.
@@ -1114,8 +1118,26 @@ fn main() -> Result<(), Error> {
     let tls_store: &'static tls::TlsStore = TLS_STORE.init(tls::TlsStore::load(args.kvs.with_file_name("tls.json")));
     let tls_cert = TLS_CERT.init(tls::TlsCertHandler::new(Dataver::new_rand(&mut rand), tls_store));
     let tls_client = TLS_CLIENT.init(tls::TlsClientHandler::new(Dataver::new_rand(&mut rand), tls_store));
+    // Motion zones (zones.rs), kept next to the Matter state.
+    let zone_hooks: &'static zones::ZoneHooks = ZONE_HOOKS.init(zones::ZoneHooks::new(args.kvs.with_file_name("zones.json")));
+    let zone_mgmt: &'static zones::ZoneMgmt = ZONE_MGMT.init(zones::ZoneMgmt::new(
+        Dataver::new_rand(&mut rand),
+        1,
+        zones::config(sensor_w, sensor_h),
+        zones::FEATURES,
+        zone_hooks,
+    ));
+    zone_hooks.load(zone_mgmt);
+    zones::TABLE.set(zone_hooks).ok();
+    let zone_max = zones::config(sensor_w, sensor_h).two_d_cartesian_max;
     // Push AV: recordings uploaded to a controller's server (recording.rs).
     let (rec_tx, rec_rx) = async_channel::unbounded::<recording::RecEvent>();
+    if let Some(pipe) = args.app_pipe.clone() {
+        let tx = rec_tx.clone();
+        zones::read_app_pipe(pipe, move |zone| {
+            let _ = tx.try_send(recording::RecEvent::Zone(zone));
+        });
+    }
     let cam_av_ref: &'static CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV, 2> = cam_av;
     let streams = recording::Streams {
         videos: Box::new(move || cam_av_ref.video_streams().iter().cloned().collect()),
@@ -1138,7 +1160,7 @@ fn main() -> Result<(), Error> {
         matter,
         &crypto,
         buffers,
-        data_model(matter, rand, webrtc, cam_av, tls_cert, tls_client, push_av),
+        data_model(matter, rand, webrtc, cam_av, tls_cert, tls_client, push_av, zone_mgmt),
         &kv,
         state,
     );
@@ -1197,6 +1219,7 @@ fn main() -> Result<(), Error> {
 
     // Push AV: the recorders' Begin/End events, and Continuous pushes starting new sessions.
     let mut recordings = pin!(async {
+        let mut zone_activity = zones::ZoneActivity::default();
         loop {
             let tick = async {
                 async_io::Timer::after(Duration::from_secs(5)).await;
@@ -1213,8 +1236,30 @@ fn main() -> Result<(), Error> {
                         warn!("umfula-matter: PushTransportEnd: {e:?}");
                     }
                 }
-                Some(recording::RecEvent::Motion) => push_hooks.motion(),
-                None => push_hooks.tick(),
+                Some(recording::RecEvent::Motion { on, boxes }) => {
+                    let now = Instant::now();
+                    if on {
+                        let hit = zones::hits(&boxes, &zone_hooks.zones(), zone_max);
+                        let triggered = zone_hooks.triggered_zones();
+                        for z in hit.iter().filter(|z| triggered.contains(z)) {
+                            zone_mgmt.zone_activity(*z, rs_matter::dm::clusters::app::zone_mgmt::ZoneEventTriggeredReasonEnum::Motion);
+                        }
+                        zone_activity.hit(&hit, now);
+                    } else {
+                        zone_activity.clear();
+                    }
+                    push_hooks.motion(on, &zone_activity.active(now));
+                }
+                Some(recording::RecEvent::Zone(zone)) => {
+                    if zone_hooks.triggered_zones().contains(&zone) {
+                        zone_mgmt.zone_activity(zone, rs_matter::dm::clusters::app::zone_mgmt::ZoneEventTriggeredReasonEnum::Motion);
+                    }
+                    push_hooks.zone_motion(zone);
+                }
+                None => {
+                    push_hooks.watch_zones(!zone_hooks.triggered_zones().is_empty());
+                    push_hooks.tick();
+                }
             }
         }
         #[allow(unreachable_code)]
@@ -1229,6 +1274,11 @@ fn main() -> Result<(), Error> {
 // ---------------------------------------------------------------------------
 // Node + handler wiring
 // ---------------------------------------------------------------------------
+
+/// Push AV Stream Transport with PerZoneSensitivity: each motion zone of a transport has its own sensitivity, as
+/// the connectedhomeip camera app (and its certification tests) have it.
+const PUSH_AV_CLUSTER: rs_matter::dm::Cluster<'static> =
+    PushAv::CLUSTER.with_features(rs_matter::dm::clusters::decl::push_av_stream_transport::Feature::PER_ZONE_SENSITIVITY.bits());
 
 const NODE: Node<'static> = Node {
     endpoints: &[
@@ -1249,12 +1299,14 @@ const NODE: Node<'static> = Node {
                 groups::GroupsHandler::CLUSTER,
                 CameraAvStreamHandler::<Str0mCamHooks, CAM_AV_NV, 2>::CLUSTER_VIDEO_AUDIO_SPEAKER_SNAPSHOT,
                 WebRtc::CLUSTER,
-                PushAv::CLUSTER
+                PUSH_AV_CLUSTER,
+                zones::CLUSTER
             ),
         ),
     ],
 };
 
+#[allow(clippy::too_many_arguments)]
 fn data_model<'a>(
     matter: &'a Matter<'a>,
     mut rand: impl Rng + Copy,
@@ -1262,7 +1314,8 @@ fn data_model<'a>(
     cam_av: &'a CameraAvStreamHandler<'static, Str0mCamHooks, CAM_AV_NV, 2>,
     tls_cert: &'a tls::TlsCertHandler,
     tls_client: &'a tls::TlsClientHandler,
-    push_av: &'a PushAv,
+    push_av: &'static PushAv,
+    zone_mgmt: &'a zones::ZoneMgmt,
 ) -> impl DataModel + 'a {
     (
         NODE,
@@ -1289,7 +1342,11 @@ fn data_model<'a>(
             )
             .chain(
                 |e, c| e == 1 && c == PushAv::CLUSTER.id,
-                rs_matter::dm::clusters::decl::push_av_stream_transport::HandlerAsyncAdaptor(push_av),
+                zones::PushAvAdaptor(push_av),
+            )
+            .chain(
+                |e, c| e == 1 && c == zones::ZoneMgmt::CLUSTER.id,
+                rs_matter::dm::clusters::decl::zone_management::HandlerAsyncAdaptor(zone_mgmt),
             )
             .chain(
                 |e, c| e == 0 && c == tls::TlsCertHandler::CLUSTER.id,
@@ -1325,6 +1382,8 @@ struct Args {
     vendor: String,
     product: String,
     serial: String,
+    /// The SDK certification tests' app pipe (zones.rs; umfula never gives it).
+    app_pipe: Option<std::path::PathBuf>,
 }
 
 impl Args {
@@ -1337,6 +1396,7 @@ impl Args {
             vendor: "umfula".into(),
             product: "umfula camera".into(),
             serial: "1".into(),
+            app_pipe: None,
         };
         let mut it = std::env::args().skip(1);
         while let Some(k) = it.next() {
@@ -1350,6 +1410,7 @@ impl Args {
                 "--vendor-name" => a.vendor = v(),
                 "--product-name" => a.product = v(),
                 "--serial-number" => a.serial = v(),
+                "--app-pipe" => a.app_pipe = Some(v().into()),
                 _ => {
                     let _ = v();
                 }

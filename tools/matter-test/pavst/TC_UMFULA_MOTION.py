@@ -306,7 +306,7 @@ class TC_UMFULA_MOTION(MatterTestCommissionedDevice, AVSMTestBase, PAVSTIUtils):
             "audioStreams": [{"audioStreamID": audioStreamId, "audioStreamName": audioStreamName}],
             "TLSEndpointID": self.tlsEndpointId,
             "url": f"https://{self.host_ip}:1234/streams/{uploadStreamId}/",
-            "triggerOptions": {"triggerType": pushavCluster.Enums.TransportTriggerTypeEnum.kMotion, "maxPreRollLen": 4000, "motionTimeControl": {"initialDuration": 8, "augmentationDuration": 4, "maxDuration": 20, "blindDuration": 2}},
+            "triggerOptions": {"triggerType": pushavCluster.Enums.TransportTriggerTypeEnum.kMotion, "maxPreRollLen": 4000, "motionZones": [], "motionTimeControl": {"initialDuration": 8, "augmentationDuration": 4, "maxDuration": 20, "blindDuration": 2}},
             "ingestMethod": pushavCluster.Enums.IngestMethodsEnum.kCMAFIngest,
             "containerFormat": pushavCluster.Enums.ContainerFormatEnum.kCmaf,
             "containerOptions": {

@@ -159,6 +159,9 @@ struct Camera {
     seen: Seen,
     /// Recent sets: when, and each box's class and centre (0-1 of the frame).
     history: VecDeque<(Instant, Boxes)>,
+    /// Boxes of the objects confirmed moving lately: when, and x0, y0, x1, y1 (0-1 of the frame). For
+    /// connectors that test detection zones (Matter Zone Management).
+    moving: VecDeque<(Instant, [f32; 4])>,
 }
 
 #[derive(Default)]
@@ -287,6 +290,22 @@ impl Motion {
         }
         st.asked.insert(stream.to_string(), (now, reply));
         reply
+    }
+
+    /// Where the moving objects are now (x0, y0, x1, y1, 0-1 of the frame), when the camera's own
+    /// detections are the source; empty otherwise (Frigate's boxes are not used).
+    pub fn moving_boxes(&self, stream: &str) -> Vec<[f32; 4]> {
+        let cam = match self.choice(stream) {
+            Choice::Camera(name) => name.unwrap_or_else(|| stream.to_string()),
+            Choice::Auto => stream.to_string(),
+            Choice::Frigate(_) | Choice::Off => return Vec::new(),
+        };
+        let now = Instant::now();
+        let st = self.state.lock().unwrap();
+        st.cameras
+            .get(&cam)
+            .map(|c| c.moving.iter().filter(|(t, _)| now.duration_since(*t) <= FRESH).map(|(_, b)| *b).collect())
+            .unwrap_or_default()
     }
 
     fn camera_reply(st: &State, cam: &str, now: Instant) -> Option<Reply> {
@@ -435,7 +454,11 @@ fn camera_set(c: &mut Camera, v: &Value, now: Instant) {
             .fold(f32::INFINITY, f32::min);
         if (MIN_MOVE..=MAX_JUMP).contains(&nearest) {
             c.seen.hit[class] = Some(now);
+            c.moving.push_back((now, [x0 as f32 / w, y0 as f32 / h, x1 as f32 / w, y1 as f32 / h].map(|v| v.clamp(0.0, 1.0))));
         }
+    }
+    while c.moving.front().is_some_and(|(t, _)| now.duration_since(*t) > FRESH) {
+        c.moving.pop_front();
     }
     c.history.push_back((now, boxes));
     while c.history.front().is_some_and(|(t, _)| now.duration_since(*t) > MOVE_WITHIN) {
@@ -616,6 +639,22 @@ mod tests {
         assert!(r.motion);
         assert_eq!(r.class_mask, 1);
         assert!(!c.seen.reply("camera", t0 + Duration::from_millis(3000)).motion, "goes quiet");
+    }
+
+    #[test]
+    fn moving_objects_keep_their_boxes_for_zones() {
+        let t0 = Instant::now();
+        let mut c = Camera::default();
+        feed(&mut c, t0, 0, &[("person", 36, true, 460.0, 110.0)]);
+        assert!(c.moving.is_empty(), "a first sighting is not moving yet");
+        feed(&mut c, t0, 1000, &[("person", 38, true, 380.0, 95.0), ("vehicle", 40, false, 100.0, 300.0)]);
+        // Only the walker's box, 0-1 of the frame (x 360-400 of 640, y 55-135 of 360).
+        assert_eq!(c.moving.len(), 1);
+        let b = c.moving[0].1;
+        assert!((b[0] - 360.0 / 640.0).abs() < 1e-4 && (b[3] - 135.0 / 360.0).abs() < 1e-4, "{b:?}");
+        // Gone once it is no longer fresh.
+        feed(&mut c, t0, 3000, &[]);
+        assert!(c.moving.is_empty());
     }
 
     #[test]

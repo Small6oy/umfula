@@ -129,6 +129,26 @@ pub struct Frame {
     pub data: Vec<u8>,
 }
 
+/// A MOTION message: `on`, `off` or `none`, `on` with the moving objects' boxes after a space
+/// (`x0,y0,x1,y1;...`, 0-1 of the frame).
+fn motion_message(body: &[u8]) -> (Option<bool>, Vec<[f32; 4]>) {
+    let text = String::from_utf8_lossy(body);
+    let (word, rest) = text.split_once(' ').unwrap_or((&text, ""));
+    let state = match word {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    };
+    let boxes = rest
+        .split(';')
+        .filter_map(|b| {
+            let v: Vec<f32> = b.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            <[f32; 4]>::try_from(v).ok()
+        })
+        .collect();
+    (state, boxes)
+}
+
 fn read_msg(s: &mut UnixStream) -> std::io::Result<(u8, u8, i64, Vec<u8>)> {
     let mut h = [0u8; 16];
     s.read_exact(&mut h)?;
@@ -258,19 +278,15 @@ impl Media {
 impl Media {
     /// Follows the stream's motion (`MOTION <stream>`): `f` gets each state (Some(moving), None = no motion
     /// source) and says whether to go on; `keep` is asked every 2 s even when nothing changes.
-    pub fn follow_motion(&self, mut f: impl FnMut(Option<bool>) -> bool, keep: impl Fn() -> bool) -> std::io::Result<()> {
+    pub fn follow_motion(&self, mut f: impl FnMut(Option<bool>, Vec<[f32; 4]>) -> bool, keep: impl Fn() -> bool) -> std::io::Result<()> {
         let mut s = UnixStream::connect(&self.socket)?;
-        s.write_all(format!("MOTION {}\n", self.stream).as_bytes())?;
+        s.write_all(format!("MOTION {} boxes\n", self.stream).as_bytes())?;
         s.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
         loop {
             match read_msg(&mut s) {
                 Ok((MOTION, _, _, body)) => {
-                    let state = match body.as_slice() {
-                        b"on" => Some(true),
-                        b"off" => Some(false),
-                        _ => None,
-                    };
-                    if !f(state) {
+                    let (state, boxes) = motion_message(&body);
+                    if !f(state, boxes) {
                         return Ok(());
                     }
                 }
