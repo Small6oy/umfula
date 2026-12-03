@@ -184,6 +184,12 @@ impl CameraAvStreamHooks for Str0mCamHooks {
             }
         }
     }
+
+    fn speaker_changed(&self, muted: bool, volume: u8) {
+        // The camera's own speaker volume stays as set on the camera; muting drops talk audio here.
+        info!("umfula-matter: speaker muted={muted} volume={volume}");
+        media::SPEAKER_MUTED.store(muted, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -337,6 +343,10 @@ async fn session_loop(session: NewSession) {
     let mut audio_pt: Option<Pt> = None;
     let mut sound: Option<async_channel::Receiver<media::Frame>> = None;
     let mut sound_t0: Option<i64> = None;
+    // Talk: the controller's voice (Opus on the audio track) to the camera's speaker, opened on the first packet.
+    let mut talk: Option<async_channel::Sender<(i64, Vec<u8>)>> = None;
+    let mut talk_failed = false;
+    let talk_t0 = Instant::now();
 
     let mut buf = vec![0u8; 2048];
     let mut end_reason = WebRTCEndReasonEnum::ICEFailed;
@@ -541,6 +551,27 @@ async fn session_loop(session: NewSession) {
                         }
                     }
                 }
+                Event::MediaData(d) if d.params.spec().codec == Codec::Opus && !talk_failed => {
+                    if media::SPEAKER_MUTED.load(std::sync::atomic::Ordering::Relaxed) {
+                        continue;
+                    }
+                    let Some(m) = media.as_ref() else { continue };
+                    let tx = talk.get_or_insert_with(|| {
+                        let (tx, rx) = async_channel::bounded(100);
+                        m.talk(rx);
+                        info!("umfula-matter[{id}]: the controller talks ({:?})", d.params.spec().codec);
+                        tx
+                    });
+                    let ts_us = d.network_time.saturating_duration_since(talk_t0).as_micros() as i64;
+                    match tx.try_send((ts_us, d.data)) {
+                        Ok(()) | Err(async_channel::TrySendError::Full(_)) => {}
+                        Err(async_channel::TrySendError::Closed(_)) => {
+                            // umfula could not reach the camera's speaker: stop trying for this session.
+                            talk_failed = true;
+                            talk = None;
+                        }
+                    }
+                }
                 other => {
                     log::debug!("umfula-matter[{id}]: str0m event {other:?}");
                 }
@@ -711,6 +742,14 @@ impl WebRtcHooks for Str0mHooks {
             WebRtcError::DynamicConstraint
         })?;
         let answer_sdp = answer.to_sdp_string();
+        let dirs = |sdp: &str| {
+            sdp.lines()
+                .filter(|l| l.starts_with("m=") || matches!(l.trim(), "a=sendrecv" | "a=sendonly" | "a=recvonly" | "a=inactive"))
+                .map(|l| l.split(' ').next().unwrap_or("").trim().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        info!("umfula-matter: session {session_id} offer [{}] answer [{}]", dirs(sdp), dirs(&answer_sdp));
 
         // Plumb the session over to the driver task.
         let (remote_cand_tx, remote_cand_rx) = async_channel::unbounded();
@@ -1025,12 +1064,21 @@ fn main() -> Result<(), Error> {
             supported_sample_rates: &[48_000],
             supported_bit_depths: &[16],
         }),
+        // Talk: the controller's Opus goes to the camera's speaker through its RTSP backchannel (umfula).
+        // Half duplex: the cameras have no echo cancellation.
+        speaker_capabilities: Some(rs_matter::dm::clusters::app::cam_av_stream::AudioCapabilitiesConfig {
+            max_channels: 1,
+            supported_codecs: &[rs_matter::dm::clusters::app::cam_av_stream::AudioCodecEnum::OPUS],
+            supported_sample_rates: &[48_000],
+            supported_bit_depths: &[16],
+        }),
+        two_way_talk: rs_matter::dm::clusters::app::cam_av_stream::TwoWayTalkSupportTypeEnum::HalfDuplex,
     };
     let cam_av = CAM_AV.init(CameraAvStreamHandler::new(
         Dataver::new_rand(&mut rand),
         1,
         cam_av_config,
-        (rs_matter::dm::clusters::app::cam_av_stream::Feature::VIDEO | rs_matter::dm::clusters::app::cam_av_stream::Feature::AUDIO | rs_matter::dm::clusters::app::cam_av_stream::Feature::SNAPSHOT).bits(),
+        (rs_matter::dm::clusters::app::cam_av_stream::Feature::VIDEO | rs_matter::dm::clusters::app::cam_av_stream::Feature::AUDIO | rs_matter::dm::clusters::app::cam_av_stream::Feature::SPEAKER | rs_matter::dm::clusters::app::cam_av_stream::Feature::SNAPSHOT).bits(),
         Str0mCamHooks { media: shared.media.clone() },
     ));
     // One live-view stream allocated at start (the camera's main stream), so AllocatedVideoStreams is not empty.
@@ -1130,7 +1178,7 @@ const NODE: Node<'static> = Node {
             clusters!(
                 desc::DescHandler::CLUSTER,
                 groups::GroupsHandler::CLUSTER,
-                CameraAvStreamHandler::<Str0mCamHooks, CAM_AV_NV, 2>::CLUSTER_VIDEO_AUDIO_SNAPSHOT,
+                CameraAvStreamHandler::<Str0mCamHooks, CAM_AV_NV, 2>::CLUSTER_VIDEO_AUDIO_SPEAKER_SNAPSHOT,
                 WebRtc::CLUSTER
             ),
         ),

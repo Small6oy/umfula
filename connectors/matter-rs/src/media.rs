@@ -1,5 +1,6 @@
 //! Frames from umfula's media socket (`src/media.rs` in umfula): `OPEN <stream>`, then INFO;
-//! `PLAY`, then FRAME messages until the connection closes. A message is a 16-byte header (type
+//! `PLAY`, then FRAME messages until the connection closes. Talk: `TALK <stream>`, then INFO (or END: no
+//! backchannel), then TALK messages from the connector (one Opus packet each). A message is a 16-byte header (type
 //! u8, flags u8, 0 u16, length u32 BE, timestamp in microseconds i64 BE) and its payload.
 
 use std::io::{Read, Write};
@@ -117,6 +118,50 @@ impl Media {
                 _ => {}
             }
         }
+    }
+}
+
+/// Talk, connector to umfula: one Opus packet for the camera's speaker.
+const TALK: u8 = 6;
+
+/// The controller muted the speaker (`SpeakerMuted`): talk audio is dropped.
+pub static SPEAKER_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl Media {
+    /// Sends the controller's voice to the camera's speaker through umfula (`TALK <stream>`, then TALK
+    /// messages: one Opus packet each, timestamp in microseconds) on a thread of its own, until `rx`
+    /// closes or umfula ends it (the camera has no backchannel). Closing the connection ends the
+    /// camera's backchannel session.
+    pub fn talk(&self, rx: async_channel::Receiver<(i64, Vec<u8>)>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            match me.talk_pump(&rx) {
+                Ok(n) => log::info!("umfula-matter: talk to {} ended, {n} packets", me.stream),
+                Err(e) => log::warn!("umfula-matter: talk to {} failed: {e}", me.stream),
+            }
+            rx.close();
+        });
+    }
+
+    fn talk_pump(&self, rx: &async_channel::Receiver<(i64, Vec<u8>)>) -> std::io::Result<u64> {
+        let mut s = UnixStream::connect(&self.socket)?;
+        s.write_all(format!("TALK {}\n", self.stream).as_bytes())?;
+        let (kind, _, _, body) = read_msg(&mut s)?;
+        if kind != INFO {
+            return Err(std::io::Error::other(String::from_utf8_lossy(&body).to_string()));
+        }
+        log::info!("umfula-matter: talking to {} ({})", self.stream, String::from_utf8_lossy(&body).trim());
+        let mut sent = 0u64;
+        while let Ok((ts_us, data)) = rx.recv_blocking() {
+            let mut h = [0u8; 16];
+            h[0] = TALK;
+            h[4..8].copy_from_slice(&(data.len() as u32).to_be_bytes());
+            h[8..16].copy_from_slice(&ts_us.to_be_bytes());
+            s.write_all(&h)?;
+            s.write_all(&data)?;
+            sent += 1;
+        }
+        Ok(sent)
     }
 }
 
