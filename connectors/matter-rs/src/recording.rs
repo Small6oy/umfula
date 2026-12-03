@@ -116,27 +116,27 @@ fn parse_options(o: &TransportOptionsStruct<'_>) -> Result<Options, PushAvError>
     }
     let mut video = None;
     let mut audio = None;
-    if let Some(list) = o.video_streams().map_err(bad)? {
-        if let Some(v) = list.iter().next() {
-            let v = v.map_err(bad)?;
-            video = Some((v.video_stream_id().map_err(bad)?, v.video_stream_name().map_err(bad)?.to_string()));
-        }
+    if let Some(list) = o.video_streams().map_err(bad)?
+        && let Some(v) = list.iter().next()
+    {
+        let v = v.map_err(bad)?;
+        video = Some((v.video_stream_id().map_err(bad)?, v.video_stream_name().map_err(bad)?.to_string()));
     }
-    if video.is_none() {
-        if let Some(id) = o.video_stream_id().map_err(bad)? {
-            video = Some((id.into_option().unwrap_or(u16::MAX), "video".to_string()));
-        }
+    if video.is_none()
+        && let Some(id) = o.video_stream_id().map_err(bad)?
+    {
+        video = Some((id.into_option().unwrap_or(u16::MAX), "video".to_string()));
     }
-    if let Some(list) = o.audio_streams().map_err(bad)? {
-        if let Some(a) = list.iter().next() {
-            let a = a.map_err(bad)?;
-            audio = Some((a.audio_stream_id().map_err(bad)?, a.audio_stream_name().map_err(bad)?.to_string()));
-        }
+    if let Some(list) = o.audio_streams().map_err(bad)?
+        && let Some(a) = list.iter().next()
+    {
+        let a = a.map_err(bad)?;
+        audio = Some((a.audio_stream_id().map_err(bad)?, a.audio_stream_name().map_err(bad)?.to_string()));
     }
-    if audio.is_none() {
-        if let Some(id) = o.audio_stream_id().map_err(bad)? {
-            audio = Some((id.into_option().unwrap_or(u16::MAX), "audio".to_string()));
-        }
+    if audio.is_none()
+        && let Some(id) = o.audio_stream_id().map_err(bad)?
+    {
+        audio = Some((id.into_option().unwrap_or(u16::MAX), "audio".to_string()));
     }
     let container = o.container_options().map_err(bad)?;
     if container.container_type().map_err(bad)? != ContainerFormatEnum::CMAF || o.ingest_method().map_err(bad)? != IngestMethodsEnum::CMAFIngest {

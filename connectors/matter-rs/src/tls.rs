@@ -378,11 +378,11 @@ impl cert::ClusterAsyncHandler for TlsCertHandler {
         match builder {
             ArrayAttributeRead::ReadAll(mut b) => {
                 for r in &rows {
-                    b = write_root(b.push()?, r, true)?;
+                    b = write_root(b.push()?, r, attr.large_payload)?;
                 }
                 b.end()
             }
-            ArrayAttributeRead::ReadOne(i, b) => write_root(b, rows.get(i as usize).ok_or(err(ErrorCode::ConstraintError))?, true),
+            ArrayAttributeRead::ReadOne(i, b) => write_root(b, rows.get(i as usize).ok_or(err(ErrorCode::ConstraintError))?, attr.large_payload),
             ArrayAttributeRead::ReadNone(b) => b.end(),
         }
     }
@@ -398,11 +398,11 @@ impl cert::ClusterAsyncHandler for TlsCertHandler {
         match builder {
             ArrayAttributeRead::ReadAll(mut b) => {
                 for c in &rows {
-                    b = write_client(b.push()?, c, true)?;
+                    b = write_client(b.push()?, c, attr.large_payload)?;
                 }
                 b.end()
             }
-            ArrayAttributeRead::ReadOne(i, b) => write_client(b, rows.get(i as usize).ok_or(err(ErrorCode::ConstraintError))?, true),
+            ArrayAttributeRead::ReadOne(i, b) => write_client(b, rows.get(i as usize).ok_or(err(ErrorCode::ConstraintError))?, attr.large_payload),
             ArrayAttributeRead::ReadNone(b) => b.end(),
         }
     }
