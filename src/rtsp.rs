@@ -233,7 +233,13 @@ struct Conn {
     backlog: Vec<Arc<Item>>,
     out: Vec<u8>,
     backchannel: Option<Backchannel>,
+    /// When something was last written to the client, and when the last media frame came.
+    last_write: tokio::time::Instant,
+    last_frame: tokio::time::Instant,
 }
+
+/// Silence after which a playing client gets an RTCP keepalive (and again at this interval).
+const KEEPALIVE: Duration = Duration::from_secs(2);
 
 enum Flow {
     Continue,
@@ -245,6 +251,7 @@ enum Event {
     Item(Result<Arc<Item>, RecvError>),
     TracksChanged,
     Kicked,
+    Keepalive,
 }
 
 impl Conn {
@@ -263,6 +270,8 @@ impl Conn {
             backlog: Vec::new(),
             out: Vec::with_capacity(64 * 1024),
             backchannel: None,
+            last_write: tokio::time::Instant::now(),
+            last_frame: tokio::time::Instant::now(),
         }
     }
 
@@ -297,11 +306,22 @@ impl Conn {
                 let Some(sub) = self.sub.as_mut() else {
                     bail!("playing without a stream");
                 };
+                // Keepalives only while the camera may still come back: after the stream's
+                // stall time the source counts as lost and the client is let go quiet.
+                let window = Duration::from_secs(sub.stream.cfg.stall_secs.max(5) + 5);
+                let (last_frame, last_write) = (self.last_frame, self.last_write);
+                let keepalive = async move {
+                    if last_frame.elapsed() >= window {
+                        return std::future::pending().await;
+                    }
+                    tokio::time::sleep_until(last_write + KEEPALIVE).await
+                };
                 tokio::select! {
                     n = rd.read_buf(&mut buf) => Event::Read(n?),
                     item = sub.rx.recv() => Event::Item(item),
                     _ = sub.info.changed() => Event::TracksChanged,
                     _ = sub.client.kick.notified() => Event::Kicked,
+                    _ = keepalive => Event::Keepalive,
                 }
             };
             match event {
@@ -320,8 +340,26 @@ impl Conn {
                 Event::Item(Err(RecvError::Closed)) => bail!("stream ended"),
                 Event::TracksChanged => bail!("source changed its tracks"),
                 Event::Kicked => bail!("client settings changed on the page"),
+                Event::Keepalive => self.keepalive(&mut wr).await?,
             }
         }
+    }
+
+    /// An empty RTCP receiver report on each track the client set up.
+    async fn keepalive(&mut self, wr: &mut OwnedWriteHalf) -> anyhow::Result<()> {
+        self.out.clear();
+        for t in self.tracks.iter().flatten() {
+            t.packetizer.keepalive(t.rtcp_channel, &mut self.out);
+        }
+        self.last_write = tokio::time::Instant::now();
+        if self.out.is_empty() {
+            return Ok(());
+        }
+        debug!(peer = %self.peer, "source silent: RTCP keepalive");
+        tokio::time::timeout(self.write_timeout, wr.write_all(&self.out))
+            .await
+            .context("client is not reading")??;
+        Ok(())
     }
 
     /// A packet on the backchannel track goes to the camera (its talker starts on the first one).
@@ -372,6 +410,7 @@ impl Conn {
                     self.need_key = false;
                 }
                 t.packetizer.push(t.rtp_channel, *timestamp, data, &mut self.out);
+                self.last_frame = tokio::time::Instant::now();
             }
             Item::SenderReport { track, ntp, timestamp } => {
                 let Some(Some(t)) = self.tracks.get(*track) else {
@@ -387,6 +426,7 @@ impl Conn {
         tokio::time::timeout(self.write_timeout, wr.write_all(&self.out))
             .await
             .context("client is not reading")??;
+        self.last_write = tokio::time::Instant::now();
         if let Some(sub) = &self.sub {
             sub.client.bytes.fetch_add(self.out.len() as u64, Ordering::Relaxed);
             if matches!(item, Item::Frame { .. }) {
