@@ -617,15 +617,17 @@ function chart(key, two, labelA, labelB) {
 }
 // ---- conversion: what a client accepts and what it gets
 const CODEC_OUT = { h264: 'H.264', h265: 'H.265', aac: 'AAC', opus: 'Opus', pcma: 'G.711', pcmu: 'G.711' };
-// A link's hover label: "H.264 → H.265 · AAC" when converted, else what the stream sends, "H.264 1440p · AAC 16 kHz".
+// A link's hover label: the codecs it carries, the same way for as sent and converted, "H.265 1440p · AAC 16 kHz".
 function linkLabel(l) {
-  if (l.conv) {
-    const t = (l.conv.plan && l.conv.plan.tracks) || [];
-    return t.filter(x => x.action !== 'drop').map(x => x.action === 'copy' ? x.from
-      : x.from === x.to ? x.to + (x.max_height ? ' ' + x.max_height + 'p' : x.kbps ? ' ' + x.kbps + ' kbit/s' : '')
-      : x.from + ' → ' + x.to + (x.max_height ? ' ' + x.max_height + 'p' : '')).join(' · ') || 'converted';
-  }
   const s = l.s;
+  if (l.conv) {
+    // A converted link: the conversion's own tracks once it runs, else the plan's targets.
+    const c = s && (s.conversions || []).find(c => c.spec === l.conv.spec);
+    const h = (l.conv.plan && ((l.conv.plan.tracks || []).find(x => x.media === 'video') || {}).max_height) || (s && s.height);
+    if (c && (c.tracks || []).length) return c.tracks.map(t => trackLabel(t, h).text).join(' · ');
+    const t = (l.conv.plan && l.conv.plan.tracks) || [];
+    return t.filter(x => x.action !== 'drop').map(x => (x.action === 'copy' ? x.from : x.to) + (x.media === 'video' && h ? ' ' + h + 'p' : '')).join(' · ') || 'converted';
+  }
   if (!s || !(s.tracks || []).length) return 'codec not known yet';
   return s.tracks.map(t => trackLabel(t, s.height).text).join(' · ');
 }
