@@ -1117,6 +1117,9 @@ struct EditClientRequest {
     /// What the client accepts (`h265.720p.aac`); present and empty = as is.
     #[serde(default)]
     format: Option<String>,
+    /// HomeKit: HomeKit Secure Video 3 on or off.
+    #[serde(default)]
+    hksv3: Option<bool>,
 }
 
 /// Changes an added client's name, stream or address. Its output type is
@@ -1136,7 +1139,7 @@ async fn edit_client(
         .address
         .map(|a| Some(a.trim().to_string()).filter(|a| !a.is_empty()));
     let format_changed = req.format.is_some();
-    match app.clients.update(&id, req.name.as_deref(), req.stream.as_deref(), address, req.format.map(Some)) {
+    match app.clients.update(&id, req.name.as_deref(), req.stream.as_deref(), address, req.format.map(Some), req.hksv3) {
         Ok(c) => {
             if format_changed {
                 sync_wants(&app, &_guard);

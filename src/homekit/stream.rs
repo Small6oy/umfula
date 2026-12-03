@@ -50,6 +50,8 @@ pub struct Params {
     pub muted: Arc<AtomicBool>,
     /// The controller's voice for the camera's speaker (its RTSP backchannel), when the camera has one.
     pub talk: Option<TalkParams>,
+    /// HKSV3 multi-tier live view: H.265 (RFC 7798), and frames stamped with the live clock.
+    pub hevc: bool,
 }
 
 /// Talk: the controller sends Opus on the audio socket, SRTP with the audio key, while the talk button is on.
@@ -117,6 +119,35 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// The video packetizer of a live view.
+enum Video {
+    H264(Packetizer),
+    H265(super::h265rtp::Packetizer),
+}
+
+impl Video {
+    fn frame(&mut self, nals: &[&[u8]], ts: u32) -> Vec<Vec<u8>> {
+        match self {
+            Video::H264(p) => p.frame(nals, ts),
+            Video::H265(p) => p.frame(nals, ts),
+        }
+    }
+
+    fn packets(&self) -> u32 {
+        match self {
+            Video::H264(p) => p.packets,
+            Video::H265(p) => p.packets,
+        }
+    }
+
+    fn octets(&self) -> u32 {
+        match self {
+            Video::H264(p) => p.octets,
+            Video::H265(p) => p.octets,
+        }
     }
 }
 
@@ -334,8 +365,8 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>, sent: Arc<std::s
     let Some((track, t)) = info.tracks.iter().enumerate().find(|(_, t)| t.is_video()) else {
         return format!("{} has no video", p.stream);
     };
-    if t.codec != Codec::H264 {
-        return format!("{} is not H.264 and was not converted", p.stream);
+    if t.codec != if p.hevc { Codec::H265 } else { Codec::H264 } {
+        return format!("{} is not {} and was not converted", p.stream, if p.hevc { "H.265" } else { "H.264" });
     }
     // Sound: the stream's Opus track, when the controller asked for Opus.
     let opus = info.tracks.iter().position(|t| !t.is_video() && t.rtpmap.as_deref().is_some_and(|r| r.to_ascii_lowercase().starts_with("opus/")));
@@ -362,10 +393,21 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>, sent: Arc<std::s
     let talk_t0 = Instant::now();
     info!(client = %p.label, stream = %sub.stream.name, to = %p.video_dst, sound = sound.is_some(), talk = talk.is_some(), "HomeKit live view started");
     let mut srtp = Srtp::new(&p.video_key, &p.video_salt);
-    let mut pk = Packetizer::new(p.payload_type, p.video_ssrc, rand::random(), p.mtu);
-    if let Some((sps, pps)) = t.fmtp.as_deref().and_then(crate::h264::parameter_sets_from_fmtp) {
-        pk.set_parameter_sets(&sps, &pps);
-    }
+    let mut pk = if p.hevc {
+        let mut h = super::h265rtp::Packetizer::new(p.payload_type, p.video_ssrc, rand::random(), p.mtu);
+        if let Some((vps, sps, pps)) = t.fmtp.as_deref().and_then(super::h265rtp::params_from_fmtp) {
+            h.set_parameter_sets(&vps, &sps, &pps);
+        }
+        Video::H265(h)
+    } else {
+        let mut pk = Packetizer::new(p.payload_type, p.video_ssrc, rand::random(), p.mtu);
+        if let Some((sps, pps)) = t.fmtp.as_deref().and_then(crate::h264::parameter_sets_from_fmtp) {
+            pk.set_parameter_sets(&sps, &pps);
+        }
+        Video::H264(pk)
+    };
+    // HKSV3: (last source time, last time sent) for stamping with the live clock.
+    let mut stamp: Option<(u32, u32)> = None;
     let ts_offset: u32 = rand::random();
     let started = Instant::now();
     let mut last_rx = Instant::now();
@@ -388,6 +430,7 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>, sent: Arc<std::s
         {
             return "the controller closed its port".into();
         }
+        let cached = !backlog.is_empty();
         let item = if let Some(item) = backlog.pop() {
             Some(item)
         } else {
@@ -430,7 +473,7 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>, sent: Arc<std::s
                 _ = reports.tick() => {
                     if let Some((ts, at)) = last_frame {
                         let now_ts = ts.wrapping_add((at.elapsed().as_micros() as u64 * 9 / 100) as u32);
-                        let mut sr = sender_report(p.video_ssrc, now_ts, pk.packets, pk.octets, SystemTime::now());
+                        let mut sr = sender_report(p.video_ssrc, now_ts, pk.packets(), pk.octets(), SystemTime::now());
                         srtp.protect_rtcp(&mut sr);
                         if let Err(e) = video.send(&sr).await && refused(&e) {
                             refused_since.get_or_insert_with(Instant::now);
@@ -473,7 +516,23 @@ async fn run(hub: Arc<Hub>, p: Params, paused: Arc<AtomicBool>, sent: Arc<std::s
             continue;
         }
         need_key = false;
-        let ts = timestamp.wrapping_add(ts_offset);
+        let ts = if p.hevc {
+            // A viewer plays cached pictures jumpily for the whole view if they keep their old times: they go
+            // out on the live clock, each later than the last; live ones keep the source's spacing.
+            let live = ts_offset.wrapping_add((started.elapsed().as_micros() as u64 * 9 / 100) as u32);
+            let out = match stamp {
+                None => live,
+                Some((_, last)) if cached => if live.wrapping_sub(last) as i32 > 0 { live } else { last.wrapping_add(1) },
+                Some((src, last)) => {
+                    let step = timestamp.wrapping_sub(src);
+                    last.wrapping_add(if step == 0 || step > 90_000 * 5 { 1 } else { step })
+                }
+            };
+            stamp = Some((*timestamp, out));
+            out
+        } else {
+            timestamp.wrapping_add(ts_offset)
+        };
         let nals = crate::rtp::nal_units(data);
         let packets = pk.frame(&nals, ts);
         last_frame = Some((ts, Instant::now()));

@@ -115,6 +115,11 @@ pub struct ClientConfig {
     /// none = the stream as the camera sends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    /// HomeKit: HomeKit Secure Video 3 (iOS/tvOS 27): H.265 live view in tiers and recordings the camera
+    /// uploads itself. Off = the classic HomeKit camera. H.264 streams are converted to H.265 on this
+    /// machine; an H.265 stream goes as it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hksv3: bool,
     /// Seconds since 1970.
     pub created: u64,
 }
@@ -155,6 +160,7 @@ impl ClientConfig {
             address: None,
             sub: None,
             format: None,
+            hksv3: false,
             created: 0,
         }
     }
@@ -350,6 +356,7 @@ impl Clients {
             address: if matches!(out.id, "rtsp" | "onvif") { address } else { None },
             sub: if matches!(out.id, "homekit" | "matter" | "onvif") { sub.filter(|s| s != stream) } else { None },
             format: None,
+            hksv3: false,
             created: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         };
         let mut next = list.clone();
@@ -384,6 +391,7 @@ impl Clients {
         stream: Option<&str>,
         address: Option<Option<String>>,
         format: Option<Option<String>>,
+        hksv3: Option<bool>,
     ) -> Result<ClientConfig, String> {
         let Some(dir) = &self.dir else {
             return Err("adding clients is off: set data_dir in the config file".into());
@@ -424,6 +432,12 @@ impl Clients {
                 }
             };
         }
+        if let Some(on) = hksv3 {
+            if on && new.output != "homekit" {
+                return Err("HKSV3 is a HomeKit option".into());
+            }
+            new.hksv3 = on;
+        }
         if new == old {
             return Ok(new);
         }
@@ -431,7 +445,7 @@ impl Clients {
         next[pos] = new.clone();
         save(dir, &next).map_err(|e| format!("not saved: {e:#}"))?;
         *list = next;
-        if new.stream != old.stream || new.name != old.name || new.format != old.format {
+        if new.stream != old.stream || new.name != old.name || new.format != old.format || new.hksv3 != old.hksv3 {
             self.restart(&old, &new);
         }
         info!(client = %new.name, stream = %new.stream, "client changed");

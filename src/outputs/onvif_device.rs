@@ -826,6 +826,7 @@ mod tests {
                 address: None,
                 sub: Some("cam_sub".into()),
                 format: None,
+                hksv3: false,
                 created: 0,
             },
             login: Login { username: "umfula".into(), password: "secret".into(), port: 8600 },
