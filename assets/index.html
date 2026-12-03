@@ -248,6 +248,17 @@
   .sw:focus-visible { outline: 2px solid var(--flow); outline-offset: 2px; }
   @media (prefers-reduced-motion: reduce) { .sw, .sw::after { transition: none; } }
   .actions .end { margin-left: auto; }
+  .hasinfo { position: relative; }
+  .info { display: inline-grid; place-items: center; width: 22px; height: 22px; margin: -4px 0 -4px 2px; border-radius: 50%; color: var(--muted); cursor: help; vertical-align: middle; flex: none; transition: color .12s, background .12s; }
+  h3 .info { margin-left: -6px; }
+  .info svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; }
+  .info:hover, .info:focus { color: var(--flow); background: color-mix(in srgb, var(--flow) 13%, transparent); outline: none; }
+  .info:focus-visible { outline: 2px solid var(--flow); outline-offset: 1px; }
+  .pop { display: none; position: absolute; left: 0; right: 0; top: calc(100% + 5px); z-index: 5; background: var(--raised); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); padding: 9px 11px; font-size: 12px; font-weight: 400; line-height: 1.45; letter-spacing: 0; text-transform: none; text-align: left; color: var(--text-2); }
+  .info:hover + .pop, .info:focus + .pop, .pop:hover { display: block; }
+  .rw .k .info + .pop + small { display: block; }
+  /* A row's note opens upwards: the row is often the last thing in the panel. */
+  .rw .pop { top: auto; bottom: calc(100% + 3px); }
   .scard form input[type=number] { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); margin-top: 2px; }
   .btn.small { padding: 3px 10px; font-size: 12.5px; flex: none; }
   details.keep { border: 1px solid var(--line); border-radius: 10px; padding: 8px 11px; }
@@ -858,6 +869,8 @@ function hkState(h) {
 function mtState(m) {
   return !m.running ? 'not running' + (m.last_error ? ': ' + m.last_error : '') : m.commissioned ? 'commissioned, not watched now' : 'waiting to be commissioned';
 }
+// A note kept out of the way: an (i) that shows it on hover, focus or tap. Its parent places the note (class hasinfo).
+const info = (label, text) => `<span class="info" tabindex="0" role="button" aria-label="${esc(label)}"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5"/><path d="M8 7.2v4M8 4.6v.4"/></svg></span><span class="pop" role="tooltip">${text}</span>`;
 // A fact of a client, one row of an inset box.
 const rw = (k, v) => `<div class="rw"><span class="k">${k}</span><span class="v">${v}</span></div>`;
 // The pairing card of a HomeKit or Matter client: its state, and while it waits
@@ -872,20 +885,17 @@ function pairCard(a, o) {
 }
 function matterSection(a) {
   const m = a.matter || {};
-  return `<h3>Matter</h3>${pairCard(a, { running: m.running, done: m.commissioned, error: m.last_error, wait: 'Waiting to be commissioned', code: m.manual_code, qr: !!m.qr_payload, alt: 'Matter QR code', label: 'Pairing code', nocode: 'Waiting for the setup code from the Matter program…',
+  return `<h3 class="hasinfo">Matter${info('About video and sound', 'Video is passed through as the camera sends it (H.264 only, no sound yet). Removing this client also removes it from every Matter controller.')}</h3>${pairCard(a, { running: m.running, done: m.commissioned, error: m.last_error, wait: 'Waiting to be commissioned', code: m.manual_code, qr: !!m.qr_payload, alt: 'Matter QR code', label: 'Pairing code', nocode: 'Waiting for the setup code from the Matter program…',
       steps: ['In Home Assistant, open <b>Settings</b>, <b>Devices</b>, <b>Add device</b>, <b>Add Matter device</b>.', 'Scan this code, or type the number.', 'Home Assistant needs its Matter Server running.'] })}
     <div class="rows">${m.running && m.commissioned ? rw('Status', '<span class="dot live"></span>Commissioned') : ''}${a.sub ? rw('Live view, small', `<button class="rowbtn" data-sel="stream" data-id="${esc(a.sub)}">${esc(a.sub)}</button>`) : ''}${rw('Process', (m.running ? 'chip-camera-app, pid ' + esc(m.pid) + (m.port ? ', Matter port ' + esc(m.port) : '') : 'stopped') + (m.restarts ? ' · restarted ' + esc(m.restarts) + '×' : ''))}${m.commissioned && m.manual_code ? rw('Pairing code', `<code>${esc(m.manual_code)}</code>`) : ''}</div>
-    ${m.running && m.last_error ? `<div class="err">Last error: ${esc(m.last_error)}</div>` : ''}
-    <div class="pnote">Video is passed through as the camera sends it (H.264 only, no sound yet). Removing this client also removes it from every Matter controller.</div>`;
+    ${m.running && m.last_error ? `<div class="err">Last error: ${esc(m.last_error)}</div>` : ''}`;
 }
 function homekitSection(a) {
   const h = a.homekit || {};
-  return `<h3>Apple Home</h3>${pairCard(a, { running: h.running, done: h.paired, error: h.last_error, wait: 'Waiting to be paired', code: h.setup_code, qr: true, alt: 'HomeKit setup QR code', label: 'Setup code', nocode: 'Waiting for the setup code…',
+  return `<h3 class="hasinfo">Apple Home${info('About video, sound and recording', 'Video goes out as the camera sends it when that is H.264 (converted otherwise); sound is converted to Opus for live view. Recording uses the main stream, and keeps it open while recording is on in Home. Removing this client also removes its pairing.')}</h3>${pairCard(a, { running: h.running, done: h.paired, error: h.last_error, wait: 'Waiting to be paired', code: h.setup_code, qr: true, alt: 'HomeKit setup QR code', label: 'Setup code', nocode: 'Waiting for the setup code…',
       steps: ['In the Home app, choose <b>Add Accessory</b>.', 'Scan this code with the iPhone camera.', `Or choose <b>More options</b>, pick <b>${esc(a.name)}</b> and type the code.`] })}
-    <div class="rows">${h.running && h.paired ? rw('Status', '<span class="dot live"></span>Paired') : ''}${a.sub ? rw('Live view, small', `<button class="rowbtn" data-sel="stream" data-id="${esc(a.sub)}">${esc(a.sub)}</button>`) : ''}${rw('HomeKit port', h.running ? esc(h.port || '') : 'not listening')}${h.paired && h.setup_code ? rw('Setup code', `<code>${esc(h.setup_code)}</code>`) : ''}${rw('<label for="hksv3">HKSV3<small>H.265, iOS 27</small></label>', `<input type="checkbox" class="sw" id="hksv3" data-id="${esc(a.id)}" ${a.hksv3 ? 'checked' : ''}>`)}</div>
-    ${h.running && h.last_error ? `<div class="err">Last error: ${esc(h.last_error)}</div>` : ''}
-    <div class="pnote">Video goes out as the camera sends it when that is H.264 (converted otherwise); sound is converted to Opus for live view. Recording uses the main stream, and keeps it open while recording is on in Home. Removing this client also removes its pairing.</div>
-    <div class="pnote"><b>HKSV3</b> (HomeKit Secure Video in iOS/tvOS 27): live view in H.265 tiers and recordings the camera uploads to iCloud itself. H.264 is converted to H.265 on this machine; an H.265 camera goes as it is. Needs a home hub on tvOS/HomePod 27. After switching, remove the camera in Home and add it again.</div>`;
+    <div class="rows">${h.running && h.paired ? rw('Status', '<span class="dot live"></span>Paired') : ''}${a.sub ? rw('Live view, small', `<button class="rowbtn" data-sel="stream" data-id="${esc(a.sub)}">${esc(a.sub)}</button>`) : ''}${rw('HomeKit port', h.running ? esc(h.port || '') : 'not listening')}${h.paired && h.setup_code ? rw('Setup code', `<code>${esc(h.setup_code)}</code>`) : ''}${`<div class="rw hasinfo"><span class="k"><label for="hksv3">HKSV3</label>${info('About HKSV3', 'HomeKit Secure Video in iOS/tvOS 27: live view in H.265 tiers and recordings the camera uploads to iCloud itself. H.264 is converted to H.265 on this machine; an H.265 camera goes as it is. Needs a home hub on tvOS/HomePod 27. After switching, remove the camera in Home and add it again.')}<small>H.265, iOS 27</small></span><span class="v"><input type="checkbox" class="sw" id="hksv3" data-id="${esc(a.id)}" ${a.hksv3 ? 'checked' : ''}></span></div>`}</div>
+    ${h.running && h.last_error ? `<div class="err">Last error: ${esc(h.last_error)}</div>` : ''}`;
 }
 function rtcState(w) {
   const n = (w.viewers || []).length;
@@ -1056,7 +1066,7 @@ function renderDetail() {
   const key = selected.type + ':' + selected.id;
   const linkOpen = el.querySelector('details.keep[open]');
   // A control in use (a dropdown open, a field focused) keeps the panel too: rebuilding it would close the dropdown.
-  const using = el.contains(document.activeElement) && document.activeElement.matches('select, input, textarea');
+  const using = el.contains(document.activeElement) && document.activeElement.matches('select, input, textarea, .info');
   if (key === detailKey && ((formState && el.querySelector('form')) || linkOpen || titleEdit || using)) { updateLive(el, html); }
   else { el.innerHTML = html; detailKey = key; }
   // Sources, cameras and streams sit left of umfula, clients right of it.
