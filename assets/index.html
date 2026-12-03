@@ -177,19 +177,40 @@
   .err { background: color-mix(in srgb, var(--critical) 10%, transparent); }
   .okmsg { background: color-mix(in srgb, var(--good) 10%, transparent); }
   /* Client panel: one card per stream, with what goes out to this client and its own edit. */
-  .scard { border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; margin-top: 8px; }
-  .scard.editing { border-color: var(--flow); }
-  .scard .top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
-  .scard .top .r { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .scard .meta { font-size: 12px; color: var(--text-2); }
-  .scard .outwrap { display: flex; align-items: flex-end; gap: 10px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
-  .outrows { flex: 1; min-width: 0; display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; font-size: 12.5px; align-items: baseline; }
-  .outrows .k { color: var(--text-2); }
-  .outrows .v { overflow-wrap: anywhere; }
-  .tag { display: inline-block; font-size: 11px; border-radius: 999px; padding: 0 8px; margin-left: 4px; background: var(--sunken); color: var(--text-2); white-space: nowrap; }
-  .tag.conv { background: color-mix(in srgb, var(--conv) 16%, transparent); color: var(--conv); font-weight: 600; }
-  .scard .setnote { font-size: 12px; color: var(--text-2); margin-top: 6px; }
-  .scard form { margin-top: 8px; border-top: 1px solid var(--line); }
+  h3.sh .cnt { font-size: 11px; letter-spacing: 0; padding: 0 7px; margin-left: -4px; border-radius: 999px; background: var(--sunken); border: 1px solid var(--line); color: var(--text-2); }
+  h3.sh .sum { order: 1; text-transform: none; letter-spacing: 0; font-weight: 500; font-size: 12px; color: var(--text-2); }
+  h3.sh .sum.conv { color: var(--conv); }
+  .scard { border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px 10px; margin-top: 8px; transition: border-color .12s, box-shadow .12s; }
+  .scard:hover { border-color: color-mix(in srgb, var(--muted) 55%, var(--line)); }
+  .scard.editing { border-color: var(--flow); box-shadow: 0 0 0 3px color-mix(in srgb, var(--flow) 18%, transparent); }
+  .scard .top { display: grid; grid-template-columns: auto 1fr auto; gap: 0 9px; align-items: start; }
+  .scard .top .dot { margin-top: 6px; }
+  .scard .nm { min-width: 0; }
+  .scard .nm .rowbtn { font-size: 14px; }
+  .scard .nm .rowbtn:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .scard .meta { font-size: 12px; color: var(--text-2); margin-top: 1px; }
+  .scard .r { font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
+  .scard .r b { font-size: 15px; font-weight: 650; }
+  .scard .r small { font-size: 11.5px; color: var(--text-2); }
+  .tracks { margin-top: 9px; background: var(--sunken); border-radius: 9px; padding: 1px 10px; }
+  .trk { display: grid; grid-template-columns: 15px 1fr auto; gap: 0 9px; align-items: center; padding: 7px 0; font-size: 12.5px; }
+  .trk + .trk { border-top: 1px solid var(--line); }
+  .trk svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linejoin: round; stroke-linecap: round; color: var(--muted); }
+  .trk.conv svg { color: var(--conv); }
+  .trk .v { min-width: 0; overflow-wrap: anywhere; }
+  .trk .from, .trk .det { color: var(--text-2); }
+  .trk .det { display: block; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .trk .arr { color: var(--conv); margin: 0 3px; }
+  .trk b { font-weight: 650; }
+  .trk s { color: var(--muted); }
+  .tag { display: inline-block; font-size: 10.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; border-radius: 999px; padding: 1px 8px; border: 1px solid var(--line); color: var(--text-2); white-space: nowrap; }
+  .tag.conv { background: color-mix(in srgb, var(--conv) 16%, transparent); border-color: transparent; color: var(--conv); }
+  .scard .setnote { font-size: 12px; color: var(--text-2); margin-top: 8px; }
+  .scard .foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; }
+  .scard .stats { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+  .scard .stats .bad { color: var(--critical); font-weight: 600; }
+  .scard .foot .btn { margin-left: auto; }
+  .scard form { margin-top: 10px; border-top: 1px solid var(--line); }
   .scard form input[type=number] { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); margin-top: 2px; }
   .btn.small { padding: 3px 10px; font-size: 12.5px; flex: none; }
   details.keep { border: 1px solid var(--line); border-radius: 10px; padding: 8px 11px; }
@@ -661,7 +682,8 @@ function trackLabel(t, height) {
 }
 // What one client gets of one stream, a line per track: video and sound, as sent or converted.
 function outRows(s, conv) {
-  const row = (media, text, tag, cls) => `<span class="k">${media === 'video' ? 'Video' : 'Sound'}</span><span class="v">${text} <span class="tag ${cls || ''}">${tag}</span></span>`;
+  const ICON = { video: '<rect x="1.5" y="4" width="9" height="8" rx="2"/><path d="M10.5 7.2l4-2.2v6l-4-2.2z"/>', audio: '<path d="M2 6.3h2.4L8 3.5v9L4.4 9.7H2z"/><path d="M10.6 6.2a2.8 2.8 0 0 1 0 3.6M12.4 4.4a5.3 5.3 0 0 1 0 7.2"/>' };
+  const row = (media, text, tag, cls) => `<div class="trk ${cls || ''}"><svg viewBox="0 0 16 16" role="img" aria-label="${media === 'video' ? 'Video' : 'Sound'}"><title>${media === 'video' ? 'Video' : 'Sound'}</title>${ICON[media === 'video' ? 'video' : 'audio']}</svg><span class="v">${text}</span>${tag ? `<span class="tag ${cls || ''}">${tag}</span>` : ''}</div>`;
   const plan = conv && conv.converts && conv.plan && conv.plan.tracks;
   // The plan names the codec only: add the picture size the stream comes in at
   // (and for sound the rate, when the stream has one sound track).
@@ -669,10 +691,10 @@ function outRows(s, conv) {
   const from = x => x.media === 'video' ? esc(x.from) + (s && s.height ? ' ' + s.height + 'p' : '') : sound.length === 1 && sound[0].text.startsWith(x.from) ? esc(sound[0].text) : esc(x.from);
   if (plan) return plan.map(x => x.action === 'copy' ? row(x.media, from(x), 'as sent')
     : x.action === 'drop' ? row(x.media, `<s>${from(x)}</s>`, 'left out')
-    : row(x.media, `${from(x)} → <b>${esc(x.to)}</b>${x.max_height ? ' ' + x.max_height + 'p' : ''}${x.kbps ? ', ' + x.kbps + ' kbit/s' : ''}${x.rate ? ' ' + x.rate / 1000 + ' kHz' : ''}`, 'converted', 'conv')).join('');
+    : row(x.media, `<span class="from">${from(x)}</span> <span class="arr" aria-label="to">→</span> <b>${esc(x.to)}${x.max_height ? ' ' + x.max_height + 'p' : ''}${x.rate ? ' ' + x.rate / 1000 + ' kHz' : ''}</b>${x.kbps ? `<span class="det">at ${x.kbps} kbit/s</span>` : ''}`, 'converted', 'conv')).join('');
   const tracks = s ? s.tracks.map(t => trackLabel(t, s.height)) : [];
-  if (!tracks.length) return `<span class="k">Output</span><span class="v dim">shown once the stream has been seen</span>`;
-  return tracks.map(t => row(t.media, esc(t.text), 'as sent')).join('') + (tracks.some(t => t.media === 'audio') ? '' : `<span class="k">Sound</span><span class="v dim">none from the camera</span>`);
+  if (!tracks.length) return `<div class="trk"><span></span><span class="v dim">Shown once the stream has been seen</span></div>`;
+  return tracks.map(t => row(t.media, esc(t.text), 'as sent')).join('') + (tracks.some(t => t.media === 'audio') ? '' : row('audio', '<span class="dim">No sound from the camera</span>', ''));
 }
 // The output chosen for one stream of a client: an added client has one for itself;
 // a client that just connects has one per stream, else one for all its streams.
@@ -710,6 +732,7 @@ function streamCards(g) {
   // A stream with its own saved output stays listed while the client is away from it.
   if (!a && g.key) for (const k of Object.keys(data.client_stream_formats || {})) if (k.startsWith(g.key + '\n')) { const n = k.slice(g.key.length + 1); if (data.streams.some(s => s.name === n)) add(n); }
   const can = editing !== 'client' && (a ? data.clients_enabled && ['rtsp', 'onvif', 'homekit', 'matter', 'webrtc'].includes(a.output) : !g.tag && data.adopt_enabled);
+  let converted = 0;
   const cards = names.map(n => {
     const s = data.streams.find(s => s.name === n), conns = g.conns.filter(c => c.stream === n);
     const conv = (conns.find(c => c.converted) || {}).converted;
@@ -717,15 +740,20 @@ function streamCards(g) {
     // An added client has one output for itself, changed on its own stream's card.
     const mine = !a || n === a.stream;
     const rs = conns.map(c => c.rate), rate = rs.every(r => r == null) ? null : rs.reduce((x, r) => x + (r || 0), 0);
-    const meta = conns.length ? `${conns.some(c => c.playing) ? 'playing' : 'not playing'} · ${fmtDur(Math.max(...conns.map(c => c.connected_secs)))} · ${fmtSize(conns.reduce((x, c) => x + c.bytes, 0))} sent · ${conns.reduce((x, c) => x + c.dropped, 0)} dropped${conns.length > 1 ? ' · ' + conns.length + ' connections' : ''}` : 'not connected now';
+    const playing = conns.some(c => c.playing), dropped = conns.reduce((x, c) => x + c.dropped, 0);
+    const meta = conns.length ? `${playing ? 'Playing for' : 'Connected, not playing ·'} ${fmtDur(Math.max(...conns.map(c => c.connected_secs)))}${conns.length > 1 ? ' · ' + conns.length + ' connections' : ''}` : 'Not connected now';
+    const stats = conns.length ? `<span class="stats">${fmtSize(conns.reduce((x, c) => x + c.bytes, 0))} sent · <span${dropped ? ' class="bad"' : ''}>${dropped} dropped</span></span>` : '';
+    const change = can && mine && !open ? `<button class="btn small" type="button" data-fmt="${esc(n)}">Change output</button>` : '';
+    if (conv && conv.converts) converted++;
     const note = !mine ? '' : spec && !(conv && conv.converts) ? `<div class="setnote">Set to ${esc(describeSpec(spec))}${conns.length ? (conv ? ': the stream already fits, so nothing is converted' : ': used from its next connection') : ': used when it connects'}.</div>`
       : !spec && conv && conv.converts ? `<div class="setnote">Converted because ${a ? esc(outLabel(a.output)) + ' needs it' : 'the play URL asks for it'}.</div>` : '';
     const state = conv && conv.converts && conv.state !== 'live' ? `<div class="setnote"><span class="dot ${esc(conv.state)}" style="display:inline-block;vertical-align:middle"></span> Conversion ${esc(STATE_TEXT[conv.state] || conv.state).toLowerCase()}</div>` : '';
-    return `<div class="scard${open ? ' editing' : ''}"><div class="top"><button class="rowbtn" data-sel="stream" data-id="${esc(n)}">${esc(n)}</button><span class="r">${conns.length ? fmtRate(rate) : ''}</span></div><div class="meta">${meta}</div>
-      <div class="outwrap"><div class="outrows">${outRows(s, conv)}</div>${can && mine && !open ? `<button class="btn small" type="button" data-fmt="${esc(n)}">Change</button>` : ''}</div>${note}${state}${conv && conv.last_error ? `<div class="err">${esc(conv.last_error)}</div>` : ''}${open ? fmtForm(g, n, names.length) : ''}</div>`;
+    return `<div class="scard${open ? ' editing' : ''}"><div class="top"><span class="dot${conns.length ? (playing ? ' live' : ' connecting') : ''}"></span><div class="nm"><button class="rowbtn" data-sel="stream" data-id="${esc(n)}" title="Open this stream">${esc(n)}</button><div class="meta">${meta}</div></div><div class="r">${conns.length ? fmtRate(rate).replace(/^(\S+) (.+)$/, '<b>$1</b> <small>$2</small>') : ''}</div></div>
+      <div class="tracks">${outRows(s, conv)}</div>${note}${state}${conv && conv.last_error ? `<div class="err">${esc(conv.last_error)}</div>` : ''}${stats || change ? `<div class="foot">${stats}${change}</div>` : ''}${open ? fmtForm(g, n, names.length) : ''}</div>`;
   }).join('');
   const off = !data.converter ? '<div class="dim" style="font-size:12px;margin-top:6px">This build of umfula has no converter: streams that need converting fail with a message.</div>' : '';
-  return `<h3>Streams and what goes out</h3>${cards || '<div class="dim">No stream yet.</div>'}${off}`;
+  const sum = !names.length ? '' : converted ? `<span class="sum conv">${converted === names.length && converted > 1 ? 'all' : converted} converted</span>` : '<span class="sum">all as sent</span>';
+  return `<h3 class="sh">Streams<span class="cnt">${names.length}</span>${sum}</h3>${cards || '<div class="dim">No stream yet.</div>'}${off}`;
 }
 function describeSpec(spec) {
   return spec.split('.').map(p => /^\d+p$/.test(p) ? 'up to ' + p : /^\d+k$/.test(p) ? 'up to ' + p.slice(0, -1) + ' kbit/s' : p === 'noaudio' ? 'no sound' : p.split('+').map(c => c === 'g711' ? 'G.711' : CODEC_OUT[c] || c).filter((v, i, a) => a.indexOf(v) === i).join(' or ')).join(', ');
