@@ -811,8 +811,10 @@ function homekitSection(a) {
     ${!h.paired && h.setup_code ? `<div class="dim" style="margin-top:6px">In the Home app: Add Accessory, then scan this code with the iPhone camera. Or choose More options, pick <b>${esc(a.name)}</b> and type the number.</div>
     <div style="display:flex;gap:14px;align-items:center;margin-top:8px"><img src="/api/clients/${encodeURIComponent(a.id)}/qr.svg" width="132" height="132" alt="HomeKit setup QR code for ${esc(a.name)}" style="border-radius:8px;background:#fff;flex:none">${code}</div>` : ''}
     <dl style="margin-top:8px">${a.sub ? `<dt>Live view, small</dt><dd><button class="rowbtn" data-sel="stream" data-id="${esc(a.sub)}">${esc(a.sub)}</button></dd>` : ''}<dt>HomeKit port</dt><dd>${h.running ? esc(h.port || '') : 'not listening'}</dd>
+    <dt>HKSV3</dt><dd><label style="display:inline-flex;gap:6px;align-items:center"><input type="checkbox" id="hksv3" data-id="${esc(a.id)}" ${a.hksv3 ? 'checked' : ''}> H.265, iOS 27</label></dd>
     ${h.last_error ? `<dt>Last error</dt><dd class="err" style="margin:0">${esc(h.last_error)}</dd>` : ''}${h.paired && h.setup_code ? `<dt>Setup code</dt><dd><code>${esc(h.setup_code)}</code></dd>` : ''}</dl>
-    <div class="dim" style="font-size:12px;margin-top:6px">Video goes out as the camera sends it when that is H.264 (converted otherwise); sound is converted to Opus for live view. Recording uses the main stream, and keeps it open while recording is on in Home. Removing this client also removes its pairing.</div>`;
+    <div class="dim" style="font-size:12px;margin-top:6px">Video goes out as the camera sends it when that is H.264 (converted otherwise); sound is converted to Opus for live view. Recording uses the main stream, and keeps it open while recording is on in Home. Removing this client also removes its pairing.</div>
+    <div class="dim" style="font-size:12px;margin-top:4px">HKSV3 (HomeKit Secure Video in iOS/tvOS 27): live view in H.265 tiers and recordings the camera uploads to iCloud itself. H.264 is converted to H.265 on this machine; an H.265 camera goes as it is. Needs a home hub on tvOS/HomePod 27. After switching, remove the camera in Home and add it again.</div>`;
 }
 function rtcState(w) {
   const n = (w.viewers || []).length;
@@ -1061,6 +1063,11 @@ function wire(el) {
   const reopen = async sel => { editing = null; formState = null; detailKey = ''; selected = sel; await refresh(); select(sel); };
   const esb = el.querySelector('#editstreambtn'); if (esb) esb.onclick = () => { editing = 'stream'; detailKey = ''; renderDetail(); };
   const ecb = el.querySelector('#editclientbtn'); if (ecb) ecb.onclick = () => { editing = 'client'; detailKey = ''; renderDetail(); };
+  const hk3 = el.querySelector('#hksv3'); if (hk3) hk3.onchange = async () => {
+    const r = await post('PATCH', '/api/clients/' + encodeURIComponent(hk3.dataset.id), { hksv3: hk3.checked });
+    if (!r.ok) { hk3.checked = !hk3.checked; const m = el.querySelector('#msg'); if (m) m.innerHTML = `<div class="err">${esc(r.j.error || 'not saved')}</div>`; }
+    refresh();
+  };
   const cancel = el.querySelector('#cancel'); if (cancel) cancel.onclick = () => { editing = null; formState = null; detailKey = ''; renderDetail(); };
   const once = (id, handler) => { const f = el.querySelector(id); if (f && !f.dataset.wired) { f.dataset.wired = '1'; f.onsubmit = async ev => { ev.preventDefault(); const b = f.querySelector('button[type=submit]'), t = b.textContent; b.disabled = true; f.querySelector('#msg').innerHTML = ''; try { await handler(f, new FormData(f), b); } catch { say(f, {}, 'Could not reach umfula.'); } b.disabled = false; b.textContent = t; }; } };
   once('#editstream', async (f, fd, b) => {

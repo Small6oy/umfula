@@ -142,9 +142,9 @@ fn open(key: &[u8; 32], counter: u64, header: &[u8], sealed: &[u8]) -> Option<Ve
 }
 
 impl DataStreams {
-    pub fn new(camera: Weak<Camera>, label: String) -> Arc<Self> {
+    pub fn new(camera: Weak<Camera>, label: String, clips: Option<Arc<super::ingest::Clips>>) -> Arc<Self> {
         Arc::new_cyclic(|me: &Weak<DataStreams>| Self {
-            recorder: Recorder::new(camera.clone(), label.clone()),
+            recorder: Recorder::new(camera.clone(), label.clone(), clips),
             camera,
             me: me.clone(),
             inner: Mutex::default(),
@@ -341,6 +341,9 @@ async fn serve(ds: &Arc<DataStreams>, conn: TcpStream) -> String {
             continue;
         }
         match (protocol, request, event) {
+            ("dataSend", Some("open"), _) if message.get("type").and_then(Value::as_str) == Some("ipcamera.snapshot") => {
+                send_snapshot(ds, &conn, id, &message).await
+            }
             ("dataSend", Some("open"), _) => open_recording(ds, &conn, id, &message).await,
             ("dataSend", _, Some(topic @ ("close" | "ack"))) => {
                 let reason = message.get("reason").and_then(Value::as_i64).unwrap_or(-1);
@@ -384,7 +387,7 @@ async fn open_recording(ds: &Arc<DataStreams>, conn: &Arc<Conn>, id: i64, messag
                 Some(REASON_NOT_ALLOWED)
             } else if ds.recorder.busy() {
                 Some(REASON_BUSY)
-            } else if rec.selected.is_empty() {
+            } else if rec.selected.is_empty() && !cam.client().hksv3 {
                 Some(REASON_INVALID_CONFIGURATION)
             } else {
                 None
@@ -398,6 +401,42 @@ async fn open_recording(ds: &Arc<DataStreams>, conn: &Arc<Conn>, id: i64, messag
     }
     conn.response("dataSend", "open", id, OK, Some(Value::dict(vec![("status", Value::Int(OK))]))).await;
     ds.recorder.start(conn.clone(), stream_id);
+}
+
+/// `dataSend/open` of type `ipcamera.snapshot` (HKSV3 cameras get their snapshots only this way): the
+/// answer, then one data event with the JPEG, ending the stream.
+async fn send_snapshot(ds: &Arc<DataStreams>, conn: &Arc<Conn>, id: i64, message: &Value) {
+    use super::server::Accessory;
+    let stream_id = message.get("streamId").and_then(Value::as_i64).unwrap_or(1);
+    let meta = message.get("metadata");
+    let dim = |k: &str| meta.and_then(|m| m.get(k)).or_else(|| message.get(k)).and_then(Value::as_i64);
+    let (w, h) = (dim("imageWidth").unwrap_or(1280).clamp(160, 3840) as u32, dim("imageHeight").unwrap_or(720).clamp(90, 2160) as u32);
+    let Some(cam) = ds.camera.upgrade() else {
+        conn.response("dataSend", "open", id, PROTOCOL_ERROR, Some(Value::dict(vec![("status", Value::Int(REASON_FAILURE))]))).await;
+        return;
+    };
+    let jpeg = match cam.snapshot(w, h, -1).await {
+        Ok(j) => j,
+        Err(e) => {
+            debug!(client = %ds.label, "HomeKit snapshot ({w}x{h}) over the data stream failed: {e}");
+            conn.response("dataSend", "open", id, PROTOCOL_ERROR, Some(Value::dict(vec![("status", Value::Int(REASON_FAILURE))]))).await;
+            return;
+        }
+    };
+    conn.response("dataSend", "open", id, OK, Some(Value::dict(vec![("status", Value::Int(OK))]))).await;
+    let meta = Value::dict(vec![
+        ("dataSequenceNumber", Value::Int(1)),
+        ("dataChunkSequenceNumber", Value::Int(1)),
+        ("isLastDataChunk", Value::Bool(true)),
+        ("dataTotalSize", Value::Int(jpeg.len() as i64)),
+    ]);
+    let msg = Value::dict(vec![
+        ("streamId", Value::Int(stream_id)),
+        ("packets", Value::Array(vec![Value::dict(vec![("data", Value::Data(jpeg)), ("metadata", meta)])])),
+        ("endOfStream", Value::Bool(true)),
+    ]);
+    conn.event("dataSend", "data", msg).await;
+    debug!(client = %ds.label, "HomeKit snapshot {w}x{h} sent over the data stream");
 }
 
 #[cfg(test)]

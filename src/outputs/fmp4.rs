@@ -274,6 +274,19 @@ fn mp4a(o: &mut Vec<u8>, a: &Audio) {
     });
 }
 
+/// A producer reference time box (`prft`, version 1): the wall-clock time (64-bit NTP) at which the
+/// fragment that follows begins, and its first decode time on `track`'s clock. HomeKit Secure Video 3 needs
+/// one in front of every fragment; flags 0 (tvOS 27 hubs take that; FFmpeg's 24 has been seen to crash them).
+pub fn prft(track: u32, ntp: u64, media_time: u64) -> Vec<u8> {
+    let mut o = Vec::with_capacity(32);
+    full(&mut o, b"prft", 1, 0, |o| {
+        u32(o, track);
+        u64(o, ntp);
+        u64(o, media_time);
+    });
+    o
+}
+
 /// A fragment: moof + mdat for the given runs (video first, then audio).
 pub fn fragment(seq: u32, runs: &[(u32, &Run)]) -> Vec<u8> {
     let runs: Vec<_> = runs.iter().filter(|(_, r)| !r.is_empty()).collect();
@@ -354,6 +367,16 @@ mod tests {
         assert_eq!(rec[22], 3, "VPS, SPS and PPS arrays");
         assert_eq!(rec[23], 0x80 | 32);
         assert!(b.windows(4).any(|w| w == b"hvc1") && !b.windows(4).any(|w| w == b"avc1"));
+    }
+
+    #[test]
+    fn prft_layout() {
+        let b = prft(1, 0x0102_0304_0506_0708, 90_000);
+        assert_eq!(b.len(), 32);
+        assert_eq!(&b[..12], &[0, 0, 0, 32, b'p', b'r', b'f', b't', 1, 0, 0, 0]);
+        assert_eq!(&b[12..16], &[0, 0, 0, 1]);
+        assert_eq!(&b[16..24], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(u64::from_be_bytes(b[24..32].try_into().unwrap()), 90_000);
     }
 
     #[test]

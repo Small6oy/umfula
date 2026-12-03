@@ -8,6 +8,10 @@
 //! segment, then fragments of about four seconds that each start with a key
 //! frame, until Home closes the stream.
 //!
+//! HKSV3 (the client's `hksv3` option): the stream is H.265 (converted on this machine unless the camera
+//! sends H.265), each fragment starts with a `prft` box giving its wall-clock start (hubs judge nothing
+//! without it), and every fragment is also kept for the camera's own clip upload (`ingest.rs`).
+//!
 //! Cost: the prebuffer holds the camera's stream open for as long as
 //! recording is on in Home and a motion source answers. With recording off
 //! nothing is read.
@@ -62,6 +66,9 @@ struct Queue {
     streaming: bool,
     /// From the stream description.
     params: Option<(Vec<u8>, Vec<u8>)>,
+    /// H.265: VPS, SPS, PPS from the stream description.
+    hevc_params: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    hevc: bool,
     audio_config: Option<fmp4::Audio>,
     prebuffer_ms: u32,
 }
@@ -121,6 +128,10 @@ struct Request {
 pub struct Recorder {
     camera: Weak<Camera>,
     label: String,
+    /// The recorder's clock starts here: (monotonic, wall clock) at the same moment.
+    epoch: (Instant, std::time::SystemTime),
+    /// HKSV3: where fragments go for the camera's own uploads.
+    pub clips: Option<Arc<super::ingest::Clips>>,
     queue: Mutex<Queue>,
     request: Mutex<Option<Request>>,
     /// Something changed: recording switched, a request came or went, the motion source appeared.
@@ -184,10 +195,12 @@ impl Clock {
 }
 
 impl Recorder {
-    pub fn new(camera: Weak<Camera>, label: String) -> Arc<Self> {
+    pub fn new(camera: Weak<Camera>, label: String, clips: Option<Arc<super::ingest::Clips>>) -> Arc<Self> {
         Arc::new(Self {
             camera,
             label,
+            epoch: (Instant::now(), std::time::SystemTime::now()),
+            clips,
             queue: Mutex::default(),
             request: Mutex::new(None),
             wake: Notify::new(),
@@ -256,9 +269,14 @@ impl Drop for Recorder {
     }
 }
 
+/// The wall-clock time of a moment on the recorder's clock (µs since its epoch).
+fn wall(rec: &Recorder, us: i64) -> std::time::SystemTime {
+    rec.epoch.1 + Duration::from_micros(us.max(0) as u64)
+}
+
 /// Keeps the prebuffer filled while recording is on.
 async fn reader(rec: Arc<Recorder>) {
-    let epoch = Instant::now();
+    let epoch = rec.epoch.0;
     let nowhere = SocketAddr::from(([0, 0, 0, 0], 0));
     loop {
         // Is there a reason to read the stream?
@@ -266,7 +284,7 @@ async fn reader(rec: Arc<Recorder>) {
             let Some(cam) = rec.camera.upgrade() else { return };
             let r = cam.recording();
             let wanted = r.active && cam.homekit_active() && (cam.motion_now().is_some() || rec.busy());
-            wanted.then(|| (cam.hub().clone(), cam.client().stream.clone(), cam.client().want(), selected_lengths(&r.selected).0))
+            wanted.then(|| (cam.hub().clone(), cam.client().stream.clone(), cam.recording_want(), selected_lengths(&r.selected).0))
         };
         let Some((hub, stream, want, prebuffer_ms)) = plan else {
             {
@@ -291,8 +309,9 @@ async fn reader(rec: Arc<Recorder>) {
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         };
-        if vt.codec != Codec::H264 {
-            warn!(client = %rec.label, "HomeKit recording needs H.264; {stream} is not and was not converted");
+        let hevc = rec.clips.is_some();
+        if vt.codec != if hevc { Codec::H265 } else { Codec::H264 } {
+            warn!(client = %rec.label, "HomeKit recording needs {}; {stream} is not and was not converted", if hevc { "H.265" } else { "H.264" });
             tokio::time::sleep(Duration::from_secs(30)).await;
             continue;
         }
@@ -307,6 +326,8 @@ async fn reader(rec: Arc<Recorder>) {
         {
             let mut q = rec.queue.lock().unwrap();
             q.params = vt.fmtp.as_deref().and_then(crate::h264::parameter_sets_from_fmtp);
+            q.hevc_params = vt.fmtp.as_deref().and_then(super::h265rtp::params_from_fmtp);
+            q.hevc = hevc;
             q.audio_config = audio.as_ref().map(|(_, a)| fmp4::Audio { rate: a.rate, channels: a.channels, config: a.config.clone() });
             q.prebuffer_ms = prebuffer_ms;
         }
@@ -375,6 +396,8 @@ struct Sending {
     frames: u32,
     dropped: u32,
     started: Instant,
+    /// HKSV3: this recording's number in the clip store.
+    clip_recording: Option<u64>,
 }
 
 impl Sending {
@@ -411,7 +434,7 @@ impl Sending {
 /// What the queue holds for the next step of a recording.
 enum Next {
     Wait,
-    Init(Vec<u8>, String),
+    Init(Vec<u8>, String, Option<super::ingest::Rendition>),
     Fragment(Vec<u8>, usize),
 }
 
@@ -422,6 +445,27 @@ fn next(rec: &Recorder, s: &mut Sending, fragment_ms: u32) -> Next {
     }
     s.dropped += q.drop_to_key(false);
     let Some(head) = q.video.front() else { return Next::Wait };
+    if s.data_seq == 1 && q.hevc {
+        // H.265: VPS, SPS and PPS from the key frame, or from the stream description.
+        let nals = crate::rtp::nal_units(&head.data);
+        let find = |ty: u8| nals.iter().find(|n| !n.is_empty() && (n[0] >> 1) & 0x3f == ty).map(|n| n.to_vec());
+        let (vps, sps, pps) = match (find(32), find(33), find(34), &q.hevc_params) {
+            (Some(v), Some(s), Some(p), _) => (v, s, p),
+            (_, _, _, Some((v, s, p))) => (v.clone(), s.clone(), p.clone()),
+            _ => return Next::Wait,
+        };
+        let Some(info) = crate::h264::h265_sps(&sps) else { return Next::Wait };
+        let (width, height) = (info.width, info.height);
+        let audio = q.audio_config.as_ref().filter(|_| s.with_audio);
+        s.with_audio = audio.is_some();
+        let codec = super::ingest::hvc1_codec(&info.profile_tier_level);
+        let what = format!("{width}x{height}, H.265 {codec}, {}", if audio.is_some() { "AAC-LC 16 kHz" } else { "no sound" });
+        let codecs = if audio.is_some() { format!("{codec},mp4a.40.2") } else { codec };
+        let init = fmp4::init(&fmp4::Video { hevc: Some((vps, info)), sps, pps, width, height }, audio);
+        let (avg, peak) = super::hksv3::bitrates(height as u16);
+        let rendition = super::ingest::Rendition { init: Bytes::from(init.clone()), codecs, width, height, peak_bps: peak * 1000, average_bps: avg * 1000 };
+        return Next::Init(init, what, Some(rendition));
+    }
     if s.data_seq == 1 {
         // The initialization segment needs the parameter sets: in the key frame, or from the stream description.
         let nals = crate::rtp::nal_units(&head.data);
@@ -435,7 +479,7 @@ fn next(rec: &Recorder, s: &mut Sending, fragment_ms: u32) -> Next {
         let audio = q.audio_config.as_ref().filter(|_| s.with_audio);
         s.with_audio = audio.is_some();
         let what = format!("{width}x{height}, H.264 profile {} level {}, {}", sps.get(1).copied().unwrap_or(0), sps.get(3).copied().unwrap_or(0), if audio.is_some() { "AAC-LC 16 kHz" } else { "no sound" });
-        return Next::Init(fmp4::init(&fmp4::Video { hevc: None, sps, pps, width, height }, audio), what);
+        return Next::Init(fmp4::init(&fmp4::Video { hevc: None, sps, pps, width, height }, audio), what, None);
     }
     // A fragment runs from the key frame at the front to the first key frame at least `fragment_ms` later.
     let head_ts = head.ts;
@@ -466,8 +510,19 @@ fn next(rec: &Recorder, s: &mut Sending, fragment_ms: u32) -> Next {
             s.audio_next = Some(at + AAC_FRAME);
         }
     }
-    let data = fmp4::fragment(s.fragment_seq, &[(VIDEO_ID, &video), (AUDIO_ID, &audio)]);
+    let mut data = fmp4::fragment(s.fragment_seq, &[(VIDEO_ID, &video), (AUDIO_ID, &audio)]);
     s.fragment_seq += 1;
+    if q.hevc {
+        // HKSV3: the wall-clock start of the fragment in front of it, and a copy for the clip upload.
+        let ntp = super::hksv3::ntp(wall(rec, head_ts));
+        let mut with = fmp4::prft(VIDEO_ID, ntp, video.base);
+        with.extend(&data);
+        data = with;
+        if let (Some(clips), Some(n)) = (&rec.clips, s.clip_recording) {
+            let duration_ms = ((end_ts - head_ts) / 1000).max(1) as u32;
+            clips.push(super::ingest::Fragment { recording: n, ntp, duration_ms, data: Bytes::from(data.clone()) });
+        }
+    }
     for _ in 0..end {
         q.drop_front();
     }
@@ -504,6 +559,7 @@ async fn sender(rec: Arc<Recorder>) {
                     frames: 0,
                     dropped: 0,
                     started: Instant::now(),
+                    clip_recording: None,
                 });
             }
             (None, Some(_)) => {}
@@ -517,6 +573,9 @@ async fn sender(rec: Arc<Recorder>) {
         };
         if gone {
             let s = sending.take().unwrap();
+            if let (Some(clips), Some(n)) = (&rec.clips, s.clip_recording) {
+                clips.end(n);
+            }
             info!(
                 client = %rec.label,
                 "HomeKit recording {}: sent {} fragment(s), {} frames in {} s, {} dropped",
@@ -545,7 +604,10 @@ async fn sender(rec: Arc<Recorder>) {
                 }
                 !s.conn.is_closed()
             }
-            Next::Init(data, what) => {
+            Next::Init(data, what, rendition) => {
+                if let (Some(clips), Some(r)) = (&rec.clips, rendition) {
+                    s.clip_recording = Some(clips.begin(r));
+                }
                 let ok = s.packet("mediaInitialization", &data).await;
                 info!(client = %rec.label, "HomeKit recording {}: initialization segment, {} bytes ({what}){}", s.stream_id, data.len(), if ok { "" } else { ", not sent" });
                 ok

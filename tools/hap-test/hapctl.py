@@ -8,6 +8,9 @@
   hapctl.py events <name> <seconds> aid.iid..   subscribe and print the notifications that arrive
   hapctl.py pairings <name>          list pairings
   hapctl.py unpair <name>            remove our pairing
+  hapctl.py hksv3 <name> <seconds> [own ip]   HKSV3: read the new characteristics, provision the camera with a test CA
+                                     (certificate, Camera Key, a local HTTP/2 publishing point), pull a recording,
+                                     command an upload as a hub does, then decrypt and probe the clip
   hapctl.py record <name> <seconds>  recording (HomeKit Secure Video): switch it on, open a data stream, ask for a
                                      recording, check what arrives with ffprobe, close
   hapctl.py stream <name> <service iid> <width> <height> <kbit/s> <seconds> [own ip]
@@ -527,6 +530,234 @@ async def stream(p, svc, width, height, kbps, secs, my_ip):
     print("end:", r or "ok", "streaming status after end:", base64.b64decode(got[(1, status_iid)]["value"]).hex())
 
 
+def ingest_server(port, certfile, keyfile, cafile, files):
+    """An HTTP/2 server with mutual TLS that keeps every PUT, as an HKSV3 publishing point takes them (201)."""
+    import socket, ssl, threading
+    import h2.config, h2.connection, h2.events
+    ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    ctx.load_cert_chain(certfile, keyfile)
+    ctx.load_verify_locations(cafile)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.set_alpn_protocols(["h2"])
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", port))
+    srv.listen(8)
+
+    def handle(sock):
+        conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8"))
+        conn.initiate_connection()
+        sock.sendall(conn.data_to_send())
+        heads, bodies = {}, {}
+        try:
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                for ev in conn.receive_data(data):
+                    if isinstance(ev, h2.events.RequestReceived):
+                        heads[ev.stream_id] = dict(ev.headers)
+                        bodies[ev.stream_id] = b""
+                    elif isinstance(ev, h2.events.DataReceived):
+                        bodies[ev.stream_id] += ev.data
+                        conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+                    elif isinstance(ev, h2.events.StreamEnded):
+                        h = heads.get(ev.stream_id, {})
+                        files.append((h.get(":method"), h.get(":path"), h.get("user-agent"), h.get("content-type"), h.get("x-extinf-duration"),
+                                      bodies.get(ev.stream_id, b""), sock.getpeercert() is not None))
+                        conn.send_headers(ev.stream_id, [(":status", "201")], end_stream=True)
+                sock.sendall(conn.data_to_send())
+        except Exception as e:
+            files.append(("error", str(e), None, None, None, b"", False))
+
+    def serve():
+        while True:
+            s, _ = srv.accept()
+            try:
+                tls = ctx.wrap_socket(s, server_side=True)
+            except Exception as e:
+                files.append(("tls-error", str(e), None, None, None, b"", False))
+                continue
+            threading.Thread(target=handle, args=(tls,), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+
+
+async def hksv3_check(p, secs, host, my_ip):
+    import base64, datetime, ipaddress, json as _json, struct, subprocess, time
+    from cryptography import x509
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    b64 = lambda b: base64.b64encode(b).decode()
+    await p._ensure_connected()
+    conn = p.connection
+    shared = CAPTURED[-1]
+    pid = [int(time.time()) & 0xFFFF]
+
+    async def timed(iid, value):
+        pid[0] += 1
+        r = await conn.put_json("/prepare", {"ttl": 5000, "pid": pid[0]})
+        assert r.get("status") == 0, f"prepare: {r}"
+        r = await conn.put_json("/characteristics", {"characteristics": [{"aid": 1, "iid": iid, "value": value}], "pid": pid[0]})
+        assert not r, f"timed write {iid}: {r}"
+
+    async def wr(iid, value):
+        r = await conn.put_json("/characteristics", {"characteristics": [{"aid": 1, "iid": iid, "value": value, "r": True}]})
+        c = r["characteristics"][0]
+        assert c.get("status", 0) == 0, f"write {iid}: {c}"
+        return base64.b64decode(c.get("value", ""))
+
+    got = await p.get_characteristics([(1, 33), (1, 34), (1, 50), (1, 51), (1, 52), (1, 146), (1, 155)])
+    val = lambda i: got[(1, i)].get("value")
+    print("Camera Capabilities version", val(33), "| multi-tier Status Active", val(50))
+    caps = untlv(base64.b64decode(val(34)))
+    sensor = untlv(first(untlv(first(caps, 2)), 1))
+    dims = untlv(first(sensor, 1))
+    print("capabilities data version", first(caps, 1)[0], "| sensor", struct.unpack("<H", first(dims, 1))[0], "x", struct.unpack("<H", first(dims, 2))[0],
+          "| tiers in capabilities", sum(1 for k, _ in sensor if k == 5))
+    vt = untlv(base64.b64decode(val(51)))
+    print("video tiers: codec", first(vt, 1)[0], "(2 = H.265), payload type", first(vt, 2)[0])
+    for k, v in vt:
+        if k == 3:
+            t = untlv(v)
+            print("   tier", struct.unpack("<I", first(t, 1))[0], "quality", first(t, 2)[0], struct.unpack("<I", first(t, 3))[0], "kbit/s",
+                  struct.unpack("<H", first(t, 4))[0], "x", struct.unpack("<H", first(t, 5))[0], "@", first(t, 6)[0])
+    at = untlv(base64.b64decode(val(52)))
+    print("audio tier: codec", first(at, 1)[0], "(3 = Opus), payload type", first(at, 2)[0], "| certificate status", untlv(base64.b64decode(val(155))),
+          "| key id", repr(val(146)))
+
+    nonce = os.urandom(32)
+    resp = untlv(await wr(153, b64(tlv((1, nonce)))))
+    csr = x509.load_der_x509_csr(first(resp, 1))
+    sig = first(resp, 2)
+    csr.public_key().verify(encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")), nonce, ec.ECDSA(hashes.SHA256()))
+    print("CSR:", csr.subject.rfc4514_string(), "| request signature valid:", csr.is_signature_valid, "| nonce signature (64 bytes, raw r and s) valid")
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    day = datetime.timedelta(days=1)
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "hapctl test CA")])
+    ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name).public_key(ca_key.public_key()).serial_number(1)
+          .not_valid_before(now - day).not_valid_after(now + 60 * day).add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+          .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), True).sign(ca_key, hashes.SHA256()))
+    client = (x509.CertificateBuilder().subject_name(csr.subject).issuer_name(ca_name).public_key(csr.public_key()).serial_number(2)
+              .not_valid_before(now - day).not_valid_after(now + 60 * day).add_extension(x509.BasicConstraints(ca=False, path_length=None), True)
+              .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), False).sign(ca_key, hashes.SHA256()))
+    srv_key = ec.generate_private_key(ec.SECP256R1())
+    srv = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, my_ip)])).issuer_name(ca_name)
+           .public_key(srv_key.public_key()).serial_number(3).not_valid_before(now - day).not_valid_after(now + 60 * day)
+           .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(my_ip))]), False)
+           .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False).sign(ca_key, hashes.SHA256()))
+    der = lambda c: c.public_bytes(serialization.Encoding.DER)
+    os.makedirs("/tmp/ingest", exist_ok=True)
+    open("/tmp/ingest/srv.pem", "wb").write(srv.public_bytes(serialization.Encoding.PEM))
+    open("/tmp/ingest/srv.key", "wb").write(srv_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    open("/tmp/ingest/ca.pem", "wb").write(ca.public_bytes(serialization.Encoding.PEM))
+    files = []
+    port = 8679
+    ingest_server(port, "/tmp/ingest/srv.pem", "/tmp/ingest/srv.key", "/tmp/ingest/ca.pem", files)
+
+    await timed(154, b64(tlv((1, der(client)), (2, der(ca)))))
+    camera_key, key_number = os.urandom(32), int.from_bytes(os.urandom(6), "big")
+    await timed(145, b64(tlv((1, camera_key), (2, key_number.to_bytes(8, "little")))))
+    url = f"https://{my_ip}:{port}/hapctl/point/"
+    r = await conn.put_json("/characteristics", {"characteristics": [{"aid": 1, "iid": 141, "value": b64(tlv((1, url.encode()), (2, tlv((1, der(ca))))))}]})
+    assert not r, f"publishing point: {r}"
+    got = await p.get_characteristics([(1, 146), (1, 155)])
+    print("provisioned: key id", untlv(base64.b64decode(got[(1, 146)]["value"])), "| certificate status", untlv(base64.b64decode(got[(1, 155)]["value"])))
+
+    await timed(134, 1)
+    await timed(129, 1)
+    print("recording on; waiting 7 s for the prebuffer")
+    await asyncio.sleep(7)
+    salt = os.urandom(32)
+    r = await conn.put_json("/characteristics", {"characteristics": [{"aid": 1, "iid": 114, "value": b64(tlv((1, 0), (2, 0), (3, salt))), "r": True}]})
+    resp = untlv(base64.b64decode(r["characteristics"][0]["value"]))
+    dport = struct.unpack("<H", first(untlv(first(resp, 2)), 1))[0]
+    both = salt + first(resp, 3)
+    key = lambda info: HKDF(hashes.SHA512(), 32, both, info).derive(shared)
+    reader, writer = await asyncio.open_connection(host, dport)
+    ds = DataStream(reader, writer, key(b"HDS-Write-Encryption-Key"), key(b"HDS-Read-Encryption-Key"))
+    await ds.send({"protocol": "control", "request": "hello", "id": 1})
+    await asyncio.wait_for(ds.recv(), 5)
+    await ds.send({"protocol": "dataSend", "request": "open", "id": 2}, {"target": "controller", "type": "ipcamera.recording", "streamId": 1, "reason": "record"})
+    t0 = time.time()
+    fragments, part, session = [], b"", 4242
+    started = False
+    while time.time() - t0 < secs:
+        try:
+            h, m = await asyncio.wait_for(ds.recv(), 1)
+        except asyncio.TimeoutError:
+            continue
+        if h.get("response") == "open":
+            print("open ->", h.get("status"), m)
+            continue
+        if h.get("event") == "close":
+            print("the accessory closed the stream:", m)
+            break
+        if h.get("event") != "data":
+            continue
+        for pkt in m["packets"]:
+            md = pkt["metadata"]
+            if md["dataChunkSequenceNumber"] == 1:
+                part = b""
+            part += pkt["data"]
+            if md["isLastDataChunk"] and md["dataType"] == "mediaInitialization":
+                open("/work/state/hksv3-pulled.mp4", "wb").write(part)
+            if md["isLastDataChunk"] and md["dataType"] == "mediaFragment":
+                assert part[4:8] == b"prft", "a fragment without prft"
+                ntp = struct.unpack(">Q", part[16:24])[0]
+                fragments.append((ntp, len(part), round(time.time() - t0, 2)))
+                with open("/work/state/hksv3-pulled.mp4", "ab") as f:
+                    f.write(part)
+                if len(fragments) == 2 and not started:
+                    clip = await wr(137, b64(tlv((1, session.to_bytes(8, "little")), (2, 1), (3, fragments[0][0].to_bytes(8, "little")))))
+                    print("Buffer Upload Command Start at the first fragment -> clip id", untlv(clip))
+                    started = True
+    print("fragments pulled:", len(fragments), "| prft times (s since 1900):", [round(f[0] / 2**32, 3) for f in fragments][:6])
+    stop = fragments[-1][0] if fragments else 0
+    await wr(137, b64(tlv((1, session.to_bytes(8, "little")), (2, 3), (4, stop.to_bytes(8, "little")), (5, 2))))
+    print("Buffer Upload Command Stop at the last fragment's start (Finalize)")
+    await ds.send({"protocol": "dataSend", "event": "close"}, {"streamId": 1, "reason": 0})
+    await asyncio.sleep(8)
+    writer.close()
+    await timed(129, 0)
+    probe = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=codec_name,codec_tag_string,profile,width,height,sample_rate,nb_read_frames:format=duration",
+                            "-of", "compact", "/work/state/hksv3-pulled.mp4"], capture_output=True, text=True)
+    print("pulled recording, ffprobe:", probe.stdout.strip().replace("\n", " ; "), "| errors:", probe.stderr.strip()[:300] or "none")
+
+    print("uploaded objects:", len(files))
+    for f in files:
+        print("  ", f[0], f[1], f[3], f"{len(f[5])} bytes", "extinf", f[4], "| client certificate:", f[6])
+    if files:
+        print("User-Agent:", files[0][2])
+    content = HKDF(hashes.SHA256(), 32, None, b"HomeKit 1.0 CMAF Content").derive(camera_key)
+    kid = format((key_number << 16) | 0x4000, "x")
+    plain = b""
+    for f in files:
+        if f[1] and (f[1].endswith(".init") or f[1].endswith(".m4s")):
+            b = f[5]
+            plain += AESGCM(content).decrypt(b[:16], b[16:], None)
+    for f in files:
+        if f[1] and f[1].endswith(".m3u8"):
+            print("---", f[1])
+            print(f[5].decode())
+    multi = next((f[5].decode() for f in files if f[1] and f[1].endswith("/index.m3u8") and "/high/" not in f[1]), "")
+    if 'VALUE="' in multi:
+        v = multi.split('com.apple.encrypted-datetime.timestamp",VALUE="')[1].split('"')[0]
+        j = _json.loads(base64.b64decode(v))
+        when = AESGCM(content).decrypt(base64.b64decode(j["iv"]), base64.b64decode(j["ciphertext"]) + base64.b64decode(j["tag"]), None)
+        print("sealed start time:", when.decode(), "| kid", j["kid"], "matches:", j["kid"] == kid)
+    open("/work/state/hksv3-clip.mp4", "wb").write(plain)
+    probe = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=codec_name,codec_tag_string,profile,width,height,sample_rate,nb_read_frames:format=duration",
+                            "-of", "compact", "/work/state/hksv3-clip.mp4"], capture_output=True, text=True)
+    print("decrypted clip, ffprobe:", probe.stdout.strip().replace("\n", " ; "), "| errors:", probe.stderr.strip()[:300] or "none")
+
+
 async def controller():
     azc = AsyncZeroconf()
     # aiohomekit expects a browser for _hap._tcp to exist on the zeroconf instance.
@@ -597,6 +828,9 @@ async def main():
         elif cmd == "stream":
             svc, w, h, kbps, secs = (int(x) for x in rest[:5])
             await stream(p, svc, w, h, kbps, secs, rest[5] if len(rest) > 5 else "192.168.1.5")
+        elif cmd == "hksv3":
+            d = await find(c, name, device_id=p.pairing_data.get("AccessoryPairingID"))
+            await hksv3_check(p, int(rest[0]), d.description.address, rest[1] if len(rest) > 1 else "192.168.1.5")
         elif cmd == "record":
             d = await find(c, name, device_id=p.pairing_data.get("AccessoryPairingID"))
             await record(p, int(rest[0]), d.description.address)

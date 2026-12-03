@@ -14,7 +14,10 @@
 //! asked only while the camera is paired.
 
 mod camera;
+mod h265rtp;
 mod hds;
+mod hksv3;
+mod ingest;
 mod kv;
 mod opack;
 mod pairing;
@@ -46,6 +49,8 @@ use crate::outputs::snapshot::Snapshots;
 /// Goes up when the services or characteristics in `camera.rs` change, so
 /// controllers read them again.
 const DATABASE_VERSION: u8 = 3;
+/// The same for the HKSV3 form (the client's `hksv3` option): switching form raises the configuration number.
+const DATABASE_VERSION_HKSV3: u8 = 0x80 | 1;
 /// Where the store remembers which database version it last served.
 const KEY_DATABASE: u8 = 0x04;
 
@@ -139,14 +144,15 @@ impl HomeKit {
         let store = kv::Store::new(&dir.join("store"));
         setup::provision(dir, &store)?;
         let identity = pairing::Identity::load(&store)?;
-        if store.get(kv::APP, KEY_DATABASE).as_deref() != Some(&[DATABASE_VERSION]) {
+        let version = if c.hksv3 { DATABASE_VERSION_HKSV3 } else { DATABASE_VERSION };
+        if store.get(kv::APP, KEY_DATABASE).as_deref() != Some(&[version]) {
             // First start with this set of services (also: first start after the
             // earlier connector): controllers must read them again.
             if store.get(kv::CONFIG, 0x20).is_some() {
                 let next = store.config_number() % 65535 + 1;
                 store.set_config_number(next)?;
             }
-            store.set(kv::APP, KEY_DATABASE, &[DATABASE_VERSION])?;
+            store.set(kv::APP, KEY_DATABASE, &[version])?;
         }
         // Both IPv4 and IPv6: Apple devices often come over IPv6.
         let std_listener = std::net::TcpListener::bind("[::]:0").or_else(|_| std::net::TcpListener::bind("0.0.0.0:0")).context("opening a port")?;

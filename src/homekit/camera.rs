@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
+use super::hksv3::{self, Provisioning};
 use super::kv::{self, Store};
 use super::server::{Accessory, Characteristic as C, Ctx, Event, Picture, Service, status};
 use super::stream::{Params, Stream};
@@ -178,7 +179,22 @@ struct Pending {
     audio_key: [u8; 16],
     audio_salt: [u8; 14],
     audio_ssrc: u32,
+    /// The key the controller's own audio (talk) is sealed with: the camera's audio key in the classic
+    /// form (the camera answers with the controller's keys), the controller's in HKSV3.
+    talk_key: [u8; 16],
+    talk_salt: [u8; 14],
 }
+
+/// An HKSV3 multi-tier live view: set up by Setup Endpoints, started by RTP Streaming Control.
+struct MtSession {
+    sid: Vec<u8>,
+    session: u64,
+    pending: Option<Pending>,
+    stream: Option<Stream>,
+}
+
+/// At least five at once (the guide).
+const MT_SESSIONS: usize = 6;
 
 /// The switches of the Camera Operating Mode service, kept across restarts.
 #[derive(Clone, Copy, PartialEq)]
@@ -210,6 +226,11 @@ struct State {
     /// None: no motion source answers.
     motion: Option<bool>,
     classes: [bool; CLASSES.len()],
+    /// HKSV3: live views, the last answers of its control points, the hub's switches.
+    mt: Vec<MtSession>,
+    mt_setup_response: Vec<u8>,
+    mt_control_response: Vec<u8>,
+    switches: hksv3::Switches,
 }
 
 pub struct Camera {
@@ -223,6 +244,8 @@ pub struct Camera {
     paired: std::sync::atomic::AtomicBool,
     /// Set once the data stream (recording) part exists.
     pub data_stream: Option<Arc<super::hds::DataStreams>>,
+    /// HKSV3: the clip uploads.
+    uploads: Option<Arc<super::ingest::Uploads>>,
 }
 
 // Where the earlier connector kept these, in its own format.
@@ -240,17 +263,94 @@ impl Camera {
             _ => Recording::default(),
         };
         let slot = || Slot { active: true, ..Default::default() };
-        let state = State { slots: [slot(), slot()], mic_muted: Arc::default(), speaker_muted: Arc::default(), speaker_volume: 100, opmode, recording, motion: None, classes: [false; CLASSES.len()] };
+        let switches = Provisioning::new(&store).switches();
+        let state = State {
+            slots: [slot(), slot()],
+            mic_muted: Arc::default(),
+            speaker_muted: Arc::default(),
+            speaker_volume: 100,
+            opmode,
+            recording,
+            motion: None,
+            classes: [false; CLASSES.len()],
+            mt: Vec::new(),
+            mt_setup_response: Vec::new(),
+            mt_control_response: Vec::new(),
+            switches,
+        };
+        let uploads = cfg.hksv3.then(|| super::ingest::Uploads::new(format!("HomeKit: {}", cfg.name)));
         Arc::new_cyclic(|me: &std::sync::Weak<Camera>| {
-            let data_stream = Some(super::hds::DataStreams::new(me.clone(), format!("HomeKit: {}", cfg.name)));
+            let clips = uploads.as_ref().map(|u| u.clips.clone());
+            let data_stream = Some(super::hds::DataStreams::new(me.clone(), format!("HomeKit: {}", cfg.name), clips));
             let paired = std::sync::atomic::AtomicBool::new(store.is_paired());
-            Self { hub, cfg, store, events, snapshots, state: Mutex::new(state), paired, data_stream }
+            Self { hub, cfg, store, events, snapshots, state: Mutex::new(state), paired, data_stream, uploads }
         })
     }
 
     /// The accessory was paired or unpaired.
     pub fn set_paired(&self, paired: bool) {
         self.paired.store(paired, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// What a stream is, for the HKSV3 tiers.
+    fn facts(&self, name: &str) -> hksv3::StreamFacts {
+        let state = self.hub.get(name);
+        let info = state.as_ref().and_then(|s| s.info_now());
+        let video = info.as_ref().and_then(|i| i.tracks.iter().find(|t| t.is_video()).cloned());
+        let h265 = video.as_ref().is_some_and(|t| t.codec == crate::hub::Codec::H265);
+        let size = video.as_ref().and_then(|t| {
+            let fmtp = t.fmtp.as_deref()?;
+            if h265 {
+                super::h265rtp::params_from_fmtp(fmtp).and_then(|(_, sps, _)| crate::h264::h265_sps_size(&sps))
+            } else {
+                crate::h264::size_from_fmtp(fmtp)
+            }
+        });
+        let measured = state.as_ref().map(|s| s.measured());
+        let size = size.or_else(|| measured.as_ref().and_then(|m| m.height).map(|h| (h * 16 / 9, h)));
+        hksv3::StreamFacts {
+            name: name.to_string(),
+            size: size.map(|(w, h)| (w as u16, h as u16)),
+            fps: 25,
+            h265,
+            kbps: measured.and_then(|m| m.video_kbps),
+        }
+    }
+
+    /// The HKSV3 live-view tiers: the main stream, and the smaller one when the client has it.
+    fn tiers(&self) -> Vec<hksv3::Tier> {
+        let sub = self.cfg.sub.as_ref().filter(|s| **s != self.cfg.stream).map(|s| self.facts(s));
+        hksv3::tiers(&self.facts(&self.cfg.stream), sub.as_ref())
+    }
+
+    /// What a tier reads: H.265 (converted here unless the stream is H.265 already: then as it is), at the
+    /// tier's bitrate, and `audio`.
+    fn tier_want(t: &hksv3::Tier, audio: crate::convert::AudioCodec) -> crate::convert::Want {
+        crate::convert::Want {
+            video: vec![crate::convert::VideoCodec::H265],
+            max_kbps: (!t.passthrough).then_some(t.avg_kbps),
+            audio: vec![audio],
+            ..Default::default()
+        }
+    }
+
+    /// What the recorder reads: the classic camera's H.264, or HKSV3's H.265 at the top tier with AAC.
+    pub fn recording_want(&self) -> crate::convert::Want {
+        if !self.cfg.hksv3 {
+            return self.cfg.want();
+        }
+        match self.tiers().first() {
+            Some(t) => Self::tier_want(t, crate::convert::AudioCodec::Aac),
+            None => crate::convert::Want::video(&[crate::convert::VideoCodec::H265]),
+        }
+    }
+
+    /// The accessory's pairing identifier (`AA:BB:CC:DD:EE:FF`), the subject of its certificate request.
+    fn device_id(&self) -> String {
+        self.store
+            .get(kv::CONFIG, 0x00)
+            .map(|b| b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(":"))
+            .unwrap_or_else(|| self.cfg.id.clone())
     }
 
     fn raise(&self, iid: u64, except: Option<u64>) {
@@ -359,34 +459,24 @@ impl Camera {
         if small || over_budget { sub.clone() } else { self.cfg.stream.clone() }
     }
 
-    fn setup_endpoints(&self, i: usize, req: &[u8], ctx: &Ctx) -> Result<(), i32> {
-        let mut st = self.state.lock().unwrap();
-        if Self::streaming_disabled(&st, i) {
-            info!(client = %self.cfg.name, "HomeKit: live view refused, streaming is off");
-            return Err(status::UNABLE);
-        }
-        let items = tlv::parse(req).ok_or(status::INVALID_VALUE)?;
-        let sid = tlv::get(&items, 1).filter(|s| s.len() == 16).ok_or(status::INVALID_VALUE)?.to_vec();
-        let addr = tlv::parse(tlv::get(&items, 3).ok_or(status::INVALID_VALUE)?).ok_or(status::INVALID_VALUE)?;
-        let vsrtp = tlv::parse(tlv::get(&items, 4).ok_or(status::INVALID_VALUE)?).ok_or(status::INVALID_VALUE)?;
-        let asrtp = tlv::parse(tlv::get(&items, 5).ok_or(status::INVALID_VALUE)?).ok_or(status::INVALID_VALUE)?;
-        if st.slots[i].stream.as_ref().is_some_and(|s| s.finished()) {
-            self.end_slot(&mut st, i, "finished");
-        }
-        if st.slots[i].stream.is_some() {
-            info!(client = %self.cfg.name, "HomeKit: live view {i} is busy");
-            let mut w = tlv::Writer::new();
-            w.put(1, &sid).u8(2, SETUP_BUSY);
-            st.slots[i].setup_response = w.done();
-            return Ok(());
-        }
-        let version = tlv::get_u8(&addr, 1).unwrap_or(0);
-        let ip: IpAddr = tlv::get(&addr, 2).and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| s.parse().ok()).ok_or(status::INVALID_VALUE)?;
-        let vport = tlv::get_uint(&addr, 3).ok_or(status::INVALID_VALUE)? as u16;
-        let aport = tlv::get_uint(&addr, 4).unwrap_or(0) as u16;
-        let key: [u8; 16] = tlv::get(&vsrtp, 2).and_then(|k| k.try_into().ok()).ok_or(status::INVALID_VALUE)?;
-        let salt: [u8; 14] = tlv::get(&vsrtp, 3).and_then(|k| k.try_into().ok()).ok_or(status::INVALID_VALUE)?;
-        if tlv::get_u8(&vsrtp, 1) != Some(0) {
+    /// Setup Endpoints: two UDP sockets, our address and ports, the SRTP keys and SSRCs. Returns the answer,
+    /// the prepared live view and a line for the log.
+    fn prepare_endpoints(
+        &self,
+        sid: &[u8],
+        addr: &[(u8, Vec<u8>)],
+        vsrtp: &[(u8, Vec<u8>)],
+        asrtp: &[(u8, Vec<u8>)],
+        ctx: &Ctx,
+        own_keys: bool,
+    ) -> Result<(Vec<u8>, Pending, String), i32> {
+        let version = tlv::get_u8(addr, 1).unwrap_or(0);
+        let ip: IpAddr = tlv::get(addr, 2).and_then(|b| std::str::from_utf8(b).ok()).and_then(|s| s.parse().ok()).ok_or(status::INVALID_VALUE)?;
+        let vport = tlv::get_uint(addr, 3).ok_or(status::INVALID_VALUE)? as u16;
+        let aport = tlv::get_uint(addr, 4).unwrap_or(0) as u16;
+        let key: [u8; 16] = tlv::get(vsrtp, 2).and_then(|k| k.try_into().ok()).ok_or(status::INVALID_VALUE)?;
+        let salt: [u8; 14] = tlv::get(vsrtp, 3).and_then(|k| k.try_into().ok()).ok_or(status::INVALID_VALUE)?;
+        if tlv::get_u8(vsrtp, 1) != Some(0) {
             warn!(client = %self.cfg.name, "HomeKit: the controller asked for an SRTP suite other than AES_CM_128_HMAC_SHA1_80");
             return Err(status::INVALID_VALUE);
         }
@@ -411,23 +501,24 @@ impl Camera {
         };
         let mut a = tlv::Writer::new();
         a.u8(1, version).put(2, my_ip.to_string().as_bytes()).u16(3, my_vport).u16(4, my_aport);
+        let talk_key: [u8; 16] = tlv::get(asrtp, 2).and_then(|k| k.try_into().ok()).unwrap_or([0; 16]);
+        let talk_salt: [u8; 14] = tlv::get(asrtp, 3).and_then(|k| k.try_into().ok()).unwrap_or([0; 14]);
+        // The classic camera answers with the controller's own keys; an HKSV3 camera picks its own.
+        let (key, salt, audio_key, audio_salt) =
+            if own_keys { (rand::random(), rand::random(), rand::random(), rand::random()) } else { (key, salt, talk_key, talk_salt) };
         let mut vs = tlv::Writer::new();
         vs.u8(1, 0).put(2, &key).put(3, &salt);
-        let audio_key: [u8; 16] = tlv::get(&asrtp, 2).and_then(|k| k.try_into().ok()).unwrap_or([0; 16]);
-        let audio_salt: [u8; 14] = tlv::get(&asrtp, 3).and_then(|k| k.try_into().ok()).unwrap_or([0; 14]);
         let mut aus = tlv::Writer::new();
         aus.u8(1, 0).put(2, &audio_key).put(3, &audio_salt);
         let mut w = tlv::Writer::new();
-        w.put(1, &sid).u8(2, SETUP_OK).put(3, &a.0).put(4, &vs.0).put(5, &aus.0).u32(6, video_ssrc).u32(7, audio_ssrc);
-        let slot = &mut st.slots[i];
-        slot.setup_response = w.done();
+        w.put(1, sid).u8(2, SETUP_OK).put(3, &a.0).put(4, &vs.0).put(5, &aus.0).u32(6, video_ssrc).u32(7, audio_ssrc);
         // A link-local IPv6 address only means something on one network interface: the one the
         // controller's own connection came in on.
         let scoped = |port: u16| match (ip, ctx.peer) {
             (IpAddr::V6(v6), SocketAddr::V6(peer)) if v6.is_unicast_link_local() => SocketAddr::V6(std::net::SocketAddrV6::new(v6, port, 0, peer.scope_id())),
             _ => SocketAddr::new(ip, port),
         };
-        slot.pending = Some(Pending {
+        let pending = Pending {
             video_sock,
             audio_sock,
             video_dst: scoped(vport),
@@ -438,9 +529,39 @@ impl Camera {
             audio_key,
             audio_salt,
             audio_ssrc,
-        });
+            talk_key,
+            talk_salt,
+        };
+        Ok((w.done(), pending, format!("controller {ip}:{vport} (audio {aport}), us {my_ip}:{my_vport}")))
+    }
+
+    fn setup_endpoints(&self, i: usize, req: &[u8], ctx: &Ctx) -> Result<(), i32> {
+        let mut st = self.state.lock().unwrap();
+        if Self::streaming_disabled(&st, i) {
+            info!(client = %self.cfg.name, "HomeKit: live view refused, streaming is off");
+            return Err(status::UNABLE);
+        }
+        let items = tlv::parse(req).ok_or(status::INVALID_VALUE)?;
+        let sid = tlv::get(&items, 1).filter(|s| s.len() == 16).ok_or(status::INVALID_VALUE)?.to_vec();
+        let addr = tlv::parse(tlv::get(&items, 3).ok_or(status::INVALID_VALUE)?).ok_or(status::INVALID_VALUE)?;
+        let vsrtp = tlv::parse(tlv::get(&items, 4).ok_or(status::INVALID_VALUE)?).ok_or(status::INVALID_VALUE)?;
+        let asrtp = tlv::parse(tlv::get(&items, 5).ok_or(status::INVALID_VALUE)?).ok_or(status::INVALID_VALUE)?;
+        if st.slots[i].stream.as_ref().is_some_and(|s| s.finished()) {
+            self.end_slot(&mut st, i, "finished");
+        }
+        if st.slots[i].stream.is_some() {
+            info!(client = %self.cfg.name, "HomeKit: live view {i} is busy");
+            let mut w = tlv::Writer::new();
+            w.put(1, &sid).u8(2, SETUP_BUSY);
+            st.slots[i].setup_response = w.done();
+            return Ok(());
+        }
+        let (response, pending, said) = self.prepare_endpoints(&sid, &addr, &vsrtp, &asrtp, ctx, false)?;
+        let slot = &mut st.slots[i];
+        slot.setup_response = response;
+        slot.pending = Some(pending);
         slot.session = Some(ctx.session);
-        info!(client = %self.cfg.name, "HomeKit: live view {i} set up, controller {ip}:{vport} (audio {aport}), us {my_ip}:{my_vport}");
+        info!(client = %self.cfg.name, "HomeKit: live view {i} set up, {said}");
         if slot.status != STATUS_IN_USE {
             slot.status = STATUS_IN_USE;
             self.raise(CAMERA[i] + STREAMING_STATUS, None);
@@ -509,8 +630,8 @@ impl Camera {
                 }
                 // Talk: to the camera the stream comes from, over its backchannel (asked for on the first packet).
                 let talk = self.hub.streams().into_iter().find(|s| s.name == stream).map(|s| super::stream::TalkParams {
-                    key: p.audio_key,
-                    salt: p.audio_salt,
+                    key: p.talk_key,
+                    salt: p.talk_salt,
                     talker: crate::talk::Talker::start(s.cfg.source.clone(), format!("HomeKit: {}", self.cfg.name), stream.clone()),
                     muted: st.speaker_muted.clone(),
                 });
@@ -530,6 +651,7 @@ impl Camera {
                     audio,
                     muted: st.mic_muted.clone(),
                     talk,
+                    hevc: false,
                 };
                 match Stream::start(self.hub.clone(), params) {
                     Ok(s) => {
@@ -560,6 +682,431 @@ impl Camera {
         Ok(())
     }
 
+    /// HKSV3: whether live view may start (Status Active).
+    fn mt_active(st: &State) -> bool {
+        st.switches.streaming && st.switches.rtp_streaming && st.opmode.homekit_active
+    }
+
+    /// HKSV3 Setup Endpoints on the multi-tier service: the camera's own keys and SSRCs.
+    fn mt_setup(&self, req: &[u8], ctx: &Ctx) -> Result<(), i32> {
+        let items = tlv::parse(req).ok_or(status::INVALID_VALUE)?;
+        let sid = tlv::get(&items, 1).filter(|s| s.len() == 16).ok_or(status::INVALID_VALUE)?.to_vec();
+        let mut st = self.state.lock().unwrap();
+        if !Self::mt_active(&st) {
+            info!(client = %self.cfg.name, "HKSV3: live view refused, streaming is off");
+            let mut w = tlv::Writer::new();
+            w.put(1, &sid).u8(2, SETUP_ERROR);
+            st.mt_setup_response = w.done();
+            return Ok(());
+        }
+        let addr = tlv::parse(tlv::get(&items, 3).ok_or(status::INVALID_VALUE)?).ok_or(status::INVALID_VALUE)?;
+        let vsrtp = tlv::parse(tlv::get(&items, 4).ok_or(status::INVALID_VALUE)?).ok_or(status::INVALID_VALUE)?;
+        let asrtp = tlv::parse(tlv::get(&items, 5).ok_or(status::INVALID_VALUE)?).ok_or(status::INVALID_VALUE)?;
+        st.mt.retain(|m| m.stream.as_ref().is_none_or(|s| !s.finished()) && m.sid != sid);
+        if st.mt.len() >= MT_SESSIONS {
+            // Set up and never started: the oldest goes.
+            if let Some(i) = st.mt.iter().position(|m| m.stream.is_none()) {
+                st.mt.remove(i);
+            } else {
+                let mut w = tlv::Writer::new();
+                w.put(1, &sid).u8(2, SETUP_BUSY);
+                st.mt_setup_response = w.done();
+                return Ok(());
+            }
+        }
+        let (response, pending, said) = self.prepare_endpoints(&sid, &addr, &vsrtp, &asrtp, ctx, true)?;
+        st.mt_setup_response = response;
+        st.mt.push(MtSession { sid, session: ctx.session, pending: Some(pending), stream: None });
+        info!(client = %self.cfg.name, "HKSV3: live view set up, {said}");
+        Ok(())
+    }
+
+    /// HKSV3 RTP Streaming Control: Start (a video tier and the audio tier) or End.
+    fn mt_control(&self, req: &[u8]) -> Result<Vec<u8>, i32> {
+        let c = hksv3::parse_control(req).ok_or(status::INVALID_VALUE)?;
+        let mut st = self.state.lock().unwrap();
+        let Some(i) = st.mt.iter().position(|m| m.sid == c.session) else {
+            return Ok(hksv3::control_answer(&c.session, 1));
+        };
+        let answer = match c.command {
+            // End
+            1 => {
+                let m = st.mt.remove(i);
+                let streaming = m.stream.is_some();
+                if let Some(s) = m.stream {
+                    info!(client = %self.cfg.name, "HKSV3: live view ended (the controller ended it), {} video packets sent", s.packets());
+                }
+                hksv3::control_answer(&c.session, if streaming { 0 } else { 2 })
+            }
+            // Start
+            2 => {
+                let tiers = self.tiers();
+                let tier = c.video_tier.and_then(|id| tiers.iter().find(|t| t.id == id).cloned());
+                match (tier, st.mt[i].stream.is_some(), Self::mt_active(&st), st.mt[i].pending.take()) {
+                    (Some(tier), false, true, Some(p)) => {
+                        let mtu = if p.video_dst.is_ipv6() { 1228 } else { 1378 };
+                        let sound = c.audio_tier == Some(hksv3::AUDIO_TIER) && p.audio_dst.port() != 0 && crate::converter::available();
+                        let audio = sound.then_some(super::stream::AudioParams {
+                            dst: p.audio_dst,
+                            key: p.audio_key,
+                            salt: p.audio_salt,
+                            ssrc: p.audio_ssrc,
+                            payload_type: hksv3::AUDIO_PT,
+                            packet_ms: 20,
+                            clock_hz: 48_000,
+                        });
+                        let talk = self.hub.get(&tier.stream).map(|s| super::stream::TalkParams {
+                            key: p.talk_key,
+                            salt: p.talk_salt,
+                            talker: crate::talk::Talker::start(s.cfg.source.clone(), format!("HomeKit: {}", self.cfg.name), tier.stream.clone()),
+                            muted: st.speaker_muted.clone(),
+                        });
+                        let want = Self::tier_want(&tier, crate::convert::AudioCodec::Opus);
+                        info!(
+                            client = %self.cfg.name,
+                            "HKSV3: live view start, tier {} ({}x{}, {} kbit/s): {}{}",
+                            tier.id,
+                            tier.width,
+                            tier.height,
+                            tier.avg_kbps,
+                            tier.stream,
+                            if tier.passthrough { " (H.265 as it is)" } else { " (converted to H.265)" }
+                        );
+                        let params = Params {
+                            stream: tier.stream.clone(),
+                            want,
+                            label: format!("HomeKit: {}", self.cfg.name),
+                            video_sock: p.video_sock,
+                            video_dst: p.video_dst,
+                            video_key: p.video_key,
+                            video_salt: p.video_salt,
+                            video_ssrc: p.video_ssrc,
+                            payload_type: hksv3::VIDEO_PT,
+                            mtu,
+                            audio_sock: p.audio_sock,
+                            audio,
+                            muted: st.mic_muted.clone(),
+                            talk,
+                            hevc: true,
+                        };
+                        match Stream::start(self.hub.clone(), params) {
+                            Ok(s) => {
+                                st.mt[i].stream = Some(s);
+                                hksv3::control_answer(&c.session, 0)
+                            }
+                            Err(e) => {
+                                warn!(client = %self.cfg.name, "HKSV3: live view could not start: {e}");
+                                st.mt.remove(i);
+                                hksv3::control_answer(&c.session, 4)
+                            }
+                        }
+                    }
+                    (_, true, ..) => hksv3::control_answer(&c.session, 3),
+                    (None, ..) => {
+                        warn!(client = %self.cfg.name, "HKSV3: Start for an unknown tier {:?}", c.video_tier);
+                        hksv3::control_answer(&c.session, 4)
+                    }
+                    _ => hksv3::control_answer(&c.session, 4),
+                }
+            }
+            _ => hksv3::control_answer(&c.session, 4),
+        };
+        st.mt_control_response = answer.clone();
+        Ok(answer)
+    }
+
+    /// HKSV3 Buffer Upload Command: Start uploads a clip from the fragment it names, Stop ends it.
+    fn buffer_upload(&self, req: &[u8]) -> Result<Vec<u8>, i32> {
+        let cmd = hksv3::parse_upload(req).ok_or(status::INVALID_VALUE)?;
+        let uploads = self.uploads.as_ref().ok_or(status::UNABLE)?;
+        let prov = Provisioning::new(&self.store);
+        if matches!(cmd.command, 1 | 2) {
+            let Some(creds) = prov.credentials() else {
+                warn!(client = %self.cfg.name, "HKSV3: the hub asked for a clip, but the camera has no upload credentials yet");
+                return Err(status::UNABLE);
+            };
+            let start = cmd.start.ok_or(status::INVALID_VALUE)?;
+            let folder = prov.next_folder();
+            info!(client = %self.cfg.name, "HKSV3: upload clip {} from {}", cmd.session, hksv3::iso8601(hksv3::from_ntp(start)));
+            uploads.start(cmd.session, start, folder, creds);
+        }
+        if matches!(cmd.command, 2 | 3) {
+            let stop = cmd.stop.ok_or(status::INVALID_VALUE)?;
+            info!(client = %self.cfg.name, "HKSV3: stop clip {} at {}", cmd.session, hksv3::iso8601(hksv3::from_ntp(stop)));
+            uploads.stop(cmd.session, stop, cmd.stop_action != Some(1));
+        }
+        Ok(hksv3::clip_id_tlv(cmd.session))
+    }
+
+    /// The HKSV3 accessory: no classic stream services; the services of the 2026 guide.
+    fn services_hksv3(&self) -> Vec<Service> {
+        const RW: &[&str] = &["pr", "pw", "ev"];
+        const RWT: &[&str] = &["pr", "pw", "ev", "tw"];
+        const CP: &[&str] = &["pr", "pw", "wr"];
+        let mut motion = Self::motion_service(MOTION, "Motion");
+        motion.characteristics.push(C::new(hksv3::MOTION_ENABLED, "8087", "bool", RWT));
+        let mut s = vec![
+            Service {
+                iid: 1,
+                ty: "3E",
+                primary: false,
+                linked: vec![],
+                characteristics: vec![
+                    C::new(IDENTIFY, "14", "bool", &["pw"]),
+                    C::new(MANUFACTURER, "20", "string", &["pr"]),
+                    C::new(MODEL, "21", "string", &["pr"]),
+                    C::new(NAME, "23", "string", &["pr"]),
+                    C::new(SERIAL, "30", "string", &["pr"]),
+                    C::new(FIRMWARE, "52", "string", &["pr"]),
+                    C::new(HARDWARE, "53", "string", &["pr"]),
+                ],
+            },
+            Service { iid: 16, ty: "A2", primary: false, linked: vec![], characteristics: vec![C::new(PROTOCOL_VERSION, "37", "string", &["pr"])] },
+            Service {
+                iid: hksv3::CAPS,
+                ty: "8010",
+                primary: false,
+                linked: vec![],
+                characteristics: vec![C::new(hksv3::CAPS_VERSION, "37", "string", &["pr"]), C::new(hksv3::CAPS_VALUE, "8011", "tlv8", &["pr"])],
+            },
+            Service {
+                iid: hksv3::GOM,
+                ty: "8032",
+                primary: false,
+                linked: vec![],
+                characteristics: vec![
+                    C::new(hksv3::GOM_ACTIVE, "21B", "uint8", RW).range(0, 1, 1),
+                    C::new(hksv3::GOM_STREAMING, "8041", "bool", RWT),
+                    C::new(hksv3::GOM_INDICATOR, "21D", "uint8", RW).range(0, 1, 1),
+                    C::new(hksv3::GOM_NIGHT, "11B", "bool", RW),
+                ],
+            },
+            Service {
+                iid: hksv3::MT,
+                ty: "8031",
+                primary: true,
+                linked: vec![],
+                characteristics: vec![
+                    C::new(hksv3::MT_STREAMING, "8041", "bool", RWT),
+                    C::new(hksv3::MT_STATUS, "75", "bool", &["pr", "ev"]),
+                    C::new(hksv3::MT_VIDEO_TIERS, "8043", "tlv8", &["pr", "ev"]),
+                    C::new(hksv3::MT_AUDIO_TIERS, "8044", "tlv8", &["pr", "ev"]),
+                    C::new(hksv3::MT_RTP_CONFIG, "116", "tlv8", &["pr"]),
+                    C::new(hksv3::MT_SETUP, "118", "tlv8", &["pr", "pw"]),
+                    C::new(hksv3::MT_CONTROL, "8045", "tlv8", CP),
+                    C::new(hksv3::MT_SENSOR, "805B", "data", &["pr"]),
+                ],
+            },
+            Service { iid: 64, ty: "112", primary: false, linked: vec![], characteristics: vec![C::new(MIC_MUTE, "11A", "bool", RW)] },
+            Service {
+                iid: SPEAKER,
+                ty: "113",
+                primary: false,
+                linked: vec![],
+                characteristics: vec![C::new(SPEAKER_MUTE, "11A", "bool", RW), C::new(SPEAKER_VOLUME, "119", "uint8", RW).range(0, 100, 1)],
+            },
+            motion,
+            Service {
+                iid: DATA_STREAM,
+                ty: "129",
+                primary: false,
+                linked: vec![],
+                characteristics: vec![
+                    C::new(DS_SUPPORTED, "130", "tlv8", &["pr"]),
+                    C::new(DS_SETUP, "131", "tlv8", &["pr", "pw", "wr"]),
+                    C::new(DS_VERSION, "37", "string", &["pr"]),
+                ],
+            },
+            Service {
+                iid: RECORDING,
+                ty: "204",
+                primary: false,
+                linked: vec![DATA_STREAM, MOTION],
+                characteristics: vec![
+                    C::new(REC_ACTIVE, "B0", "uint8", &["pr", "pw", "ev", "tw"]).range(0, 1, 1),
+                    C::new(REC_AUDIO_ACTIVE, "226", "uint8", &["pr", "pw", "ev", "tw"]).range(0, 1, 1),
+                ],
+            },
+            Service {
+                iid: hksv3::BUF,
+                ty: "8000",
+                primary: false,
+                linked: vec![],
+                characteristics: vec![
+                    C::new(hksv3::BUF_UPLOAD, "8013", "tlv8", CP),
+                    C::new(hksv3::BUF_ACTIVITY, "8017", "tlv8", &["pw"]),
+                    C::new(hksv3::BUF_EVENT, "8014", "tlv8", CP),
+                    C::new(hksv3::BUF_SEQ, "8015", "uint32", &["pr", "ev"]),
+                    C::new(hksv3::BUF_POINT, "8016", "tlv8", &["pr", "pw"]),
+                ],
+            },
+            Service {
+                iid: hksv3::KEYS,
+                ty: "8050",
+                primary: false,
+                linked: vec![],
+                characteristics: vec![C::new(hksv3::KEY, "8051", "tlv8", &["pw", "tw"]), C::new(hksv3::KEY_ID, "8052", "tlv8", &["pr", "ev"])],
+            },
+            Service {
+                iid: hksv3::CERTS,
+                ty: "8080",
+                primary: false,
+                linked: vec![],
+                characteristics: vec![
+                    C::new(hksv3::CSR, "8081", "tlv8", CP),
+                    C::new(hksv3::CERT, "8082", "tlv8", &["pr", "pw", "tw"]),
+                    C::new(hksv3::CERT_STATUS, "8083", "tlv8", &["pr", "ev"]),
+                ],
+            },
+        ];
+        for i in 0..CLASSES.len() {
+            s.push(Self::motion_service(CLASS_BASE + 16 * i as u64, &Self::class_name(i)));
+        }
+        s
+    }
+
+    /// HKSV3 reads; None: not an HKSV3 characteristic.
+    fn read_hksv3(&self, iid: u64) -> Option<Result<Value, i32>> {
+        let prov = Provisioning::new(&self.store);
+        let st = self.state.lock().unwrap();
+        Some(Ok(match iid {
+            hksv3::CAPS_VERSION => json!(hksv3::SPEC_VERSION),
+            hksv3::CAPS_VALUE => {
+                drop(st);
+                let tiers = self.tiers();
+                let sensor = tiers.first().map_or((1920, 1080), |t| (t.width, t.height));
+                b64(&hksv3::capabilities_tlv(&self.cfg.id, sensor, &tiers))
+            }
+            hksv3::GOM_ACTIVE => json!(st.opmode.homekit_active as u8),
+            hksv3::GOM_STREAMING => json!(st.switches.streaming),
+            hksv3::GOM_INDICATOR => json!(st.opmode.indicator as u8),
+            hksv3::GOM_NIGHT => json!(st.opmode.night_vision),
+            hksv3::MT_STREAMING => json!(st.switches.rtp_streaming),
+            hksv3::MT_STATUS => json!(Self::mt_active(&st)),
+            hksv3::MT_VIDEO_TIERS => {
+                drop(st);
+                b64(&hksv3::video_tiers_tlv(&self.tiers()))
+            }
+            hksv3::MT_AUDIO_TIERS => b64(&hksv3::audio_tiers_tlv()),
+            // SRTP suite AES_CM_128_HMAC_SHA1_80
+            hksv3::MT_RTP_CONFIG => b64(&[2, 1, 0]),
+            hksv3::MT_SETUP => b64(&st.mt_setup_response),
+            hksv3::MT_CONTROL => b64(&st.mt_control_response),
+            hksv3::MT_SENSOR => b64(&hksv3::uuid(&self.cfg.id, "sensor")),
+            hksv3::MOTION_ENABLED => json!(st.switches.motion_enabled),
+            hksv3::BUF_UPLOAD | hksv3::BUF_EVENT => json!(""),
+            hksv3::BUF_SEQ => json!(0),
+            hksv3::BUF_POINT => b64(&prov.publishing_point()),
+            hksv3::KEY_ID => b64(&prov.key_id_tlv()),
+            hksv3::CERT => b64(&prov.certificate()),
+            hksv3::CERT_STATUS => b64(&prov.status_tlv()),
+            _ => return None,
+        }))
+    }
+
+    /// HKSV3 writes; None: not an HKSV3 characteristic.
+    fn write_hksv3(&self, iid: u64, value: &Value, ctx: &Ctx) -> Option<Result<Option<Value>, i32>> {
+        let on = || value.as_bool().or_else(|| value.as_i64().map(|n| n != 0)).ok_or(status::INVALID_VALUE);
+        let prov = Provisioning::new(&self.store);
+        let tlv8 = || unb64(value);
+        let provisioned = |what: &str, r: anyhow::Result<()>| -> Result<Option<Value>, i32> {
+            match r {
+                Ok(()) => {
+                    info!(client = %self.cfg.name, "HKSV3: {what}");
+                    self.raise(hksv3::CERT_STATUS, None);
+                    Ok(None)
+                }
+                Err(e) => {
+                    warn!(client = %self.cfg.name, "HKSV3: {what} refused: {e:#}");
+                    Err(status::INVALID_VALUE)
+                }
+            }
+        };
+        Some(match iid {
+            hksv3::GOM_STREAMING | hksv3::MT_STREAMING | hksv3::MOTION_ENABLED => (|| {
+                let v = on()?;
+                let mut st = self.state.lock().unwrap();
+                let before = st.switches;
+                match iid {
+                    hksv3::GOM_STREAMING => st.switches.streaming = v,
+                    hksv3::MT_STREAMING => st.switches.rtp_streaming = v,
+                    _ => st.switches.motion_enabled = v,
+                }
+                if st.switches != before {
+                    let _ = prov.set_switches(st.switches);
+                    self.raise(iid, Some(ctx.session));
+                    self.raise(hksv3::MT_STATUS, None);
+                    if !Self::mt_active(&st) {
+                        st.mt.clear();
+                    }
+                }
+                Ok(None)
+            })(),
+            hksv3::GOM_ACTIVE | hksv3::GOM_INDICATOR | hksv3::GOM_NIGHT => (|| {
+                let v = on()?;
+                let mut st = self.state.lock().unwrap();
+                let before = st.opmode;
+                match iid {
+                    hksv3::GOM_ACTIVE => st.opmode.homekit_active = v,
+                    hksv3::GOM_INDICATOR => st.opmode.indicator = v,
+                    _ => st.opmode.night_vision = v,
+                }
+                if st.opmode != before {
+                    self.save_opmode(&st.opmode);
+                    self.raise(iid, Some(ctx.session));
+                    self.raise(hksv3::MT_STATUS, None);
+                    if iid == hksv3::GOM_ACTIVE {
+                        info!(client = %self.cfg.name, "HomeKit: camera switched {}", if v { "on" } else { "off" });
+                        if !v {
+                            st.mt.clear();
+                        }
+                        drop(st);
+                        if !v && let Some(ds) = &self.data_stream {
+                            ds.stop_recordings("the camera was switched off");
+                        }
+                        self.poke_recorder();
+                    }
+                }
+                Ok(None)
+            })(),
+            hksv3::MT_SETUP => tlv8().and_then(|v| self.mt_setup(&v, ctx)).map(|_| None),
+            hksv3::MT_CONTROL => tlv8().and_then(|v| self.mt_control(&v)).map(|a| Some(b64(&a))),
+            hksv3::CSR => (|| {
+                let v = tlv8()?;
+                let nonce = tlv::parse(&v).and_then(|i| tlv::get(&i, 1).map(<[u8]>::to_vec)).ok_or(status::INVALID_VALUE)?;
+                match prov.csr(&nonce, &self.device_id()) {
+                    Ok(answer) => {
+                        info!(client = %self.cfg.name, "HKSV3: certificate request made (P-256)");
+                        Ok(Some(b64(&answer)))
+                    }
+                    Err(e) => {
+                        warn!(client = %self.cfg.name, "HKSV3: certificate request failed: {e:#}");
+                        Err(status::INVALID_VALUE)
+                    }
+                }
+            })(),
+            hksv3::CERT => tlv8().and_then(|v| provisioned(if v.is_empty() { "certificate cleared" } else { "client certificate received" }, prov.set_certificate(&v))),
+            hksv3::KEY => tlv8().and_then(|v| {
+                let r = prov.set_camera_key(&v).map(|n| {
+                    self.raise(hksv3::KEY_ID, None);
+                    debug!(client = %self.cfg.name, "HKSV3: Camera Key number {n}");
+                });
+                provisioned("Camera Key received", r)
+            }),
+            hksv3::BUF_POINT => tlv8().and_then(|v| provisioned(if v.is_empty() { "publishing point cleared" } else { "publishing point received" }, prov.set_publishing_point(&v))),
+            hksv3::BUF_UPLOAD => tlv8().and_then(|v| self.buffer_upload(&v)).map(|a| Some(b64(&a))),
+            hksv3::BUF_ACTIVITY => tlv8().map(|v| {
+                if let Some((start, ms, record)) = hksv3::parse_activity(&v) {
+                    debug!(client = %self.cfg.name, "HKSV3: verdict {} for {ms} ms from {}", if record { "record" } else { "do not record" }, hksv3::iso8601(hksv3::from_ntp(start)));
+                }
+                None
+            }),
+            // No events are queued here: hubs have not been seen to read the queue.
+            hksv3::BUF_EVENT => Ok(Some(json!(""))),
+            _ => return None,
+        })
+    }
+
     fn motion_service(iid: u64, _name: &str) -> Service {
         Service {
             iid,
@@ -583,6 +1130,9 @@ impl Camera {
 
 impl Accessory for Camera {
     fn services(&self) -> Vec<Service> {
+        if self.cfg.hksv3 {
+            return self.services_hksv3();
+        }
         const RW: &[&str] = &["pr", "pw", "ev"];
         let camera = |iid: u64, primary: bool| Service {
             iid,
@@ -674,6 +1224,15 @@ impl Accessory for Camera {
     }
 
     fn read(&self, iid: u64, _ctx: &Ctx) -> Result<Value, i32> {
+        if self.cfg.hksv3 {
+            if let Some(r) = self.read_hksv3(iid) {
+                return r;
+            }
+            // The classic stream and operating-mode characteristics are not there.
+            if (CAMERA[0]..CAMERA[0] + 16).contains(&iid) || (CAMERA[1]..CAMERA[1] + 16).contains(&iid) || (96..=102).contains(&iid) || (130..=133).contains(&iid) {
+                return Err(status::NOT_FOUND);
+            }
+        }
         let st = self.state.lock().unwrap();
         for (i, base) in CAMERA.iter().enumerate() {
             if !(base + 1..=base + 7).contains(&iid) {
@@ -740,6 +1299,14 @@ impl Accessory for Camera {
     }
 
     fn write(&self, iid: u64, value: &Value, ctx: &Ctx) -> Result<Option<Value>, i32> {
+        if self.cfg.hksv3 {
+            if let Some(r) = self.write_hksv3(iid, value, ctx) {
+                return r;
+            }
+            if (CAMERA[0]..CAMERA[0] + 16).contains(&iid) || (CAMERA[1]..CAMERA[1] + 16).contains(&iid) || (96..=102).contains(&iid) || (130..=133).contains(&iid) {
+                return Err(status::NOT_FOUND);
+            }
+        }
         let on = || value.as_bool().or_else(|| value.as_i64().map(|n| n != 0)).ok_or(status::INVALID_VALUE);
         for (i, base) in CAMERA.iter().enumerate() {
             match iid.checked_sub(*base) {
@@ -862,6 +1429,7 @@ impl Accessory for Camera {
                 self.end_slot(&mut st, i, "its connection closed");
             }
         }
+        st.mt.retain(|m| m.session != session);
         drop(st);
         if let Some(ds) = &self.data_stream {
             ds.session_closed(session);
@@ -873,7 +1441,8 @@ impl Accessory for Camera {
             {
                 let st = self.state.lock().unwrap();
                 let m = &st.opmode;
-                if !m.homekit_active || (!m.event_snapshots && (reason < 0 || reason == 1)) || (!m.periodic_snapshots && reason <= 0) {
+                let switched_off = !m.homekit_active || (!self.cfg.hksv3 && ((!m.event_snapshots && (reason < 0 || reason == 1)) || (!m.periodic_snapshots && reason <= 0)));
+                if switched_off {
                     return Err("snapshots are switched off in Home".to_string());
                 }
             }
@@ -893,9 +1462,11 @@ impl Accessory for Camera {
             self.end_slot(&mut st, i, "the camera was removed from Home");
         }
         st.recording = Recording::default();
+        st.mt.clear();
         let r = st.recording.clone();
         drop(st);
         self.save_recording(&r);
+        Provisioning::new(&self.store).clear();
         if let Some(ds) = &self.data_stream {
             ds.stop_recordings("the camera was removed from Home");
         }
