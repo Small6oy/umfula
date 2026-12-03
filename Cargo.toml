@@ -1,6 +1,6 @@
 [package]
 name = "umfula"
-version = "0.20.1"
+version = "0.21.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A small RTSP restreamer: pull each camera once, serve many clients"
