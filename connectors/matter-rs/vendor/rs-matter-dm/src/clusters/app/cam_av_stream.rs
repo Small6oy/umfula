@@ -74,7 +74,7 @@
 use core::cell::{Cell, RefCell};
 use core::future::Future;
 
-use crate::dm::{ArrayAttributeRead, Cluster, Dataver, EndptId, InvokeContext, ReadContext};
+use crate::dm::{ArrayAttributeRead, Cluster, Dataver, EndptId, InvokeContext, ReadContext, WriteContext};
 use crate::error::{Error, ErrorCode};
 use crate::tlv::{TLVBuilderParent, ToTLVArrayBuilder, ToTLVBuilder};
 use crate::utils::storage::Vec;
@@ -200,6 +200,9 @@ pub trait CameraAvStreamHooks: MaybeSendSync {
     ) -> impl Future<Output = Result<alloc::vec::Vec<u8>, CamAvError>> + MaybeSend {
         async { Err(CamAvError::Failure) }
     }
+
+    /// umfula: `SpeakerMuted` or `SpeakerVolumeLevel` was written (only with the `SPEAKER` feature).
+    fn speaker_changed(&self, _muted: bool, _volume: u8) {}
 }
 
 impl<T> CameraAvStreamHooks for &T
@@ -229,6 +232,10 @@ where
     #[cfg(feature = "alloc")]
     fn capture_snapshot(&self, width: u16, height: u16) -> impl Future<Output = Result<alloc::vec::Vec<u8>, CamAvError>> {
         (*self).capture_snapshot(width, height)
+    }
+
+    fn speaker_changed(&self, muted: bool, volume: u8) {
+        (*self).speaker_changed(muted, volume)
     }
 }
 
@@ -282,13 +289,23 @@ pub struct CameraAvStreamConfig<'a> {
     /// supported (the `CLUSTER` constant; the `CLUSTER_VIDEO_AUDIO`
     /// constant requires `Some`).
     pub mic_capabilities: Option<AudioCapabilitiesConfig<'a>>,
+    /// umfula: with the `SPEAKER` feature, the speaker (two-way talk) via `SpeakerCapabilities`,
+    /// and what `TwoWayTalkSupport` reports.
+    pub speaker_capabilities: Option<AudioCapabilitiesConfig<'a>>,
+    pub two_way_talk: TwoWayTalkSupportTypeEnum,
 }
+
+/// umfula: `SpeakerVolumeLevel` range.
+pub const SPEAKER_MIN_LEVEL: u8 = 0;
+pub const SPEAKER_MAX_LEVEL: u8 = 100;
 
 struct State<const NV: usize, const NA: usize> {
     videos: Vec<VideoStream, NV>,
     audios: Vec<AudioStream, NA>,
     snapshots: Vec<SnapshotStream, NS>,
     stream_usage_priorities: Vec<StreamUsageEnum, MAX_STREAM_USAGES>,
+    speaker_muted: bool,
+    speaker_volume: u8,
 }
 
 impl<const NV: usize, const NA: usize> State<NV, NA> {
@@ -298,6 +315,8 @@ impl<const NV: usize, const NA: usize> State<NV, NA> {
             audios: Vec::new(),
             snapshots: Vec::new(),
             stream_usage_priorities: Vec::new(),
+            speaker_muted: false,
+            speaker_volume: 80,
         }
     }
 
@@ -398,6 +417,45 @@ where
                 | AttributeId::RateDistortionTradeOffPoints
                 | AttributeId::MaxContentBufferSize
                 | AttributeId::MicrophoneCapabilities
+                | AttributeId::SupportedStreamUsages
+                | AttributeId::StreamUsagePriorities
+                | AttributeId::AllocatedVideoStreams
+                | AttributeId::AllocatedAudioStreams
+                | AttributeId::SnapshotCapabilities
+                | AttributeId::AllocatedSnapshotStreams
+        ))
+        .with_cmds(with!(
+            decl::CommandId::VideoStreamAllocate
+                | decl::CommandId::VideoStreamModify
+                | decl::CommandId::VideoStreamDeallocate
+                | decl::CommandId::AudioStreamAllocate
+                | decl::CommandId::AudioStreamDeallocate
+                | decl::CommandId::SnapshotStreamAllocate
+                | decl::CommandId::SnapshotStreamModify
+                | decl::CommandId::SnapshotStreamDeallocate
+                | decl::CommandId::CaptureSnapshot
+                | decl::CommandId::SetStreamPriorities
+        ));
+
+    /// umfula: `VIDEO`, `AUDIO`, `SPEAKER` (two-way talk) and `SNAPSHOT`.
+    pub const CLUSTER_VIDEO_AUDIO_SPEAKER_SNAPSHOT: Cluster<'static> = decl::FULL_CLUSTER
+        .with_revision(1)
+        .with_features(decl::Feature::VIDEO.bits() | decl::Feature::AUDIO.bits() | decl::Feature::SPEAKER.bits() | decl::Feature::SNAPSHOT.bits())
+        .with_attrs(with!(
+            required;
+            AttributeId::MaxConcurrentEncoders
+                | AttributeId::MaxEncodedPixelRate
+                | AttributeId::VideoSensorParams
+                | AttributeId::MinViewportResolution
+                | AttributeId::RateDistortionTradeOffPoints
+                | AttributeId::MaxContentBufferSize
+                | AttributeId::MicrophoneCapabilities
+                | AttributeId::SpeakerCapabilities
+                | AttributeId::TwoWayTalkSupport
+                | AttributeId::SpeakerMuted
+                | AttributeId::SpeakerVolumeLevel
+                | AttributeId::SpeakerMaxLevel
+                | AttributeId::SpeakerMinLevel
                 | AttributeId::SupportedStreamUsages
                 | AttributeId::StreamUsagePriorities
                 | AttributeId::AllocatedVideoStreams
@@ -1103,6 +1161,64 @@ where
         write_audio_capabilities(builder, &cfg)
     }
 
+    async fn speaker_capabilities<P: TLVBuilderParent>(
+        &self,
+        _ctx: impl ReadContext,
+        builder: AudioCapabilitiesStructBuilder<P>,
+    ) -> Result<P, Error> {
+        let Some(cfg) = self.config.speaker_capabilities else {
+            return Err(ErrorCode::InvalidAction.into());
+        };
+        write_audio_capabilities(builder, &cfg)
+    }
+
+    async fn two_way_talk_support(&self, _ctx: impl ReadContext) -> Result<TwoWayTalkSupportTypeEnum, Error> {
+        Ok(self.config.two_way_talk)
+    }
+
+    async fn speaker_muted(&self, _ctx: impl ReadContext) -> Result<bool, Error> {
+        Ok(self.state.lock(|c| c.borrow().speaker_muted))
+    }
+
+    async fn set_speaker_muted(&self, ctx: impl WriteContext, value: bool) -> Result<(), Error> {
+        let volume = self.state.lock(|c| {
+            let mut st = c.borrow_mut();
+            st.speaker_muted = value;
+            st.speaker_volume
+        });
+        self.hooks.speaker_changed(value, volume);
+        self.dataver.changed();
+        ctx.notify_changed();
+        Ok(())
+    }
+
+    async fn speaker_volume_level(&self, _ctx: impl ReadContext) -> Result<u8, Error> {
+        Ok(self.state.lock(|c| c.borrow().speaker_volume))
+    }
+
+    async fn set_speaker_volume_level(&self, ctx: impl WriteContext, value: u8) -> Result<(), Error> {
+        if !(SPEAKER_MIN_LEVEL..=SPEAKER_MAX_LEVEL).contains(&value) {
+            return Err(ErrorCode::ConstraintError.into());
+        }
+        let muted = self.state.lock(|c| {
+            let mut st = c.borrow_mut();
+            st.speaker_volume = value;
+            st.speaker_muted
+        });
+        self.hooks.speaker_changed(muted, value);
+        self.dataver.changed();
+        ctx.notify_changed();
+        Ok(())
+    }
+
+    async fn speaker_max_level(&self, _ctx: impl ReadContext) -> Result<u8, Error> {
+        Ok(SPEAKER_MAX_LEVEL)
+    }
+
+    async fn speaker_min_level(&self, _ctx: impl ReadContext) -> Result<u8, Error> {
+        Ok(SPEAKER_MIN_LEVEL)
+    }
+
     async fn allocated_audio_streams<P: TLVBuilderParent>(
         &self,
         _ctx: impl ReadContext,
@@ -1126,23 +1242,89 @@ where
         }
     }
 
-    // ----- Commands deferred to follow-up sessions -----
-
+    /// umfula: audio streams for the microphone (the camera's sound in live view). They only describe the
+    /// format; the WebRTC session carries the sound. An allocation equal to one that exists gets its ID.
     async fn handle_audio_stream_allocate<P: TLVBuilderParent>(
         &self,
-        _ctx: impl InvokeContext,
-        _request: AudioStreamAllocateRequest<'_>,
-        _response: AudioStreamAllocateResponseBuilder<P>,
+        ctx: impl InvokeContext,
+        request: AudioStreamAllocateRequest<'_>,
+        response: AudioStreamAllocateResponseBuilder<P>,
     ) -> Result<P, Error> {
-        Err(ErrorCode::CommandNotFound.into())
+        let Some(mic) = self.config.mic_capabilities else {
+            return Err(ErrorCode::InvalidAction.into());
+        };
+        let stream_usage = request.stream_usage()?;
+        let audio_codec = request.audio_codec()?;
+        let channel_count = request.channel_count()?;
+        let sample_rate = request.sample_rate()?;
+        let bit_rate = request.bit_rate()?;
+        let bit_depth = request.bit_depth()?;
+        if !mic.supported_codecs.contains(&audio_codec)
+            || channel_count == 0
+            || channel_count > mic.max_channels
+            || !mic.supported_sample_rates.contains(&sample_rate)
+            || !mic.supported_bit_depths.contains(&bit_depth)
+            || bit_rate == 0
+            || !self.config.supported_stream_usages.contains(&stream_usage)
+        {
+            return Err(ErrorCode::ConstraintError.into());
+        }
+        let outcome = self.state.lock(|cell| {
+            let mut state = cell.borrow_mut();
+            if let Some(s) = state.audios.iter().find(|s| {
+                s.stream_usage == stream_usage
+                    && s.audio_codec == audio_codec
+                    && s.channel_count == channel_count
+                    && s.sample_rate == sample_rate
+                    && s.bit_rate == bit_rate
+                    && s.bit_depth == bit_depth
+            }) {
+                return Ok((s.audio_stream_id, false));
+            }
+            if state.audios.len() >= NA {
+                return Err(ErrorCode::ResourceExhausted);
+            }
+            let audio_stream_id = self.alloc_audio_id();
+            let _ = state.audios.push(AudioStream {
+                audio_stream_id,
+                stream_usage,
+                audio_codec,
+                channel_count,
+                sample_rate,
+                bit_rate,
+                bit_depth,
+                reference_count: 0,
+            });
+            Ok((audio_stream_id, true))
+        });
+        let (id, added) = outcome.map_err(Error::from)?;
+        if added {
+            ctx.notify_own_attr_changed(AttributeId::AllocatedAudioStreams as _);
+        }
+        response.audio_stream_id(id)?.end()
     }
 
     async fn handle_audio_stream_deallocate(
         &self,
-        _ctx: impl InvokeContext,
-        _request: AudioStreamDeallocateRequest<'_>,
+        ctx: impl InvokeContext,
+        request: AudioStreamDeallocateRequest<'_>,
     ) -> Result<(), Error> {
-        Err(ErrorCode::CommandNotFound.into())
+        let id = request.audio_stream_id()?;
+        let removed = self.state.lock(|cell| {
+            let mut state = cell.borrow_mut();
+            match state.audios.iter().position(|s| s.audio_stream_id == id) {
+                Some(i) => {
+                    state.audios.remove(i);
+                    true
+                }
+                None => false,
+            }
+        });
+        if !removed {
+            return Err(ErrorCode::NotFound.into());
+        }
+        ctx.notify_own_attr_changed(AttributeId::AllocatedAudioStreams as _);
+        Ok(())
     }
 
     async fn handle_snapshot_stream_allocate<P: TLVBuilderParent>(

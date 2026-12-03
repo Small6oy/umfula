@@ -29,6 +29,8 @@ rumqttc = { version = "0.25", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = "0.10"
+# Talk (src/talk.rs): RTSP Digest authentication towards the camera's backchannel.
+md-5 = "0.10"
 tokio = { version = "1.54.1", features = ["full"] }
 toml = "1.2.3"
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }

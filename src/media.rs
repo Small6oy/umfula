@@ -11,6 +11,9 @@
 //! - connector: `SNAP <width> <quality>\n` asks for one JPEG of the stream
 //!   now (width 0 = the camera's size, quality 1-100); umfula answers
 //!   PICTURE or NOPICTURE and the connection stays usable;
+//! - connector: `TALK <stream>\n` opens the camera's speaker (its RTSP backchannel, `talk.rs`): umfula
+//!   answers INFO `codec=opus backchannel=...` or END (why not), then the connector sends type 6 TALK
+//!   messages (one Opus packet each, timestamp in µs); closing the connection ends the backchannel;
 //! - umfula: messages of a 16-byte header (type u8, flags u8, 0 u16,
 //!   length u32 BE, timestamp in µs i64 BE) and a payload.
 //!   Type 1 INFO `codec=h264 width=W height=H\n` (audio: `codec=aac
@@ -26,7 +29,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info};
@@ -39,6 +42,7 @@ const FRAME: u8 = 2;
 const END: u8 = 3;
 const PICTURE: u8 = 4;
 const NOPICTURE: u8 = 5;
+const TALK: u8 = 6;
 
 /// Serves one connector. `allowed` are the streams it may open; `label` is
 /// how its subscriptions appear on the status page. `snapshots` answers
@@ -145,8 +149,16 @@ async fn handle(
     want: &crate::convert::Want,
 ) -> std::io::Result<()> {
     let (rd, mut wr) = conn.into_split();
-    let mut lines = BufReader::new(rd).lines();
-    let Some(first) = lines.next_line().await? else { return Ok(()) };
+    let mut rd = BufReader::new(rd);
+    let mut first = String::new();
+    if rd.read_line(&mut first).await? == 0 {
+        return Ok(());
+    }
+    let first = first.trim_end().to_string();
+    if let Some(name) = first.strip_prefix("TALK ") {
+        return talk(rd, wr, hub, allowed, label, name.trim()).await;
+    }
+    let mut lines = rd.lines();
     let Some(rest) = first.strip_prefix("OPEN ").map(str::trim) else {
         return send(&mut wr, END, 0, 0, b"expected OPEN").await;
     };
@@ -275,6 +287,76 @@ async fn handle(
             },
         }
     }
+}
+
+/// `TALK <stream>`: the connector's Opus packets to the camera's speaker until it closes the connection.
+async fn talk(
+    mut rd: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut wr: tokio::net::unix::OwnedWriteHalf,
+    hub: &Hub,
+    allowed: &[String],
+    label: &str,
+    name: &str,
+) -> std::io::Result<()> {
+    if !allowed.iter().any(|a| a == name) {
+        return send(&mut wr, END, 0, 0, b"stream not allowed for this client").await;
+    }
+    let Some(state) = hub.streams().into_iter().find(|s| s.name == name) else {
+        return send(&mut wr, END, 0, 0, b"no such stream").await;
+    };
+    let mut bc = match crate::talk::Backchannel::open(&state.cfg.source).await {
+        Ok(b) => b,
+        Err(e) => {
+            info!(client = %label, stream = %name, "talk: {e:#}");
+            return send(&mut wr, END, 0, 0, format!("{e:#}").as_bytes()).await;
+        }
+    };
+    info!(client = %label, stream = %name, "talk: the camera's backchannel is open, {}", bc.offered);
+    send(&mut wr, INFO, 0, 0, format!("codec=opus backchannel={}\n", bc.offered).as_bytes()).await?;
+    let mut packets = 0u64;
+    let ended: anyhow::Result<()> = loop {
+        // fill_buf can be cancelled without losing bytes: the keep-alive goes out after 15 s of silence.
+        match tokio::time::timeout(Duration::from_secs(15), rd.fill_buf()).await {
+            Err(_) => {
+                if let Err(e) = bc.keepalive().await {
+                    break Err(e);
+                }
+                continue;
+            }
+            Ok(Ok([])) | Ok(Err(_)) => break Ok(()),
+            Ok(Ok(_)) => {}
+        }
+        let mut h = [0u8; 16];
+        if rd.read_exact(&mut h).await.is_err() {
+            break Ok(());
+        }
+        let len = u32::from_be_bytes(h[4..8].try_into().unwrap()) as usize;
+        if len > 64 << 10 {
+            break Err(anyhow::anyhow!("talk message too long ({len} bytes)"));
+        }
+        let ts = i64::from_be_bytes(h[8..16].try_into().unwrap());
+        let mut body = vec![0u8; len];
+        if rd.read_exact(&mut body).await.is_err() {
+            break Ok(());
+        }
+        if h[0] != TALK {
+            continue;
+        }
+        if let Err(e) = bc.send(ts, &body).await {
+            break Err(e);
+        }
+        packets += 1;
+    };
+    let received = bc.received().map(|(got, lost)| format!(" (the camera reported {got} received, {lost} lost)")).unwrap_or_default();
+    bc.close().await;
+    match ended {
+        Ok(()) => info!(client = %label, stream = %name, "talk ended, {packets} packets to the camera{received}"),
+        Err(e) => {
+            info!(client = %label, stream = %name, "talk ended after {packets} packets{received}: {e:#}");
+            let _ = send(&mut wr, END, 0, 0, format!("{e:#}").as_bytes()).await;
+        }
+    }
+    Ok(())
 }
 
 /// `SNAP <width> <quality>`: width 0 (the camera's size) and quality 70 unless given.

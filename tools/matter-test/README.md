@@ -11,7 +11,7 @@ docker run -d --name matterjs-test --network host -v $PWD/mjs-data:/data -e STOR
 python mjs.py ws://127.0.0.1:5590/ws commission 34970112332   # the manual code from umfula's page, no dashes
 python mjs.py ws://127.0.0.1:5590/ws nodes
 python snap.py ws://127.0.0.1:5590/ws <node> 1 [interview]     # camera_get_capabilities + camera_snapshot x3, JPEGs to /out
-node matterlive.js <path to Chrome> ws://<host>:5590/ws <node> 1 <seconds> [1 = with sound]
+node matterlive.js <path to Chrome> ws://<host>:5590/ws <node> 1 <seconds> [1 = with sound, 2 = sound + talk (a silent microphone, talkback: true)]
 ```
 
 - `mjs.py` and `snap.py` need `pip install websockets`.

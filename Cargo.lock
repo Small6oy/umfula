@@ -2705,6 +2705,7 @@ dependencies = [
  "hmac",
  "httparse",
  "libc",
+ "md-5",
  "mdns-sd",
  "num-bigint",
  "pretty-hex",
