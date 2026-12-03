@@ -338,7 +338,7 @@ async fn session_loop(session: NewSession) {
         media,
     } = session;
     // the smaller stream when the view the controller allocated fits it.
-    let media = media.map(|m| m.for_view(*MAIN_SIZE.get().unwrap_or(&(0, 0))));
+    let media = media.map(|m| m.for_view());
     if let Some(m) = &media {
         info!("umfula-matter[{id}]: view from {}", m.stream);
     }
