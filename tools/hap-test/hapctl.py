@@ -11,6 +11,7 @@
   hapctl.py hksv3 <name> <seconds> [own ip]   HKSV3: read the new characteristics, provision the camera with a test CA
                                      (certificate, Camera Key, a local HTTP/2 publishing point), pull a recording,
                                      command an upload as a hub does, then decrypt and probe the clip
+  hapctl.py stream3 <name> <tier> <seconds> [own ip]   HKSV3 multi-tier live view: H.265 + Opus under the camera's own keys
   hapctl.py record <name> <seconds>  recording (HomeKit Secure Video): switch it on, open a data stream, ask for a
                                      recording, check what arrives with ffprobe, close
   hapctl.py stream <name> <service iid> <width> <height> <kbit/s> <seconds> [own ip]
@@ -684,6 +685,21 @@ async def hksv3_check(p, secs, host, my_ip):
     ds = DataStream(reader, writer, key(b"HDS-Write-Encryption-Key"), key(b"HDS-Read-Encryption-Key"))
     await ds.send({"protocol": "control", "request": "hello", "id": 1})
     await asyncio.wait_for(ds.recv(), 5)
+    t_snap = time.time()
+    await ds.send({"protocol": "dataSend", "request": "open", "id": 3}, {"target": "controller", "type": "ipcamera.snapshot", "streamId": 9, "reason": "snapshot",
+                                                                         "metadata": {"imageWidth": 640, "imageHeight": 360, "reason": 0}})
+    while True:
+        h, m = await asyncio.wait_for(ds.recv(), 10)
+        if h.get("response") == "open":
+            print("snapshot open ->", h.get("status"), m)
+            continue
+        if h.get("event") == "data":
+            pkt = m["packets"][0]
+            jpeg = pkt["data"]
+            print("snapshot over the data stream:", len(jpeg), "bytes, JPEG:", jpeg[:2] == b"\xff\xd8", "| end of stream:", m.get("endOfStream"),
+                  "| metadata", pkt["metadata"], "|", round(time.time() - t_snap, 2), "s")
+            open("/work/state/hksv3-snapshot.jpg", "wb").write(jpeg)
+            break
     await ds.send({"protocol": "dataSend", "request": "open", "id": 2}, {"target": "controller", "type": "ipcamera.recording", "streamId": 1, "reason": "record"})
     t0 = time.time()
     fragments, part, session = [], b"", 4242
@@ -756,6 +772,111 @@ async def hksv3_check(p, secs, host, my_ip):
     probe = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=codec_name,codec_tag_string,profile,width,height,sample_rate,nb_read_frames:format=duration",
                             "-of", "compact", "/work/state/hksv3-clip.mp4"], capture_output=True, text=True)
     print("decrypted clip, ffprobe:", probe.stdout.strip().replace("\n", " ; "), "| errors:", probe.stderr.strip()[:300] or "none")
+
+
+async def stream3(p, tier, secs, my_ip):
+    """HKSV3 live view: Setup Endpoints (iid 54) and RTP Streaming Control (iid 55) on the multi-tier service. The
+    camera answers with its own SRTP keys, which open what it sends: H.265 (decoded by FFmpeg) and Opus."""
+    import base64, socket, struct, subprocess, time
+    b64 = lambda b: base64.b64encode(b).decode()
+    await p._ensure_connected()
+    conn = p.connection
+    socks = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
+    for x in socks:
+        x.bind(("0.0.0.0", 0))
+    vport, aport = [x.getsockname()[1] for x in socks]
+    socks[0].close()
+    arx = socks[1]
+    arx.setblocking(False)
+    sid, key, salt, akey, asalt = os.urandom(16), os.urandom(16), os.urandom(14), os.urandom(16), os.urandom(14)
+    req = tlv((1, sid), (3, tlv((1, 0), (2, my_ip.encode()), (3, struct.pack("<H", vport)), (4, struct.pack("<H", aport)))),
+              (4, tlv((1, 0), (2, key), (3, salt))), (5, tlv((1, 0), (2, akey), (3, asalt))))
+    r = await p.put_characteristics([(1, 54, b64(req))])
+    assert not r, f"Setup Endpoints: {r}"
+    got = await p.get_characteristics([(1, 54)])
+    resp = untlv(base64.b64decode(got[(1, 54)]["value"]))
+    assert first(resp, 2)[0] == 0, f"setup status {first(resp, 2)}"
+    addr = untlv(first(resp, 3))
+    vs, aus = untlv(first(resp, 4)), untlv(first(resp, 5))
+    ckey, csalt, cakey, casalt = first(vs, 2), first(vs, 3), first(aus, 2), first(aus, 3)
+    print("setup: camera", first(addr, 2).decode(), struct.unpack("<H", first(addr, 3))[0], "| its own video key:", ckey != key, "| own audio key:", cakey != akey,
+          "| SSRCs", first(resp, 6).hex(), first(resp, 7).hex())
+    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
+    rx.bind(("0.0.0.0", vport))
+    rx.setblocking(False)
+    relay = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    relay.bind(("127.0.0.1", 0))
+    fport = relay.getsockname()[1] + (1 if relay.getsockname()[1] % 2 else 2)
+    sdp = (f"v=0\no=- 0 0 IN IP4 127.0.0.1\ns=hap\nc=IN IP4 127.0.0.1\nt=0 0\nm=video {fport} RTP/SAVP 99\na=rtpmap:99 H265/90000\n"
+           f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{b64(ckey + csalt)}\n")
+    open("/tmp/s3.sdp", "w").write(sdp)
+    ff = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "info", "-protocol_whitelist", "file,udp,rtp,srtp", "-analyzeduration", "3000000", "-i", "/tmp/s3.sdp",
+                           "-an", "-f", "null", "-"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    await asyncio.sleep(0.7)
+    loop = asyncio.get_event_loop()
+    t0 = loop.time()
+    vssrc, assrc = os.urandom(4), os.urandom(4)
+    ctl = tlv((1, sid), (2, 2), (3, struct.pack("<I", tier)), (4, vssrc), (5, struct.pack("<I", 1)), (6, assrc))
+    r = await conn.put_json("/characteristics", {"characteristics": [{"aid": 1, "iid": 55, "value": b64(ctl), "r": True}]})
+    ans = untlv(base64.b64decode(r["characteristics"][0].get("value", "")))
+    print("RTP Streaming Control Start, tier", tier, "->", "status", first(ans, 2)[0] if first(ans, 2) else ans, "(0 = success)")
+    vcheck, acheck = SrtpCheck(ckey, csalt), SrtpCheck(cakey, casalt)
+    video, audio, src, last_ka = [], [], None, 0
+    while loop.time() - t0 < secs:
+        idle = True
+        try:
+            while True:
+                audio.append(arx.recvfrom(2048)[0])
+                idle = False
+        except BlockingIOError:
+            pass
+        try:
+            for _ in range(64):
+                pkt, src = rx.recvfrom(2048)
+                video.append((loop.time() - t0, pkt))
+                relay.sendto(pkt, ("127.0.0.1", fport))
+                idle = False
+        except BlockingIOError:
+            pass
+        if src and loop.time() - last_ka > 2:
+            rx.sendto(bytes([0x80, 201, 0, 1, 0, 0, 0, 1]) + bytes(14), src)
+            last_ka = loop.time()
+        if idle:
+            await asyncio.sleep(0.001)
+    r = await conn.put_json("/characteristics", {"characteristics": [{"aid": 1, "iid": 55, "value": b64(tlv((1, sid), (2, 1))), "r": True}]})
+    ans = untlv(base64.b64decode(r["characteristics"][0].get("value", "")))
+    print("End ->", first(ans, 2)[0] if first(ans, 2) else ans)
+    await asyncio.sleep(1)
+    ff.terminate()
+    out = ff.communicate(timeout=10)[0]
+    rtp = [p for _, p in video if not 192 <= p[1] <= 223]
+    bad = sum(1 for p in rtp if vcheck.rtp(p) is None)
+    types = {}
+    vcheck2 = SrtpCheck(ckey, csalt)
+    for p in rtp:
+        body = vcheck2.rtp(p)
+        if body:
+            t = (body[0] >> 1) & 0x3F
+            types[t] = types.get(t, 0) + 1
+    tss = sorted({struct.unpack(">I", p[4:8])[0] for p in rtp})
+    print("video:", len(rtp), "RTP packets, failed tags", bad, "| NAL/packet types", dict(sorted(types.items())), "(48 = aggregation of VPS/SPS/PPS, 49 = fragment)",
+          "| first after", round(video[0][0], 2) if video else None, "s | frames (distinct times)", len(tss))
+    arpt = [p for p in audio if not 192 <= p[1] <= 223]
+    steps = {}
+    prev = None
+    for p in arpt:
+        ts = struct.unpack(">I", p[4:8])[0]
+        if prev is not None:
+            steps[ts - prev] = steps.get(ts - prev, 0) + 1
+        prev = ts
+    abad = sum(1 for p in arpt if acheck.rtp(p) is None)
+    print("sound:", len(arpt), "RTP packets, payload types", sorted({p[1] & 0x7F for p in arpt}), "| failed tags", abad, "| timestamp steps", dict(sorted(steps.items())[:4]))
+    import re
+    m = re.findall(r"Stream #0:0: Video: [^\n]+", out)
+    frames = re.findall(r"frame=\s*(\d+)", out)
+    print("ffmpeg (its own SRTP):", m[0].strip() if m else "no stream found", "| frames decoded:", frames[-1] if frames else 0,
+          "| complaints:", len([l for l in out.splitlines() if "error" in l.lower() or "corrupt" in l.lower()]))
 
 
 async def controller():
@@ -831,6 +952,8 @@ async def main():
         elif cmd == "hksv3":
             d = await find(c, name, device_id=p.pairing_data.get("AccessoryPairingID"))
             await hksv3_check(p, int(rest[0]), d.description.address, rest[1] if len(rest) > 1 else "192.168.1.5")
+        elif cmd == "stream3":
+            await stream3(p, int(rest[0]), int(rest[1]), rest[2] if len(rest) > 2 else "192.168.1.5")
         elif cmd == "record":
             d = await find(c, name, device_id=p.pairing_data.get("AccessoryPairingID"))
             await record(p, int(rest[0]), d.description.address)

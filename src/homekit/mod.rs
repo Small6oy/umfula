@@ -186,7 +186,22 @@ impl HomeKit {
         if cam.recording().active {
             cam.poke_recorder();
         }
-        Ok(vec![tokio::spawn(server.serve(listener)), tokio::spawn(camera::follow_motion(cam, self.motion.clone()))])
+        let mut tasks = vec![tokio::spawn(server.serve(listener)), tokio::spawn(camera::follow_motion(cam, self.motion.clone()))];
+        if c.hksv3 {
+            // HKSV3 tiers state each stream's size and bitrate: learn the ones never seen yet, once.
+            let (hub, label) = (self.hub.clone(), format!("HomeKit: {} (checking)", c.name));
+            let names: Vec<String> = std::iter::once(c.stream.clone()).chain(c.sub.clone()).collect();
+            tasks.push(tokio::spawn(async move {
+                for name in names {
+                    if hub.get(&name).and_then(|s| s.info_now()).is_none()
+                        && let Some(mut sub) = hub.subscribe(&name, std::net::SocketAddr::from(([0, 0, 0, 0], 0)), &label)
+                    {
+                        let _ = sub.wait_info(Duration::from_secs(12)).await;
+                    }
+                }
+            }));
+        }
+        Ok(tasks)
     }
 
     /// Puts the camera's record on the network, or updates it (paired or not).
