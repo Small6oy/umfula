@@ -75,14 +75,16 @@ use core::cell::{Cell, RefCell};
 
 use crate::dm::FabricIndex;
 use crate::dm::{
-    ArrayAttributeRead, Cluster, Dataver, EndptId, EventEmitter, HandlerContext, InvokeContext,
-    LifecycleOp, ReadContext,
+    Access, ArrayAttributeRead, Cluster, Command, Dataver, EndptId, EventEmitter, HandlerContext,
+    InvokeContext, LifecycleOp, ReadContext,
 };
 use crate::error::{Error, ErrorCode};
 use crate::tlv::{TLVBuilderParent, TLVElement, TLVSequence, TLVTag, ToTLV};
 use crate::utils::storage::{Vec, WriteBuf};
 use crate::utils::sync::blocking::Mutex;
+use crate::utils::futures::select;
 use crate::utils::sync::{MaybeSend, MaybeSendSync, Notification};
+use crate::utils::timers::{Duration, Instant, Timer};
 use crate::with;
 
 #[allow(unused_imports)]
@@ -173,7 +175,31 @@ pub struct PushConnection {
     /// `ModifyPushTransport`, the new options). Replayed on
     /// attribute reads.
     pub transport_options: Vec<u8, MAX_TRANSPORT_OPTIONS_BYTES>,
+    /// When the connection is deallocated on its own: `ExpiryTime` seconds after the
+    /// allocation, if the options had one (umfula patch).
+    pub expires_at: Option<Instant>,
 }
+
+/// The cluster's commands as the generated metadata has them, except that FindTransport does not
+/// need a large-message session: the connectedhomeip cluster takes it over any session and its
+/// certification test TC_PAVST_2_8 expects NOT_FOUND over a plain one (umfula patch).
+const N_COMMANDS: usize = decl::FULL_CLUSTER.commands.len();
+const COMMANDS: [Command; N_COMMANDS] = {
+    let src = decl::FULL_CLUSTER.commands;
+    let mut out = [const { Command::new(0, None, Access::empty()) }; N_COMMANDS];
+    let mut i = 0;
+    while i < N_COMMANDS {
+        let c = &src[i];
+        let access = if c.id == decl::CommandId::FindTransport as u32 {
+            c.access.difference(Access::LARGE_MESSAGE)
+        } else {
+            c.access
+        };
+        out[i] = Command::new(c.id, c.resp_id, access);
+        i += 1;
+    }
+    out
+};
 
 /// Static configuration for a [`PushAvStreamHandler`]. Currently just
 /// the supported-formats catalogue; expand here when you need
@@ -351,8 +377,11 @@ where
     /// set without optional features. Build a custom [`Cluster`]
     /// value via `decl::FULL_CLUSTER.with_features(...)` for
     /// `PER_ZONE_SENSITIVITY` / `METADATA`.
-    pub const CLUSTER: Cluster<'static> = decl::FULL_CLUSTER
-        .with_revision(2)
+    pub const CLUSTER: Cluster<'static> = Cluster {
+        commands: &COMMANDS,
+        ..decl::FULL_CLUSTER
+    }
+    .with_revision(2)
         .with_attrs(with!(
             required;
             AttributeId::SupportedFormats | AttributeId::CurrentConnections
@@ -505,6 +534,40 @@ where
         removed
     }
 
+    /// Drop the connections whose expiry time has come and queue them for
+    /// [`PushAvStreamHooks::on_deallocate`]. Returns `true` if any was dropped.
+    fn remove_expired_connections(&self) -> bool {
+        let now = Instant::now();
+        let removed = self.state.lock(|cell| {
+            let mut state = cell.borrow_mut();
+            let state = &mut *state;
+            let expired = |c: &PushConnection| c.expires_at.is_some_and(|at| at <= now);
+            let before = state.connections.len();
+            for c in state.connections.iter().filter(|c| expired(c)) {
+                if state.removed.push(c.connection_id).is_err() {
+                    warn!(
+                        "push_av_stream: no room to queue the deallocation of connection {}",
+                        c.connection_id
+                    );
+                }
+            }
+            state.connections.retain(|c| !expired(c));
+            before != state.connections.len()
+        });
+        removed
+    }
+
+    /// The earliest expiry time of the connections, if any has one.
+    fn next_expiry(&self) -> Option<Instant> {
+        self.state.lock(|cell| {
+            cell.borrow()
+                .connections
+                .iter()
+                .filter_map(|c| c.expires_at)
+                .min()
+        })
+    }
+
     /// Set the status of the `fab_idx` connections - all, or the one with
     /// `connection_id`; the ones it changed.
     fn set_status(
@@ -606,11 +669,25 @@ where
         Ok(())
     }
 
-    async fn run(&self, _ctx: impl HandlerContext) -> Result<(), Error> {
+    async fn run(&self, ctx: impl HandlerContext) -> Result<(), Error> {
         // Tell the hooks about the connections dropped on fabric removal. This
         // is done here because `lifecycle` is synchronous and the hooks are not.
+        // Connections allocated with an ExpiryTime are deallocated here too
+        // when it comes (umfula patch).
         loop {
-            self.removed_signal.wait().await;
+            match self.next_expiry() {
+                Some(at) => {
+                    select(Timer::at(at), self.removed_signal.wait()).await;
+                }
+                None => self.removed_signal.wait().await,
+            }
+            if self.remove_expired_connections() {
+                ctx.notify_attr_changed(
+                    self.endpoint_id,
+                    Self::CLUSTER.id,
+                    AttributeId::CurrentConnections as _,
+                );
+            }
             self.deallocate_removed_connections().await;
         }
     }
@@ -707,6 +784,9 @@ where
         // Capture raw options before crossing the await boundary so
         // we don't re-borrow the request after the hook returns.
         let stored_options = self.capture_options(&options)?;
+        let expires_at = options
+            .expiry_time()?
+            .map(|secs| Instant::now() + Duration::from_secs(secs as u64));
 
         let connection_id = self.alloc_id();
         self.hooks
@@ -723,6 +803,7 @@ where
                     fabric_index: fab_idx,
                     status: TransportStatusEnum::Inactive,
                     transport_options: stored_options,
+                    expires_at,
                 })
                 .is_ok()
         });
@@ -731,6 +812,10 @@ where
             return Err(ErrorCode::ResourceExhausted.into());
         }
         ctx.notify_own_attr_changed(AttributeId::CurrentConnections as _);
+        if expires_at.is_some() {
+            // Let `run` wait for the new expiry.
+            self.removed_signal.notify();
+        }
 
         // Build the response: echo the just-stored connection.
         let snapshot = self
@@ -1012,6 +1097,7 @@ mod tests {
 
     fn connection(connection_id: u16, fabric_index: FabricIndex) -> PushConnection {
         PushConnection {
+            expires_at: None,
             connection_id,
             fabric_index,
             status: TransportStatusEnum::Active,

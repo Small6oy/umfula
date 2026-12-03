@@ -46,3 +46,5 @@ strip = true
 # rs-matter-dm with snapshots in the camera handler (see vendor/PATCHES.md).
 [patch.crates-io]
 rs-matter-dm = { path = "vendor/rs-matter-dm" }
+rs-matter-dm-core = { path = "vendor/rs-matter-dm-core" }
+rs-matter-im = { path = "vendor/rs-matter-im" }

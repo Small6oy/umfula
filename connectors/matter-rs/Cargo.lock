@@ -2104,8 +2104,6 @@ dependencies = [
 [[package]]
 name = "rs-matter-dm-core"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39316ae83e88dd85e796faa793015ff3e6b7dd36f8f6b75d2b5a11642c419436"
 dependencies = [
  "cfg-if",
  "defmt",
@@ -2122,8 +2120,6 @@ dependencies = [
 [[package]]
 name = "rs-matter-im"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17bd2323205cc3971906d78d12bc64b41fe9c65d55e5d15327ce25f18d84628b"
 dependencies = [
  "defmt",
  "log",

@@ -21,3 +21,20 @@
 - `src/clusters/app/push_av_stream.rs`: `PushAvError::Status(code)`: a hook can fail with a Push AV Stream Transport
   status code (`StatusCodeEnum`, e.g. 2 = InvalidTLSEndpoint), which the handler stamps on the response as
   `FAILURE` + cluster status (allocate, deallocate, modify, set status, manual trigger).
+- `src/clusters/app/push_av_stream.rs`: transports allocated with an `ExpiryTime` are deallocated when it comes
+  (`PushConnection::expires_at`, in the handler's `run` task), as the connectedhomeip cluster does (TC_PAVST_2_9).
+- `src/clusters/app/push_av_stream.rs`: `FindTransport` without the Large Message quality (the cluster's own command
+  list, `COMMANDS`). The spec marks it L, but the connectedhomeip cluster takes it over any session and
+  TC_PAVST_2_8 expects NOT_FOUND from a second fabric over UDP.
+- `src/clusters/acl.rs`: the unit tests' `AttrDetails` get `large_payload` (see below).
+
+`rs-matter-dm-core` 0.5.1 and `rs-matter-im` 0.5.1, also through `[patch.crates-io]`, unchanged apart from:
+
+- `rs-matter-dm-core` `src/attribute.rs`: `AttrDetails::large_payload`, whether the session of the read carries large
+  messages (TCP).
+- `rs-matter-im` `src/expand.rs` and `src/lib.rs`: `expand_read` takes it, from the exchange's
+  `supports_large_payload()`; writes have `false`.
+
+The TLS Certificate Management cluster (`../src/tls.rs`) reads it: certificates in `ProvisionedRootCertificates` and
+`ProvisionedClientCertificates` only over a large-message session, IDs only otherwise, as the connectedhomeip cluster
+(TC_TLSCERT_2_2, 2_9).

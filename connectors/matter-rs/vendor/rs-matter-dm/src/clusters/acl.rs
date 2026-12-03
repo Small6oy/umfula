@@ -940,6 +940,7 @@ mod tests {
                 wildcard: false,
                 array: false,
                 cluster_status: Mutex::new(Cell::new(None)),
+                large_payload: false,
             };
 
             acl_read(&acl, &fabrics, &attr, &mut writebuf);
@@ -968,6 +969,7 @@ mod tests {
                 wildcard: false,
                 array: false,
                 cluster_status: Mutex::new(Cell::new(None)),
+                large_payload: false,
             };
 
             acl_read(&acl, &fabrics, &attr, &mut writebuf);
@@ -995,6 +997,7 @@ mod tests {
                 wildcard: false,
                 array: false,
                 cluster_status: Mutex::new(Cell::new(None)),
+                large_payload: false,
             };
 
             acl_read(&acl, &fabrics, &attr, &mut writebuf);
