@@ -197,6 +197,8 @@ pub struct ClientStats {
     pub frames: AtomicU64,
     /// Queue items this client lost by being too slow.
     pub dropped: AtomicU64,
+    /// Key frames the client asked for (WebRTC PLI/FIR).
+    pub key_requests: AtomicU64,
     /// Asks the connection to end, so the client reconnects with new settings.
     pub kick: Notify,
 }
@@ -720,6 +722,7 @@ impl Hub {
             bytes: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            key_requests: AtomicU64::new(0),
             kick: Notify::new(),
         });
         st.clients.lock().unwrap().insert(client.id, client.clone());

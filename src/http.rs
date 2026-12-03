@@ -144,6 +144,7 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
                     "bytes": c.bytes.load(Ordering::Relaxed),
                     "frames": c.frames.load(Ordering::Relaxed),
                     "dropped": c.dropped.load(Ordering::Relaxed),
+                    "key_requests": c.key_requests.load(Ordering::Relaxed),
                 });
                 if let Some(conv) = conv {
                     v["converted"] = conv.clone();

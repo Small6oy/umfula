@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use str0m::change::SdpOffer;
 use str0m::format::Codec as RtcCodec;
-use str0m::media::{Frequency, MediaKind, MediaTime, Mid};
+use str0m::media::{Frequency, KeyframeRequest, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 use tokio::net::UdpSocket;
@@ -34,6 +34,10 @@ use crate::hub::{Codec, Hub, Item, StreamInfo, Subscription, Track};
 
 /// A viewer that has not connected by then is given up.
 const CONNECT_LIMIT: Duration = Duration::from_secs(20);
+/// A browser that lost its picture asks for a key frame (PLI/FIR), and keeps
+/// asking until one comes. It gets the hub's frames since the last key frame
+/// again at most this often.
+const REPLAY_EVERY: Duration = Duration::from_secs(1);
 /// At most this many viewers per WebRTC client at once.
 const MAX_VIEWERS: usize = 8;
 
@@ -322,6 +326,10 @@ async fn run(
     // The hub's cached frames since the last key frame, sent first so the
     // picture starts at once.
     let mut backlog: std::collections::VecDeque<Arc<Item>> = Default::default();
+    // Key-frame requests: the first `replaying` items of the backlog are a
+    // replay of frames the viewer had before, so they get new times.
+    let mut replaying = 0usize;
+    let mut replayed_at: Option<Instant> = None;
     let (mut vclock, mut aclock) = (Timeline::default(), Timeline::default());
     let afreq = if matches!(plan.audio, Some((_, AudioKind::Opus))) { 48_000 } else { 8_000 };
 
@@ -347,6 +355,22 @@ async fn run(
                         need_key = true;
                         info!(client = %label, viewer = %from, video = video.is_some(), audio = audio.is_some(), media = plan.mids.len(), "WebRTC viewer connected");
                     }
+                    Event::KeyframeRequest(KeyframeRequest { mid, kind, .. }) => {
+                        let ours = video.as_ref().is_some_and(|(m, _)| *m == mid);
+                        let due = replayed_at.is_none_or(|at| at.elapsed() >= REPLAY_EVERY);
+                        if let (true, true, 0, Some(s)) = (ours, due, replaying, sub.as_mut()) {
+                            // Everything since the last key frame again, from a fresh
+                            // queue position so nothing is sent twice from the queue.
+                            let mut again: std::collections::VecDeque<Arc<Item>> = s.start_live_full().into();
+                            again.retain(|i| matches!(&**i, Item::Frame { track, .. } if *track == plan.video_index));
+                            replaying = again.len();
+                            need_key = true;
+                            backlog = again;
+                            replayed_at = Some(Instant::now());
+                            s.client.key_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            debug!(client = %label, viewer = %from, ?kind, frames = replaying, "key frame asked for: replaying since the last key frame");
+                        }
+                    }
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => return Ok(()),
                     _ => {}
                 },
@@ -360,10 +384,12 @@ async fn run(
         }
         let next = async {
             if let Some(item) = backlog.pop_front() {
-                return Some(Ok(item));
+                let again = replaying > 0;
+                replaying = replaying.saturating_sub(1);
+                return Some(Ok((item, again)));
             }
             match sub.as_mut() {
-                Some(s) => Some(s.rx.recv().await),
+                Some(s) => Some(s.rx.recv().await.map(|i| (i, false))),
                 None => std::future::pending().await,
             }
         };
@@ -380,7 +406,7 @@ async fn run(
                 rtc.handle_input(Input::Timeout(Instant::now()))?;
             }
             item = next => match item {
-                Some(Ok(item)) => {
+                Some(Ok((item, again))) => {
                     let Item::Frame { track, timestamp, key, data } = &*item else { continue };
                     if *track == plan.video_index {
                         if need_key && !key {
@@ -389,7 +415,14 @@ async fn run(
                         need_key = false;
                         let Some((mid, pt)) = &video else { continue };
                         let frame = annex_b(&plan, data, *key);
-                        let t = vclock.map(*timestamp);
+                        // A replayed frame is older than what the viewer has: it
+                        // gets the next tick, and later frames move on with it.
+                        let t = if again {
+                            vclock.skip(1);
+                            vclock.now()
+                        } else {
+                            vclock.map(*timestamp)
+                        };
                         let wall = vclock.wall(t, 90_000);
                         if let Some(w) = rtc.writer(*mid) {
                             w.write(pt.pt(), wall, MediaTime::new(t, Frequency::NINETY_KHZ), frame.as_slice())?;
@@ -541,5 +574,14 @@ mod tests {
         assert_eq!(m.len(), 2);
         assert_eq!((m[0].0, m[0].1), (Mid::from("0"), MediaKind::Video));
         assert_eq!((m[1].0, m[1].1), (Mid::from("a2"), MediaKind::Audio));
+    }
+
+    #[test]
+    fn mangled_answer_never_panics() {
+        let mut m = crate::mangle::Mangler::new(0x5d9);
+        let sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 99\r\na=mid:0\r\nm=audio 0 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\n";
+        for _ in 0..20_000 {
+            let _ = answer_mids(&m.text(sdp));
+        }
     }
 }

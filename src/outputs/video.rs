@@ -13,27 +13,15 @@ pub fn video_track(info: &StreamInfo) -> Option<(usize, &Track)> {
 
 /// SPS/PPS (and VPS) from the SDP, as NAL units.
 pub fn param_sets(t: &Track) -> Vec<Vec<u8>> {
-    use base64::Engine;
     let Some(fmtp) = t.fmtp.as_deref() else { return Vec::new() };
     let keys: &[&str] = match t.codec {
         Codec::H264 => &["sprop-parameter-sets"],
         _ => &["sprop-vps", "sprop-sps", "sprop-pps"],
     };
-    let mut out = Vec::new();
-    for key in keys {
-        for part in fmtp.split(';') {
-            let Some((k, v)) = part.trim().split_once('=') else { continue };
-            if !k.trim().eq_ignore_ascii_case(key) {
-                continue;
-            }
-            for b64 in v.trim().split(',') {
-                if let Ok(nal) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-                    out.push(nal);
-                }
-            }
-        }
-    }
-    out
+    keys.iter()
+        .filter_map(|k| crate::sdp::fmtp_param(fmtp, k))
+        .flat_map(crate::h264::sprop_nals)
+        .collect()
 }
 
 pub fn nal_type(codec: Codec, nal: &[u8]) -> u8 {
@@ -82,6 +70,17 @@ impl Timeline {
         *self.start.get_or_insert_with(Instant::now) + Duration::from_micros(t * 1_000_000 / rate)
     }
 
+    /// The time of the frame last mapped (0 before the first).
+    pub fn now(&self) -> u64 {
+        self.ext
+    }
+
+    /// Moves the time on by `ticks` without a frame, so frames sent in
+    /// between (a replay) keep their own, strictly growing times.
+    pub fn skip(&mut self, ticks: u64) {
+        self.ext = self.ext.saturating_add(ticks);
+    }
+
     pub fn map(&mut self, ts: u32) -> u64 {
         if let Some(last) = self.last {
             let step = ts.wrapping_sub(last) as i32;
@@ -103,5 +102,14 @@ mod tests {
         assert_eq!(t.map(u32::MAX - 10), 0);
         assert_eq!(t.map(5), 16);
         assert_eq!(t.map(3), 16, "a step back holds");
+    }
+
+    #[test]
+    fn timeline_skip_moves_later_frames() {
+        let mut t = Timeline::default();
+        assert_eq!(t.map(1000), 0);
+        t.skip(5);
+        assert_eq!(t.now(), 5);
+        assert_eq!(t.map(4600), 3605);
     }
 }
