@@ -212,6 +212,10 @@
   .scard .stats { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
   .scard .stats .bad { color: var(--critical); font-weight: 600; }
   .scard .foot .btn { margin-left: auto; }
+  /* Change output is the one action of a card: tinted so it is found at a glance, filled on hover. */
+  .btn.chg { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px 4px 9px; font-weight: 600; color: var(--flow); border-color: color-mix(in srgb, var(--flow) 55%, var(--line)); background: color-mix(in srgb, var(--flow) 13%, var(--raised)); }
+  .btn.chg svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
+  .btn.chg:hover { background: var(--flow); border-color: var(--flow); color: #fff; }
   .scard form { margin-top: 10px; border-top: 1px solid var(--line); }
   /* Client panel: facts as rows in an inset box, and the pairing card of a HomeKit or Matter client. */
   .rows { background: var(--sunken); border-radius: 9px; padding: 1px 10px; margin-top: 8px; font-size: 12.5px; }
@@ -776,7 +780,7 @@ function streamCards(g) {
     const playing = conns.some(c => c.playing), dropped = conns.reduce((x, c) => x + c.dropped, 0);
     const meta = conns.length ? `${playing ? 'Playing for' : 'Connected, not playing ·'} ${fmtDur(Math.max(...conns.map(c => c.connected_secs)))}${conns.length > 1 ? ' · ' + conns.length + ' connections' : ''}` : 'Not connected now';
     const stats = conns.length ? `<span class="stats">${fmtSize(conns.reduce((x, c) => x + c.bytes, 0))} sent · <span${dropped ? ' class="bad"' : ''}>${dropped} dropped</span></span>` : '';
-    const change = can && mine && !open ? `<button class="btn small" type="button" data-fmt="${esc(n)}">Change output</button>` : '';
+    const change = can && mine && !open ? `<button class="btn small chg" type="button" data-fmt="${esc(n)}"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5h7M12.5 4.5H14M2 11.5h1.5M7 11.5h7"/><circle cx="10.75" cy="4.5" r="1.75"/><circle cx="5.25" cy="11.5" r="1.75"/></svg>Change output</button>` : '';
     if (conv && conv.converts) converted++;
     const note = !mine ? '' : spec && !(conv && conv.converts) ? `<div class="setnote">Set to ${esc(describeSpec(spec))}${conns.length ? (conv ? ': the stream already fits, so nothing is converted' : ': used from its next connection') : ': used when it connects'}.</div>`
       : !spec && conv && conv.converts ? `<div class="setnote">Converted because ${a ? esc(outLabel(a.output)) + ' needs it' : 'the play URL asks for it'}.</div>` : '';
