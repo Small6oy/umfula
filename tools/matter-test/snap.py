@@ -25,7 +25,7 @@ async def main():
             res = r.get("result") or {}
             data = res.get("data") or res.get("image") or ""
             raw = base64.b64decode(data) if isinstance(data, str) and data else b""
-            print(f"snapshot {i}: {time.time() - t0:.2f} s, keys {list(res)[:6]}, {len(raw)} bytes, jpeg {raw[:2] == b'\\xff\\xd8'}, error {r.get('details', '')[:200]}")
+            print(f"snapshot {i}: {time.time() - t0:.2f} s, keys {list(res)[:6]}, {len(raw)} bytes, jpeg {raw[:2] == bytes([0xff, 0xd8])}, error {r.get('details', '')[:200]}")
             if raw:
                 open(f"/out/snap{i}.jpg", "wb").write(raw)
 
