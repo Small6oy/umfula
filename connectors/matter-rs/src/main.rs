@@ -1079,7 +1079,9 @@ fn main() -> Result<(), Error> {
         },
         min_viewport: (640, 360),
         max_content_buffer_size: 1_048_576,
-        max_network_bandwidth: 10_000,
+        // Bits per second (MaxNetworkBandwidth). Controllers cap allocations at it: matter.js took the
+        // old 10_000 (10 kbit/s) as the live view's maximum bitrate. umfula is on the wired LAN.
+        max_network_bandwidth: 100_000_000,
         supported_stream_usages: CAM_AV_STREAM_USAGES,
         default_stream_usage_priorities: CAM_AV_STREAM_USAGES,
         rate_distortion_points: CAM_AV_RATE_DISTORTION,
