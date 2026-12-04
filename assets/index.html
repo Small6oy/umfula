@@ -656,7 +656,8 @@ function memberState(a) {
 }
 function groupPanel(g) {
   const sent = g.conns.reduce((a, c) => a + c.bytes, 0);
-  return `<h2>${esc(g.group)}</h2><div class="sub">Group of ${g.members.length} added clients · ${esc(groupOutputs(g))}</div>
+  const n = g.members.length;
+  return `${titleHtml(g.group, data.clients_enabled && { kind: 'group', key: g.group, value: g.group, hint: g.group, note: 'Renames the group for all ' + n + (n === 1 ? ' member' : ' members') + '. A name another group already has joins the two. Enter saves, Esc cancels.' })}<div class="sub">Group of ${g.members.length} added clients · ${esc(groupOutputs(g))}</div>
     <div class="tiles">${tile('Receiving', fmtRate(g.rate))}${tile('Connections', g.conns.length)}${tile('Sent in total', fmtSize(sent))}${tile('Members', g.members.length)}</div>
     <h3>Members</h3>${g.members.map(m => `<div style="margin-bottom:6px"><button class="rowbtn" data-sel="client" data-id="${esc(m.id)}">${esc(m.added.name)}</button> <span class="dim">${esc(outLabel(m.added.output))} · ${esc(m.added.stream)} · ${esc(m.conns.length ? m.conns.length + (m.conns.length === 1 ? ' connection' : ' connections') : memberState(m.added))}</span></div>`).join('')}
     <div class="dim" style="font-size:12px;margin-top:8px">A group is only how this page shows its clients: each keeps its own output, pairing and stream. Change a member's group in its own panel.</div>`;
@@ -1124,7 +1125,7 @@ function renderDetail() {
   if (key === detailKey && ((formState && el.querySelector('form')) || linkOpen || titleEdit || using)) { updateLive(el, html); }
   else { el.innerHTML = html; detailKey = key; }
   // Sources, cameras and streams sit left of umfula, clients right of it.
-  el.dataset.kicker = ({ addsource: 'New source', add: 'New client', stream: 'Stream', client: 'Client', hub: 'Server' })[selected.type] || ((model.devices.find(d => d.id === selected.id) || {}).kind === 'camera' ? 'Camera' : 'Source');
+  el.dataset.kicker = selected.type === 'client' && String(selected.id).startsWith('grp:') ? 'Group' : ({ addsource: 'New source', add: 'New client', stream: 'Stream', client: 'Client', hub: 'Server' })[selected.type] || ((model.devices.find(d => d.id === selected.id) || {}).kind === 'camera' ? 'Camera' : 'Source');
   as.dataset.side = selected.type === 'hub' ? 'mid' : selected.type === 'client' || selected.type === 'add' ? 'right' : 'left';
   as.hidden = false; wire(el);
 }
@@ -1270,8 +1271,9 @@ function wire(el) {
         inp.disabled = true;
         const r = kind === 'stream' ? await post('PATCH', '/api/streams/' + encodeURIComponent(k), { name: v })
           : kind === 'client' ? await post('PATCH', '/api/clients/' + encodeURIComponent(k), { name: v })
+          : kind === 'group' ? await post('POST', '/api/client-groups/rename', { from: k, to: v })
           : await post('POST', '/api/labels', kind === 'clabel' ? { client: k, label: v || null } : { host: k, label: v || null });
-        if (r.ok) { stop(); await reopen(kind === 'stream' ? { type: 'stream', id: r.j.name || v } : selected); return; }
+        if (r.ok) { stop(); await reopen(kind === 'stream' ? { type: 'stream', id: r.j.name || v } : kind === 'group' ? { type: 'client', id: 'grp:' + v } : selected); return; }
         inp.disabled = false; inp.focus();
         let m = el.querySelector('.ederr'); if (!m) { m = document.createElement('div'); m.className = 'err ederr'; (inp.nextElementSibling && inp.nextElementSibling.classList.contains('ednote') ? inp.nextElementSibling : inp).after(m); }
         m.textContent = r.j.error || 'The name could not be saved.';
