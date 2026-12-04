@@ -72,6 +72,7 @@ pub async fn serve(listen: String, app: App) -> anyhow::Result<()> {
         .route("/api/labels", post(set_label))
         .route("/api/client-format", post(set_client_format))
         .route("/api/client-group", post(set_client_group))
+        .route("/api/client-groups/rename", post(rename_client_group))
         .route("/api/motion", post(set_motion))
 
         .route("/api/clients", post(add_client))
@@ -789,6 +790,38 @@ async fn remove_client(State(app): State<App>, Path(id): Path<String>) -> Respon
         }
         Err(e) => error(StatusCode::CONFLICT, e),
     }
+}
+
+#[derive(Deserialize)]
+struct GroupRenameRequest {
+    from: String,
+    to: String,
+}
+
+/// Renames a group for all its members at once. A name another group already
+/// has merges the two.
+async fn rename_client_group(State(app): State<App>, Json(req): Json<GroupRenameRequest>) -> Response {
+    let Some(dir) = app.data_dir.clone() else {
+        return error(StatusCode::CONFLICT, "editing is off: set data_dir in the config file");
+    };
+    let to = req.to.trim();
+    if to.is_empty() || to.chars().count() > 64 || to.chars().any(char::is_control) {
+        return error(StatusCode::BAD_REQUEST, "a group name is 1 to 64 characters");
+    }
+    let mut saved = app.saved.lock().await;
+    let mut n = 0;
+    for g in saved.client_groups.values_mut().filter(|g| **g == req.from) {
+        *g = to.to_string();
+        n += 1;
+    }
+    if n == 0 {
+        return error(StatusCode::NOT_FOUND, format!("no group named {}", req.from));
+    }
+    if let Err(e) = store::save(&dir, &saved) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, format!("not saved: {e:#}"));
+    }
+    info!(from = %req.from, to, members = n, "client group renamed");
+    Json(json!({ "group": to, "members": n })).into_response()
 }
 
 #[derive(Deserialize)]
