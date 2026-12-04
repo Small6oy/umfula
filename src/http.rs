@@ -71,6 +71,7 @@ pub async fn serve(listen: String, app: App) -> anyhow::Result<()> {
         .route("/api/sources", post(add_source))
         .route("/api/labels", post(set_label))
         .route("/api/client-format", post(set_client_format))
+        .route("/api/client-group", post(set_client_group))
         .route("/api/motion", post(set_motion))
 
         .route("/api/clients", post(add_client))
@@ -122,9 +123,9 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
 /// rates from two polls and `uptime_ms`.
 async fn streams(State(app): State<App>) -> impl IntoResponse {
     let all = app.hub.streams();
-    let (links, replaced, origins, labels, client_labels, client_formats, client_stream_formats) = {
+    let (links, replaced, origins, labels, client_labels, client_formats, client_stream_formats, client_groups) = {
         let saved = app.saved.lock().await;
-        (saved.links.clone(), saved.replaced.clone(), saved.origins.clone(), saved.labels.clone(), saved.client_labels.clone(), saved.client_formats.clone(), saved.client_stream_formats.clone())
+        (saved.links.clone(), saved.replaced.clone(), saved.origins.clone(), saved.labels.clone(), saved.client_labels.clone(), saved.client_formats.clone(), saved.client_stream_formats.clone(), saved.client_groups.clone())
     };
     let found = app.discovery.list();
     let can_edit = app.data_dir.is_some();
@@ -271,6 +272,7 @@ async fn streams(State(app): State<App>) -> impl IntoResponse {
         "client_labels": client_labels,
         "client_formats": client_formats,
         "client_stream_formats": client_stream_formats,
+        "client_groups": client_groups,
         "converter": crate::converter::available(),
         "motion_sources": app.motion.configured(),
         "streams": list,
@@ -774,11 +776,54 @@ async fn client_qr(State(app): State<App>, Path(id): Path<String>) -> Response {
 }
 
 async fn remove_client(State(app): State<App>, Path(id): Path<String>) -> Response {
-    let _guard = app.saved.lock().await;
+    let mut saved = app.saved.lock().await;
     match app.clients.remove(&id) {
-        Ok(c) => Json(json!({ "removed": c.id })).into_response(),
+        Ok(c) => {
+            if saved.client_groups.remove(&c.id).is_some()
+                && let Some(dir) = app.data_dir.as_deref()
+                && let Err(e) = store::save(dir, &saved)
+            {
+                warn!("client group of {} not removed from the saved state: {e:#}", c.id);
+            }
+            Json(json!({ "removed": c.id })).into_response()
+        }
         Err(e) => error(StatusCode::CONFLICT, e),
     }
+}
+
+#[derive(Deserialize)]
+struct ClientGroupRequest {
+    /// The id of an added client.
+    client: String,
+    /// The group name; empty or missing takes the client out of its group.
+    #[serde(default)]
+    group: Option<String>,
+}
+
+/// Puts an added client in a group on the page, or takes it out. Groups are
+/// only how the page shows clients: outputs, pairings and streams do not change.
+async fn set_client_group(State(app): State<App>, Json(req): Json<ClientGroupRequest>) -> Response {
+    let Some(dir) = app.data_dir.clone() else {
+        return error(StatusCode::CONFLICT, "editing is off: set data_dir in the config file");
+    };
+    let group = req.group.as_deref().map(str::trim).filter(|g| !g.is_empty());
+    if let Some(g) = group
+        && (g.chars().count() > 64 || g.chars().any(char::is_control))
+    {
+        return error(StatusCode::BAD_REQUEST, "a group name is up to 64 characters");
+    }
+    let mut saved = app.saved.lock().await;
+    if !app.clients.list().iter().any(|c| c.id == req.client) {
+        return error(StatusCode::NOT_FOUND, format!("no client {}", req.client));
+    }
+    match group {
+        Some(g) => saved.client_groups.insert(req.client.clone(), g.to_string()),
+        None => saved.client_groups.remove(&req.client),
+    };
+    if let Err(e) = store::save(&dir, &saved) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, format!("not saved: {e:#}"));
+    }
+    Json(json!({ "client": req.client, "group": group })).into_response()
 }
 
 #[derive(Deserialize)]
