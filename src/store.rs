@@ -41,6 +41,11 @@ pub struct Saved {
     /// this stream goes out as it is whatever the client-wide choice says.
     #[serde(default)]
     pub client_stream_formats: BTreeMap<String, String>,
+    /// Groups of added clients on the page (client id -> group name), e.g. every
+    /// Matter camera that Home Assistant uses under "Home Assistant". Display only:
+    /// each client keeps its own output and pairing.
+    #[serde(default)]
+    pub client_groups: BTreeMap<String, String>,
     /// Streams known to show a discovered camera through another route
     /// (a restreamer): stream name -> camera instance name.
     #[serde(default)]

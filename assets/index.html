@@ -390,6 +390,19 @@ function build(d) {
     const rs = g.conns.map(c => c.rate);
     g.rate = rs.every(r => r == null) ? null : rs.reduce((a, r) => a + (r || 0), 0);
   }
+  // Added clients put in a group on the page show as one node (e.g. "Home Assistant" for
+  // every Matter camera it uses). Each member keeps its own panel, output and pairing.
+  const groupOf = d.client_groups || {}, grouped = new Map(), shown = [];
+  for (const g of clients) {
+    const name = g.added && groupOf[g.added.id];
+    if (!name) { shown.push(g); continue; }
+    if (!grouped.has(name)) grouped.set(name, { id: 'grp:' + name, group: name, members: [], conns: [], ip: '', ua: '', rate: null });
+    const G = grouped.get(name);
+    G.members.push(g); G.conns.push(...g.conns);
+    if (g.rate != null) G.rate = (G.rate || 0) + g.rate;
+  }
+  clients.length = 0;
+  clients.push(...[...grouped.values()].sort((a, b) => a.group.localeCompare(b.group)), ...shown);
   const sum = (xs, f) => xs.every(x => f(x) == null) && xs.length ? null : xs.reduce((a, x) => a + (f(x) || 0), 0);
   const hub = { inRate: sum(streams, s => s.inRate), outRate: sum(streams, s => s.outRate), live: streams.filter(s => s.state === 'live').length, clients: streams.reduce((a, s) => a + s.client_list.length, 0) };
   push('hub', t, hub.inRate ?? 0, hub.outRate ?? 0);
@@ -454,7 +467,8 @@ function layout() {
       const e = per.get(k) || { stream: c.stream, r: 0, conv };
       e.r += c.rate || 0; per.set(k, e);
     }
-    if (!per.size && n.g.added) per.set(n.g.added.stream, { stream: n.g.added.stream, r: 0, conv: null });
+    const idle = n.g.members ? n.g.members.filter(m => !m.conns.length).map(m => m.added.stream) : !per.size && n.g.added ? [n.g.added.stream] : [];
+    for (const st of idle) if (![...per.values()].some(e => e.stream === st)) per.set(st, { stream: st, r: 0, conv: null });
     let i = 0;
     for (const [k, e] of per) {
       const off = (i++ - (per.size - 1) / 2) * 7;
@@ -604,16 +618,17 @@ function draw(now = performance.now()) {
   for (const n of lay.cls) {
     const g = n.g;
     rr(n.x, n.y, n.w, n.h, 12); ctx.fillStyle = css.raised; ctx.fill();
-    ctx.lineWidth = isSel('client', g.id) ? 2 : 1; ctx.strokeStyle = isSel('client', g.id) ? css.flow : isHov('client', g.id) ? css.muted : css.line;
-    ctx.setLineDash(g.added && !g.conns.length ? [5, 4] : []); ctx.stroke(); ctx.setLineDash([]);
+    const selHere = isSel('client', g.id) || (g.members || []).some(m => isSel('client', m.id));
+    ctx.lineWidth = selHere ? 2 : 1; ctx.strokeStyle = selHere ? css.flow : isHov('client', g.id) ? css.muted : css.line;
+    ctx.setLineDash((g.added || g.members) && !g.conns.length ? [5, 4] : []); ctx.stroke(); ctx.setLineDash([]);
     clientIcon(n.x + 14, n.y + 16, css['text-2']);
     ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = css['text-2']; ctx.textAlign = 'right';
-    const rt = g.conns.length ? fmtRate(g.rate) : outLabel(g.added.output); ctx.fillText(rt, n.x + n.w - 12, n.y + 18);
+    const rt = g.conns.length ? fmtRate(g.rate) : g.members ? groupOutputs(g) : outLabel(g.added.output); ctx.fillText(rt, n.x + n.w - 12, n.y + 18);
     const rw = ctx.measureText(rt).width; ctx.textAlign = 'left';
     ctx.font = '600 13.5px system-ui, sans-serif'; ctx.fillStyle = css.text;
-    ctx.fillText(fit(g.added ? g.added.name : g.label || g.ip, n.w - 60 - rw), n.x + 46, n.y + 18);
+    ctx.fillText(fit(g.members ? g.group : g.added ? g.added.name : g.label || g.ip, n.w - 60 - rw), n.x + 46, n.y + 18);
     ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = css['text-2'];
-    const sub = g.added && !g.conns.length ? g.added.stream + ' · ' + (g.added.homekit ? hkState(g.added.homekit) : g.added.matter ? mtState(g.added.matter) : g.added.webrtc ? rtcState(g.added.webrtc) : g.added.hls ? hlsState(g.added.hls) : 'not connected') : (g.added || g.label ? g.ip + ' · ' : '') + (g.ua || 'unknown client') + (g.conns.length > 1 ? ' · ' + g.conns.length + ' connections' : '');
+    const sub = g.members ? g.members.length + ' clients · ' + (g.members.filter(m => m.conns.length).length || 'none') + ' watching' : g.added && !g.conns.length ? g.added.stream + ' · ' + (g.added.homekit ? hkState(g.added.homekit) : g.added.matter ? mtState(g.added.matter) : g.added.webrtc ? rtcState(g.added.webrtc) : g.added.hls ? hlsState(g.added.hls) : 'not connected') : (g.added || g.label ? g.ip + ' · ' : '') + (g.ua || 'unknown client') + (g.conns.length > 1 ? ' · ' + g.conns.length + ' connections' : '');
     ctx.fillText(fit(sub, n.w - 58), n.x + 46, n.y + 35);
   }
   if (!lay.cls.length) { ctx.font = '13px system-ui, sans-serif'; ctx.fillStyle = css['text-2']; ctx.textAlign = 'right'; ctx.fillText('No clients yet. Use Add client.', W - PAD, TOP + 20); ctx.textAlign = 'left'; }
@@ -623,6 +638,44 @@ function cameraIcon(x, y, color, kind) {
   if (kind === 'camera') { rr(x, y + 3, 22, 15, 4); ctx.stroke(); ctx.beginPath(); ctx.arc(x + 11, y + 10.5, 4, 0, 7); ctx.stroke(); ctx.beginPath(); ctx.moveTo(x + 6, y + 3); ctx.lineTo(x + 8, y); ctx.lineTo(x + 14, y); ctx.lineTo(x + 16, y + 3); ctx.stroke(); }
   else { rr(x, y + 1, 22, 7, 2.5); ctx.stroke(); rr(x, y + 12, 22, 7, 2.5); ctx.stroke(); ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x + 5, y + 4.5, 1.3, 0, 7); ctx.arc(x + 5, y + 15.5, 1.3, 0, 7); ctx.fill(); }
 }
+// Groups of added clients (display only; see client_groups in /api/streams).
+function findClient(id) {
+  for (const g of model.clients) {
+    if (g.id === id) return g;
+    if (g.members) { const m = g.members.find(m => m.id === id); if (m) return m; }
+  }
+  return null;
+}
+function groupOutputs(g) {
+  const n = new Map();
+  for (const m of g.members) n.set(outLabel(m.added.output), (n.get(outLabel(m.added.output)) || 0) + 1);
+  return [...n].map(([o, c]) => c + ' ' + o).join(', ');
+}
+function memberState(a) {
+  return a.homekit ? hkState(a.homekit) : a.matter ? mtState(a.matter) : a.webrtc ? rtcState(a.webrtc) : a.hls ? hlsState(a.hls) : 'not connected';
+}
+function groupPanel(g) {
+  const sent = g.conns.reduce((a, c) => a + c.bytes, 0);
+  return `<h2>${esc(g.group)}</h2><div class="sub">Group of ${g.members.length} added clients · ${esc(groupOutputs(g))}</div>
+    <div class="tiles">${tile('Receiving', fmtRate(g.rate))}${tile('Connections', g.conns.length)}${tile('Sent in total', fmtSize(sent))}${tile('Members', g.members.length)}</div>
+    <h3>Members</h3>${g.members.map(m => `<div style="margin-bottom:6px"><button class="rowbtn" data-sel="client" data-id="${esc(m.id)}">${esc(m.added.name)}</button> <span class="dim">${esc(outLabel(m.added.output))} · ${esc(m.added.stream)} · ${esc(m.conns.length ? m.conns.length + (m.conns.length === 1 ? ' connection' : ' connections') : memberState(m.added))}</span></div>`).join('')}
+    <div class="dim" style="font-size:12px;margin-top:8px">A group is only how this page shows its clients: each keeps its own output, pairing and stream. Change a member's group in its own panel.</div>`;
+}
+function groupForm(a) {
+  if (!data.clients_enabled) return '';
+  const cur = (data.client_groups || {})[a.id] || '';
+  const names = [...new Set(Object.values(data.client_groups || {}))].sort();
+  return `<h3>Group</h3><form class="grpform" data-id="${esc(a.id)}"><label>Shown on the map under<input type="text" name="group" value="${esc(cur)}" maxlength="64" list="grpnames" placeholder="no group" autocomplete="off"></label><div class="dim" style="font-size:12px;margin-top:4px">For example "Home Assistant" for every Matter camera it uses. Empty takes it out of its group. Only the page changes.</div><datalist id="grpnames">${names.map(n => `<option value="${esc(n)}">`).join('')}</datalist><div class="actions"><button class="btn small" type="submit">Save group</button></div></form>`;
+}
+document.addEventListener('submit', async e => {
+  const f = e.target;
+  if (!f.classList || !f.classList.contains('grpform')) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  const group = new FormData(f).get('group').trim();
+  const r = await fetch('/api/client-group', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ client: f.dataset.id, group }) });
+  if (r.ok) { detailKey = ''; await refresh(); }
+  else { const j = await r.json().catch(() => ({})); f.insertAdjacentHTML('beforeend', `<div class="err">${esc(j.error || 'Could not save the group.')}</div>`); }
+}, true);
 function clientIcon(x, y, color) {
   ctx.strokeStyle = color; ctx.lineWidth = 1.6; rr(x, y - 6, 22, 15, 3); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(x + 7, y + 13); ctx.lineTo(x + 15, y + 13); ctx.moveTo(x + 11, y + 9); ctx.lineTo(x + 11, y + 13); ctx.stroke();
@@ -1023,16 +1076,17 @@ function renderDetail() {
       <div class="actions"><button class="btn primary" id="addfor" data-stream="${esc(s.name)}">Add a client for this stream</button>${s.editable.name ? '<button class="btn" id="editstreambtn">Edit</button>' : ''}${s.adopted ? `<button class="btn danger" id="remove" data-name="${esc(s.name)}">${s.replaced_config ? 'Undo changes (use the config file again)' : 'Remove stream'}</button>` : ''}</div><div id="msg"></div>`;
     if (editing === 'stream' && s.editable.name) html = editStreamForm(s);
   } else if (selected.type === 'client') {
-    const g = model.clients.find(g => g.id === selected.id);
+    const g = findClient(selected.id);
     // After its output was changed a client reconnects: it is gone for a moment, so keep its panel.
     if (g) { if (awaiting && awaiting.id === selected.id) awaiting = null; }
     else if (!(awaiting && awaiting.id === selected.id && Date.now() < awaiting.until)) { awaiting = null; select(null); return; }
     const sent = g ? g.conns.reduce((a, c) => a + c.bytes, 0) : 0, dropped = g ? g.conns.reduce((a, c) => a + c.dropped, 0) : 0;
-    if (!g) html = `<h2>${esc(awaiting.title)}</h2><div class="status"><span class="dot connecting"></span>Reconnecting with the new output</div><div class="dim" style="margin-top:10px">The output was saved and the client was asked to reconnect. It shows here again as soon as it is back.</div>`;
-    else if (g.added && !g.conns.length) html = `${titleHtml(g.added.name, data.clients_enabled && { kind: 'client', key: g.added.id, value: g.added.name, hint: g.added.name })}<div class="sub">${esc(outLabel(g.added.output))} client of ${esc(g.added.stream)}</div><div class="status"><span class="dot"></span>${g.added.homekit ? esc(hkState(g.added.homekit)) : g.added.matter ? esc(mtState(g.added.matter)) : g.added.webrtc ? esc(rtcState(g.added.webrtc)) : g.added.hls ? esc(hlsState(g.added.hls)) : 'Not connected'}</div>${streamCards(g)}${addedSection(g.added, false)}`;
+    if (g && g.members) html = groupPanel(g);
+    else if (!g) html = `<h2>${esc(awaiting.title)}</h2><div class="status"><span class="dot connecting"></span>Reconnecting with the new output</div><div class="dim" style="margin-top:10px">The output was saved and the client was asked to reconnect. It shows here again as soon as it is back.</div>`;
+    else if (g.added && !g.conns.length) html = `${titleHtml(g.added.name, data.clients_enabled && { kind: 'client', key: g.added.id, value: g.added.name, hint: g.added.name })}<div class="sub">${esc(outLabel(g.added.output))} client of ${esc(g.added.stream)}</div><div class="status"><span class="dot"></span>${g.added.homekit ? esc(hkState(g.added.homekit)) : g.added.matter ? esc(mtState(g.added.matter)) : g.added.webrtc ? esc(rtcState(g.added.webrtc)) : g.added.hls ? esc(hlsState(g.added.hls)) : 'Not connected'}</div>${streamCards(g)}${addedSection(g.added, false)}${groupForm(g.added)}`;
     else html = `${g.added ? titleHtml(g.added.name, data.clients_enabled && { kind: 'client', key: g.added.id, value: g.added.name, hint: g.added.name }) : titleHtml(g.label || g.ip, !g.tag && data.adopt_enabled && { kind: 'clabel', key: g.key, value: g.label, hint: g.ip })}<div class="sub">${g.added || g.label ? esc(g.ip) + ' · ' : ''}${esc(g.ua || 'unknown client')}</div>
       <div class="tiles">${tile('Receiving', fmtRate(g.rate))}${tile('Connections', g.conns.length)}${tile('Sent in total', fmtSize(sent))}${tile('Frames dropped', dropped)}</div>
-      ${streamCards(g)}${g.added ? addedSection(g.added, true) : ''}`;
+      ${streamCards(g)}${g.added ? addedSection(g.added, true) + groupForm(g.added) : ''}`;
   } else if (selected.type === 'hub') {
     html = `<h2>umfula</h2><div class="sub">Version ${esc(data.version)} · running for ${fmtDur(Math.floor(data.uptime_ms / 1000))}</div>
       <div class="tiles">${tile('Coming in', fmtRate(model.hub.inRate))}${tile('Going out', fmtRate(model.hub.outRate))}${tile('Streams live', model.hub.live + ' <small>of ' + model.streams.length + '</small>')}${tile('Clients', model.hub.clients)}</div>
@@ -1390,7 +1444,7 @@ function wire(el) {
 function renderList() {
   const btn = (type, id, label) => `<button class="rowbtn" data-sel="${type}" data-id="${esc(id)}">${esc(label)}</button>`;
   $('list').innerHTML = `<div class="actions listadd"><button class="btn" type="button" data-add="addsource">Add source</button></div><h3 style="margin-top:0">Streams</h3><table><tr><th>Stream</th><th>Source</th><th>State</th><th class="n">In</th><th class="n">Out</th><th class="n">Clients</th></tr>${model.streams.map(s => `<tr><td>${btn('stream', s.name, s.name)}</td><td class="dim">${esc(s.source)}</td><td><span class="status" style="margin:0"><span class="dot ${esc(s.state)}"></span>${esc(STATE_TEXT[s.state] || s.state)}</span></td><td class="n">${fmtRate(s.state === 'live' ? s.inRate : 0)}</td><td class="n">${fmtRate(s.outRate)}</td><td class="n">${s.client_list.length}</td></tr>`).join('') || '<tr><td colspan="6" class="dim">No streams.</td></tr>'}</table>
-    <div class="actions listadd" style="margin-top:18px"><button class="btn primary" type="button" data-add="add">Add client</button></div><h3 style="margin-top:0">Clients</h3><table><tr><th>Client</th><th>Program</th><th class="n">Connections</th><th class="n">Rate</th></tr>${model.clients.map(g => `<tr><td>${btn('client', g.id, g.added ? g.added.name : g.label || g.ip)}${g.added ? `<div class="dim">${esc(outLabel(g.added.output))} · ${esc(g.added.stream)}</div>` : ''}</td><td class="dim">${esc(g.conns.length ? (g.added || g.label ? g.ip + ' · ' : '') + (g.ua || 'unknown') : 'not connected')}</td><td class="n">${g.conns.length}</td><td class="n">${g.conns.length ? fmtRate(g.rate) : '–'}</td></tr>`).join('') || '<tr><td colspan="4" class="dim">No clients yet.</td></tr>'}</table>
+    <div class="actions listadd" style="margin-top:18px"><button class="btn primary" type="button" data-add="add">Add client</button></div><h3 style="margin-top:0">Clients</h3><table><tr><th>Client</th><th>Program</th><th class="n">Connections</th><th class="n">Rate</th></tr>${model.clients.flatMap(g => g.members ? [g, ...g.members.map(m => ({ ...m, inGroup: true }))] : [g]).map(g => g.members ? `<tr><td><b>${btn('client', g.id, g.group)}</b><div class="dim">group of ${g.members.length} · ${esc(groupOutputs(g))}</div></td><td></td><td class="n">${g.conns.length}</td><td class="n">${g.conns.length ? fmtRate(g.rate) : '–'}</td></tr>` : `<tr><td${g.inGroup ? ' style="padding-left:22px"' : ''}>${btn('client', g.id, g.added ? g.added.name : g.label || g.ip)}${g.added ? `<div class="dim">${esc(outLabel(g.added.output))} · ${esc(g.added.stream)}</div>` : ''}</td><td class="dim">${esc(g.conns.length ? (g.added || g.label ? g.ip + ' · ' : '') + (g.ua || 'unknown') : 'not connected')}</td><td class="n">${g.conns.length}</td><td class="n">${g.conns.length ? fmtRate(g.rate) : '–'}</td></tr>`).join('') || '<tr><td colspan="4" class="dim">No clients yet.</td></tr>'}</table>
     <h3>Cameras found on the network</h3><table><tr><th>Camera</th><th>Address</th><th>Model</th><th>State</th></tr>${data.cameras.map(c => `<tr><td>${btn('device', 'cam:' + c.instance, (data.labels || {})['cam:' + c.instance] || c.instance)}</td><td>${esc(c.ip)}</td><td class="dim">${esc(c.product || '')}</td><td>${c.streams.length ? 'Adopted' : (c.linked || []).length ? 'Through a restreamer only' : adoptable(c) ? 'Can be adopted' : c.rtsp === 'closed' ? 'No RTSP' : 'Checking'}</td></tr>`).join('') || `<tr><td colspan="4" class="dim">${data.discovery.enabled ? 'None found yet.' : 'Discovery is off.'}</td></tr>`}</table>`;
   $('list').querySelectorAll('[data-add]').forEach(b => b.onclick = () => (b.dataset.add === 'add' ? $('addbtn') : $('addsrcbtn')).click());
   wire($('list'));

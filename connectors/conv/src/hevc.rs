@@ -291,6 +291,13 @@ impl Encoder {
                 0,
             ))),
             BufferType::EncMiscParameter(libva::EncMiscParameter::FrameRate(libva::EncMiscParameterFrameRate::new(self.p.fps.max(1), 0))),
+            // HRD: one second of the peak rate, starting half full (FFmpeg vaapi_encode sends it too).
+            // Before 2026-12-04 there was none and rate control only went with IDRs: 2560x1440@25
+            // came out at ~40 Mbit/s for a 2 Mbit/s plan, i.e. the encoder stayed near INIT_QP.
+            BufferType::EncMiscParameter(libva::EncMiscParameter::HRD(libva::EncMiscParameterHRD::new(
+                self.max_bitrate / 2,
+                self.max_bitrate,
+            ))),
         ]
     }
 
@@ -407,9 +414,10 @@ impl Encoder {
         let mut pic = Picture::new(self.poc as u64, self.context.clone(), input);
         if idr {
             pic.add_buffer(self.context.create_buffer(self.sequence())?);
-            for b in self.rate_control() {
-                pic.add_buffer(self.context.create_buffer(b)?);
-            }
+        }
+        // Rate control with every picture, as cros-codecs does for H.264.
+        for b in self.rate_control() {
+            pic.add_buffer(self.context.create_buffer(b)?);
         }
         pic.add_buffer(self.context.create_buffer(BufferType::EncPictureParameter(libva::EncPictureParameter::HEVC(picture)))?);
         pic.add_buffer(self.context.create_buffer(BufferType::EncSliceParameter(libva::EncSliceParameter::HEVC(slice)))?);
