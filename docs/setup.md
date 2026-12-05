@@ -8,7 +8,7 @@ umfula runs in one of two ways:
 |---|---|---|
 | What you get | One image with umfula and all its helper programs, GPU driver included | `umfula` plus whichever helpers you build |
 | Good for | Most people; a home server or NAS | A host without Docker, a systemd service, a small box, development |
-| Platforms | Linux x86-64 (host networking needs Linux) | Linux; macOS works for RTSP (see [macOS](#macos)) |
+| Platforms | Linux x86-64 and arm64 (host networking needs Linux; GPU conversion is x86-64 only) | Linux; macOS works for RTSP (see [macOS](#macos)) |
 
 Both run the same program. Docker is only packaging.
 
@@ -58,7 +58,7 @@ Each `[streams.<name>]` becomes `rtsp://<umfula host>:8554/<name>`. Names may us
 docker compose -f compose.host.yml up -d --build
 ```
 
-`compose.host.yml` also passes the Intel GPU (`/dev/dri/renderD128`) through for video conversion. Set `group_add` to your host's render group: `getent group render` prints its number (the file says `992`). If the host has no Intel GPU, remove the `devices` and `group_add` lines. Everything still works except video conversion (see [GPU conversion](#gpu-conversion)). The file also mounts the host's CA bundle, which only matters if you point `[motion] frigate` at an https address signed by your own CA. Remove that mount and the `SSL_CERT_FILE` line if you don't.
+`compose.host.yml` also passes the Intel GPU (`/dev/dri/renderD128`) through for video conversion. Set `group_add` to your host's render group: `getent group render` prints its number (the file says `992`). If the host has no Intel GPU (this includes most arm64 boards, where the image has no GPU driver), remove the `devices` and `group_add` lines. Everything still works except video conversion (see [GPU conversion](#gpu-conversion)). The file also mounts the host's CA bundle, which only matters if you point `[motion] frigate` at an https address signed by your own CA. Remove that mount and the `SSL_CERT_FILE` line if you don't.
 
 **With Docker's normal bridged network.** Use this when you only need RTSP, the page, HLS and snapshots:
 

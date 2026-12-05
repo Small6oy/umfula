@@ -5,7 +5,7 @@
 # no coreutils.   runtime-rootfs.sh <out>      (runs in ubuntu:24.04 with the runtime packages installed)
 set -eu
 out=$1
-arch=x86_64-linux-gnu
+arch=$(uname -m)-linux-gnu   # x86_64 or aarch64
 
 # Merged /usr like Ubuntu, so the loader's paths (/lib64/ld-linux-x86-64.so.2, /lib/<arch>) are the same.
 mkdir -p "$out/usr/lib/$arch" "$out/usr/lib64" "$out/usr/bin" "$out/etc" "$out/tmp"
@@ -14,7 +14,8 @@ chmod 1777 "$out/tmp"
 
 # The GPU driver is opened by libva at run time, so ldd of the programs does not show it.
 mkdir -p "$out/usr/lib/$arch/dri"
-cp -L "/usr/lib/$arch/dri/iHD_drv_video.so" "$out/usr/lib/$arch/dri/"
+# (Intel's driver exists for x86-64 only; the directory stays so the lookup below always has something to search.)
+[ ! -e "/usr/lib/$arch/dri/iHD_drv_video.so" ] || cp -L "/usr/lib/$arch/dri/iHD_drv_video.so" "$out/usr/lib/$arch/dri/"
 
 # Everything the programs and the driver link, followed to the real files.
 progs=$(find "$out/usr/local" "$out/usr/lib/$arch/dri" -type f -perm -u+x -o -type f -name '*.so*' | sort -u)
