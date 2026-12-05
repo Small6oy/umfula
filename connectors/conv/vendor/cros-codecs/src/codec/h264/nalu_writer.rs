@@ -176,6 +176,12 @@ impl<W: Write> NaluWriter<W> {
         Ok(())
     }
 
+    /// Writes out the bits and bytes still held back (the last byte is padded with zeros).
+    pub fn flush(&mut self) -> NaluWriterResult<()> {
+        self.0.flush()?;
+        Ok(())
+    }
+
     /// Returns `true` if next bits will be aligned to 8
     pub fn aligned(&self) -> bool {
         !self.0.has_data_pending()

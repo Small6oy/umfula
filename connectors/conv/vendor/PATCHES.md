@@ -19,3 +19,12 @@ frames through GBM, which needs Mesa at run time. Test data, examples and benche
   range and description into its SPS, so a full-range camera stays full range.
 - `encoder/stateless/predictor.rs` and `h264/predictor.rs`: a forced key frame is an IDR that starts a new sequence
   (with SPS and PPS), not a plain I frame; `idr_pic_id` alternates so back-to-back IDRs differ.
+- Mesa (AMD) H.264 encoding: its encoder returns the slice data without a slice header, so the application supplies it as
+  a packed slice header (FFmpeg does the same). `codec/h264/synthesizer.rs`: `synthesize_slice_header()` writes the NAL
+  header and slice header of an I or P slice (frame pictures, POC type 0, no weighted prediction) and returns its length
+  in bits, unaligned; `codec/h264/nalu_writer.rs`: `NaluWriter::flush()`. `backend/vaapi/encoder.rs`: `VaapiBackend` asks
+  for `VAConfigAttribEncPackedHeaders` = slice, and sets `packed_slice_header`, only for an H.264 profile on a driver whose
+  vendor string contains "Mesa" that advertises it (Intel's driver writes the header itself and is left as it was).
+  `encoder/stateless/h264/vaapi.rs`: the header is rendered with `vaRenderPicture` after the picture's parameter buffers
+  (before them Mesa hangs on the second picture) and its buffers are destroyed on every path, errors included; the start-code
+  padding hack is skipped then.

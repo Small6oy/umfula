@@ -10,6 +10,8 @@ use crate::codec::h264::nalu_writer::NaluWriterError;
 use crate::codec::h264::parser::HrdParams;
 use crate::codec::h264::parser::NaluType;
 use crate::codec::h264::parser::Pps;
+use crate::codec::h264::parser::SliceHeader;
+use crate::codec::h264::parser::SliceType;
 use crate::codec::h264::parser::Sps;
 use crate::codec::h264::parser::DEFAULT_4X4_INTER;
 use crate::codec::h264::parser::DEFAULT_4X4_INTRA;
@@ -441,6 +443,112 @@ impl<'n, W: Write> Synthesizer<'n, Pps, W> {
 
         Ok(())
     }
+}
+
+fn ue_bits(v: u32) -> usize {
+    2 * (31 - (v + 1).leading_zeros() as usize) + 1
+}
+
+fn se_bits(v: i32) -> usize {
+    ue_bits(if v <= 0 { 2 * v.unsigned_abs() } else { 2 * v.unsigned_abs() - 1 })
+}
+
+/// umfula: writes the NAL unit header and slice header of a non-partitioned I or P slice (7.3.3), for drivers that
+/// expect the application to supply it as a packed header (Mesa). Returns the header's length in bits, start code and
+/// NAL header included, with no alignment: the driver appends the slice data right after the last bit.
+/// `frame_num` and `ref_idc` come from the picture, the rest from `header`; it supports what this encoder produces
+/// (frame pictures, picture order count type 0, CABAC or CAVLC, no weighted prediction).
+pub fn synthesize_slice_header(
+    ref_idc: u8,
+    idr: bool,
+    frame_num: u32,
+    sps: &Sps,
+    pps: &Pps,
+    header: &SliceHeader,
+    out: &mut Vec<u8>,
+) -> SynthesizerResult<u32> {
+    let p_slice = match header.slice_type {
+        SliceType::I => false,
+        SliceType::P => true,
+        _ => return Err(SynthesizerError::Unsupported),
+    };
+    if sps.pic_order_cnt_type != 0
+        || !sps.frame_mbs_only_flag
+        || pps.bottom_field_pic_order_in_frame_present_flag
+        || pps.redundant_pic_cnt_present_flag
+        || pps.num_slice_groups_minus1 != 0
+        || (p_slice && pps.weighted_pred_flag)
+        || header.ref_pic_list_modification_flag_l0
+    {
+        return Err(SynthesizerError::Unsupported);
+    }
+
+    let start = out.len();
+    let mut w = NaluWriter::new(&mut *out, true);
+    w.write_header(ref_idc, if idr { NaluType::SliceIdr } else { NaluType::Slice } as u8)?;
+    let mut bits = 0usize;
+    let slice_type = header.slice_type as u32;
+    w.write_ue(header.first_mb_in_slice)?;
+    bits += ue_bits(header.first_mb_in_slice);
+    w.write_ue(slice_type)?;
+    bits += ue_bits(slice_type);
+    w.write_ue(pps.pic_parameter_set_id)?;
+    bits += ue_bits(pps.pic_parameter_set_id as u32);
+    let fn_bits = sps.log2_max_frame_num_minus4 as usize + 4;
+    w.write_u(fn_bits, frame_num & ((1u32 << fn_bits) - 1))?;
+    bits += fn_bits;
+    if idr {
+        w.write_ue(header.idr_pic_id)?;
+        bits += ue_bits(header.idr_pic_id as u32);
+    }
+    let poc_bits = sps.log2_max_pic_order_cnt_lsb_minus4 as usize + 4;
+    w.write_u(poc_bits, header.pic_order_cnt_lsb as u32 & ((1u32 << poc_bits) - 1))?;
+    bits += poc_bits;
+    if p_slice {
+        w.write_u(1, header.num_ref_idx_active_override_flag as u32)?;
+        bits += 1;
+        if header.num_ref_idx_active_override_flag {
+            w.write_ue(header.num_ref_idx_l0_active_minus1)?;
+            bits += ue_bits(header.num_ref_idx_l0_active_minus1 as u32);
+        }
+        // ref_pic_list_modification_flag_l0
+        w.write_u(1, 0u32)?;
+        bits += 1;
+    }
+    if ref_idc != 0 {
+        // dec_ref_pic_marking: sliding window (no memory management operations)
+        if idr {
+            w.write_u(1, header.dec_ref_pic_marking.no_output_of_prior_pics_flag as u32)?;
+            w.write_u(1, header.dec_ref_pic_marking.long_term_reference_flag as u32)?;
+            bits += 2;
+        } else {
+            if header.dec_ref_pic_marking.adaptive_ref_pic_marking_mode_flag {
+                return Err(SynthesizerError::Unsupported);
+            }
+            w.write_u(1, 0u32)?;
+            bits += 1;
+        }
+    }
+    if pps.entropy_coding_mode_flag && p_slice {
+        w.write_ue(header.cabac_init_idc)?;
+        bits += ue_bits(header.cabac_init_idc as u32);
+    }
+    w.write_se(header.slice_qp_delta)?;
+    bits += se_bits(header.slice_qp_delta as i32);
+    if pps.deblocking_filter_control_present_flag {
+        w.write_ue(header.disable_deblocking_filter_idc)?;
+        bits += ue_bits(header.disable_deblocking_filter_idc as u32);
+        if header.disable_deblocking_filter_idc != 1 {
+            w.write_se(header.slice_alpha_c0_offset_div2)?;
+            w.write_se(header.slice_beta_offset_div2)?;
+            bits += se_bits(header.slice_alpha_c0_offset_div2 as i32) + se_bits(header.slice_beta_offset_div2 as i32);
+        }
+    }
+    // The last byte is padded with zeros; the length handed to the driver stops before the padding.
+    w.flush()?;
+    drop(w);
+    let pad = (8 - bits % 8) % 8;
+    Ok(((out.len() - start) * 8 - pad) as u32)
 }
 
 #[cfg(test)]
