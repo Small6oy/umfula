@@ -27,6 +27,8 @@ Supported codecs, all passed through without re-encoding:
 
 ## Run with Docker
 
+Step-by-step setup (Docker, a plain binary with systemd, macOS, ports, back-up, troubleshooting): **[docs/setup.md](docs/setup.md)**.
+
 ```sh
 git clone https://github.com/Small6oy/umfula && cd umfula
 cp umfula.example.toml umfula.toml      # then edit: add your cameras
