@@ -1,6 +1,6 @@
 //! Video conversion on the GPU, in Rust: decode (cros-codecs) -> scale or copy (video processing)
 //! -> encode (cros-codecs for H.264, `hevc.rs` for H.265). Pictures never leave the GPU; the only C
-//! is libva and the Intel driver behind it.
+//! is libva and the GPU driver behind it.
 //!
 //! Key frames follow the input: a picture that was a key frame in the input is encoded as an IDR,
 //! and the encoder adds none of its own, so the converted stream has the camera's
@@ -367,14 +367,15 @@ impl Pipeline<'_> {
             };
             let tw = if th == disp.height { disp.width } else { ((disp.width as u64 * th as u64 / disp.height as u64) as u32 + 1) & !1 };
             let (cw, ch) = (tw.div_ceil(16) * 16, th.div_ceil(16) * 16);
-            self.size = Some((tw, th, cw, ch));
             self.surfaces = self
                 .display
                 .create_surfaces(va::constants::VA_RT_FORMAT_YUV420, Some(va::constants::VA_FOURCC_NV12), cw, ch, Some(libva::UsageHint::USAGE_HINT_ENCODER), vec![(); 8])?
                 .into_iter()
                 .map(Rc::new)
                 .collect();
-            self.vpp = Some(crate::vpp::Vpp::new(&self.display)?);
+            self.vpp = Some(crate::vpp::Vpp::new(&self.display, cw, ch)?);
+            // Only now: a failed set-up must not leave a size behind that makes the next picture skip it.
+            self.size = Some((tw, th, cw, ch));
             if (tw, th) != (disp.width, disp.height) {
                 self.out.note(&format!("video track {}: scaling {}x{} -> {tw}x{th} on the GPU", self.id, disp.width, disp.height));
             }
