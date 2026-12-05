@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the runtime file tree of the umfula image in <out>: umfula and its helper programs are already in it, and
-# this adds only what they load (ldd), the Intel VA-API driver umfula-conv opens, CA certificates, a user for
+# this adds only what they load (ldd), the Intel and AMD VA-API drivers umfula-conv opens, CA certificates, a user for
 # uid 65532 and a static busybox for `docker exec` debugging. The image is this tree on scratch: no apt, no perl,
 # no coreutils.   runtime-rootfs.sh <out>      (runs in ubuntu:24.04 with the runtime packages installed)
 set -eu
@@ -14,8 +14,14 @@ chmod 1777 "$out/tmp"
 
 # The GPU driver is opened by libva at run time, so ldd of the programs does not show it.
 mkdir -p "$out/usr/lib/$arch/dri"
-# (Intel's driver exists for x86-64 only; the directory stays so the lookup below always has something to search.)
-[ ! -e "/usr/lib/$arch/dri/iHD_drv_video.so" ] || cp -L "/usr/lib/$arch/dri/iHD_drv_video.so" "$out/usr/lib/$arch/dri/"
+# (The image has them for x86-64 only; the directory stays so the lookup below always has something to search.)
+# iHD is Intel's, radeonsi is Mesa's for AMD.
+for d in iHD radeonsi; do
+	[ ! -e "/usr/lib/$arch/dri/${d}_drv_video.so" ] || cp -L "/usr/lib/$arch/dri/${d}_drv_video.so" "$out/usr/lib/$arch/dri/"
+done
+
+# libdrm's table of AMD GPU names, which Mesa reads at start (without it: a harmless error on stderr).
+[ ! -e /usr/share/libdrm/amdgpu.ids ] || cp -a --parents /usr/share/libdrm/amdgpu.ids "$out"
 
 # Everything the programs and the driver link, followed to the real files.
 progs=$(find "$out/usr/local" "$out/usr/lib/$arch/dri" -type f -perm -u+x -o -type f -name '*.so*' | sort -u)
