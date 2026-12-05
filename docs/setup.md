@@ -52,6 +52,8 @@ Each `[streams.<name>]` becomes `rtsp://<umfula host>:8554/<name>`. Names may us
 
 ## 3a. Run with Docker
 
+Prebuilt images for x86-64 and arm64 are published to `ghcr.io/small6oy/umfula`, so you can pull one instead of building. The tags: a version such as `1.2.3` is that release; `1.2` follows the newest patch of that release line (pin this one for automatic patch updates); `latest` is the newest release; `edge` is every commit on `main`. To use an image, delete `build: .` from the compose file, set its `image:` line to `ghcr.io/small6oy/umfula:<tag>`, and run `docker compose pull && docker compose up -d` (and the same again to update).
+
 **With host networking (recommended, Linux only).** This setup is needed for camera discovery, HomeKit and ONVIF cameras, and it is the easy way to get WebRTC:
 
 ```sh
