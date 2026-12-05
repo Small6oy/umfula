@@ -33,3 +33,13 @@ assets/hls.light.min.js is hls.js 1.7.4 (https://github.com/video-dev/hls.js),
 light build, unmodified, served to browsers for the HLS player page. It is
 licensed under the Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0),
 Copyright (c) 2017 Dailymotion (http://www.dailymotion.com) and hls.js contributors.
+
+The conversion helper (connectors/conv) contains cros-libva and cros-codecs from ChromiumOS, vendored in
+connectors/conv/vendor/ under the BSD 3-Clause licence:
+Copyright 2022 The ChromiumOS Authors. Their licence texts are in connectors/conv/vendor/cros-libva/LICENSE and
+connectors/conv/vendor/cros-codecs/LICENSE, and connectors/conv/vendor/PATCHES.md lists what was changed.
+
+The container image also holds system libraries from Ubuntu 24.04 (the C library, libva, the Intel and Mesa
+VA-API drivers with LLVM, and others). The licence of each is in /usr/share/doc/<package>/copyright inside the
+image; umfula's own LICENSE and NOTICE and the vendored crates' licences are in /usr/share/doc/umfula/. The
+packages' source is available from Ubuntu.

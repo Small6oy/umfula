@@ -64,6 +64,12 @@ COPY connectors/bin/ /out/usr/local/libexec/umfula/bin/
 COPY --from=matter /umfula-matter /out/usr/local/libexec/umfula/bin/umfula-matter
 COPY --from=snap /umfula-snap /out/usr/local/libexec/umfula/bin/umfula-snap
 COPY --from=conv /umfula-conv /out/usr/local/libexec/umfula/bin/umfula-conv
+# umfula's own licence and notices, and those of the vendored crates inside umfula-conv; the system libraries'
+# licence files are added by runtime-rootfs.sh.
+COPY LICENSE NOTICE /out/usr/share/doc/umfula/
+COPY connectors/conv/vendor/cros-codecs/LICENSE /out/usr/share/doc/umfula/LICENSE.cros-codecs
+COPY connectors/conv/vendor/cros-libva/LICENSE /out/usr/share/doc/umfula/LICENSE.cros-libva
+COPY connectors/conv/vendor/PATCHES.md /out/usr/share/doc/umfula/PATCHES.md
 COPY tools/runtime-rootfs.sh /runtime-rootfs.sh
 RUN /runtime-rootfs.sh /out
 
