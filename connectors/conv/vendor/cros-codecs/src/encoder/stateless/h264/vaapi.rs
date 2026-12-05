@@ -362,6 +362,75 @@ where
     }
 }
 
+impl<M, H> VaapiBackend<M, H>
+where
+    M: SurfaceMemoryDescriptor,
+    H: Borrow<Surface<M>> + 'static,
+{
+    /// umfula: the slice header bytes (start code and NAL header included) and their length in bits.
+    fn slice_header_bytes(request: &Request<'_, H>) -> StatelessBackendResult<(Vec<u8>, u32)> {
+        let ref_idc = if request.dpb_meta.is_reference == IsReference::No { 0 } else { 3 };
+        let mut data = Vec::new();
+        let bits = crate::codec::h264::synthesizer::synthesize_slice_header(
+            ref_idc,
+            request.is_idr,
+            request.dpb_meta.frame_num,
+            &request.sps,
+            &request.pps,
+            &request.header,
+            &mut data,
+        )
+        .map_err(|e| anyhow::anyhow!("slice header: {e}"))?;
+        Ok((data, bits))
+    }
+
+    /// umfula: renders the slice header as a packed slice header (VAEncPackedHeaderSlice = 3) in the picture being
+    /// built. The buffer ids are returned in `ids` to be destroyed after the picture.
+    fn render_packed_slice_header(
+        &self,
+        mut data: Vec<u8>,
+        bits: u32,
+        ids: &mut Vec<u32>,
+    ) -> StatelessBackendResult<()> {
+        use libva::bindings as va;
+
+        #[repr(C)]
+        struct PackedHeaderParam {
+            kind: u32,
+            bit_length: u32,
+            has_emulation_bytes: u8,
+            va_reserved: [u32; 4],
+        }
+
+        let dpy = self.context().display().handle();
+        let ctx = self.context().id();
+        let mut param = PackedHeaderParam { kind: 3, bit_length: bits, has_emulation_bytes: 1, va_reserved: [0; 4] };
+        let (mut pid, mut did) = (0u32, 0u32);
+        let check = |status: i32, what: &str| -> StatelessBackendResult<()> {
+            if status != 0 {
+                return Err(anyhow::anyhow!("{what}: VA status {status}").into());
+            }
+            Ok(())
+        };
+        // SAFETY: valid display and context; libva copies the given memory into its buffers, which are rendered
+        // before the picture ends.
+        unsafe {
+            check(
+                va::vaCreateBuffer(dpy, ctx, va::VABufferType::VAEncPackedHeaderParameterBufferType, std::mem::size_of::<PackedHeaderParam>() as u32, 1, &mut param as *mut _ as *mut _, &mut pid),
+                "packed header parameter",
+            )?;
+            ids.push(pid);
+            check(
+                va::vaCreateBuffer(dpy, ctx, va::VABufferType::VAEncPackedHeaderDataBufferType, data.len() as u32, 1, data.as_mut_ptr() as *mut _, &mut did),
+                "packed header data",
+            )?;
+            ids.push(did);
+            check(va::vaRenderPicture(dpy, ctx, ids.as_mut_ptr(), ids.len() as i32), "render packed header")?;
+        }
+        Ok(())
+    }
+}
+
 impl<M, H> StatelessH264EncoderBackend for VaapiBackend<M, H>
 where
     M: SurfaceMemoryDescriptor,
@@ -401,6 +470,13 @@ where
             .map(|entry| entry as Rc<dyn Any>)
             .collect();
 
+        // umfula: the slice header for drivers that need it as a packed header (see PATCHES.md).
+        let packed_header = if self.packed_slice_header {
+            Some(Self::slice_header_bytes(&request)?)
+        } else {
+            None
+        };
+
         // Clone picture using [`Picture::new_from_same_surface`] to avoid
         // creatig a shared cell picture between its references and processed
         // picture.
@@ -421,14 +497,33 @@ where
 
         // Start processing the picture encoding
         let picture = picture.begin().context("picture begin")?;
-        let picture = picture.render().context("picture render")?;
-        let picture = picture.end().context("picture end")?;
+        // umfula: the slice header as a packed header, rendered with the buffers above (see PATCHES.md).
+        let mut packed_ids: Vec<u32> = Vec::new();
+        let ended = (|| -> StatelessBackendResult<_> {
+            let picture = picture.render().context("picture render")?;
+            // After the parameter buffers: Mesa reads the picture's state when it gets the header.
+            if let Some((data, bits)) = packed_header {
+                self.render_packed_slice_header(data, bits, &mut packed_ids)?;
+            }
+            Ok(picture.end().context("picture end")?)
+        })();
+        // The packed header buffers are ours to destroy, on every path.
+        for id in packed_ids {
+            // SAFETY: created in render_packed_slice_header on this display; the picture has ended or failed.
+            unsafe {
+                libva::bindings::vaDestroyBuffer(self.context().display().handle(), id);
+            }
+        }
+        let picture = ended?;
 
         // HACK: Make sure that slice nalu start code is at least 4 bytes.
         // TODO: Use packed headers to supply slice header with nalu start code of size 4 and get
         // rid of this hack.
+        // umfula: with a packed slice header the start code is ours and already 4 bytes.
         let mut coded_output = request.coded_output;
-        coded_output.push(0);
+        if !self.packed_slice_header {
+            coded_output.push(0);
+        }
 
         // libva will handle the synchronization of reconstructed surface with implicit fences.
         // Therefore return the reconstructed frame immediately.

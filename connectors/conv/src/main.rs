@@ -18,6 +18,8 @@ mod bits;
 mod hevc;
 mod video;
 mod vpp;
+#[cfg(test)]
+mod slice_header_test;
 
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::sync::mpsc::{SyncSender, sync_channel};
