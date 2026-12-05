@@ -117,8 +117,8 @@ impl<Picture, Reference> LowDelayH264<Picture, Reference> {
             // Limit QP to valid values
             init_qp.clamp(min_qp, max_qp) as u8
         } else {
-            // Pick middle QP for default qp
-            ((min_qp + max_qp) / 2) as u8
+            // umfula: 26, not the middle of the range: Mesa's rate control starts there (see vendor/PATCHES.md).
+            26u32.clamp(min_qp, max_qp) as u8
         };
 
         let pps = PpsBuilder::new(Rc::clone(&sps))
