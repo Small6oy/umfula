@@ -20,11 +20,21 @@
 
 State is kept in /work/state so a pairing survives between runs.
 """
-import asyncio, json, os, sys
+import asyncio, json, os, socket, sys
 from zeroconf.asyncio import AsyncZeroconf, AsyncServiceBrowser
 from aiohomekit.controller import Controller
 
 STATE = os.environ.get("HAPCTL_STATE", "/work/state")
+
+
+def my_address():
+    """This machine's LAN address (HAPCTL_ADDR wins): where the accessory sends media."""
+    if os.environ.get("HAPCTL_ADDR"):
+        return os.environ["HAPCTL_ADDR"]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("192.0.2.1", 9))  # no packet is sent; picks the outgoing interface
+        return s.getsockname()[0]
+
 
 # The data stream derives its keys from the secret of the accessory connection, which aiohomekit does not keep.
 import aiohomekit.protocol as _proto
@@ -970,12 +980,12 @@ async def main():
             print(await p.put_characteristics(items))
         elif cmd == "stream":
             svc, w, h, kbps, secs = (int(x) for x in rest[:5])
-            await stream(p, svc, w, h, kbps, secs, rest[5] if len(rest) > 5 else "192.168.1.5")
+            await stream(p, svc, w, h, kbps, secs, rest[5] if len(rest) > 5 else my_address())
         elif cmd == "hksv3":
             d = await find(c, name, device_id=p.pairing_data.get("AccessoryPairingID"))
-            await hksv3_check(p, int(rest[0]), d.description.address, rest[1] if len(rest) > 1 else "192.168.1.5")
+            await hksv3_check(p, int(rest[0]), d.description.address, rest[1] if len(rest) > 1 else my_address())
         elif cmd == "stream3":
-            await stream3(p, int(rest[0]), int(rest[1]), rest[2] if len(rest) > 2 else "192.168.1.5")
+            await stream3(p, int(rest[0]), int(rest[1]), rest[2] if len(rest) > 2 else my_address())
         elif cmd == "record":
             d = await find(c, name, device_id=p.pairing_data.get("AccessoryPairingID"))
             await record(p, int(rest[0]), d.description.address)

@@ -8,3 +8,4 @@
 !/connectors/bin/.gitkeep
 /connectors/snap/target
 /connectors/conv/target
+__pycache__/

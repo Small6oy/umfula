@@ -40,7 +40,7 @@ pub struct MotionConfig {
     #[serde(default)]
     pub topic: Option<String>,
     /// Frigate's API without login: `http://<frigate>:5000`, or an https
-    /// proxy in front of it (`https://frigate.lan`; its CA must be trusted,
+    /// proxy in front of it (`https://frigate.example`; its CA must be trusted,
     /// e.g. through SSL_CERT_FILE).
     #[serde(default)]
     pub frigate: Option<String>,
