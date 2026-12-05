@@ -1,0 +1,67 @@
+# Checks every pull request: the tests, the helper programs build, and the Docker image builds (not pushed).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            connectors/snap
+            connectors/conv
+            connectors/matter-rs
+      # umfula-conv links libva, which the runner does not have.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libva-dev pkg-config
+      - run: cargo test --locked
+      # The helpers are separate crates (see the Dockerfile); make sure each still builds.
+      - run: cargo build --locked --manifest-path connectors/snap/Cargo.toml
+      - run: cargo build --locked --manifest-path connectors/conv/Cargo.toml
+      - run: cargo build --locked --manifest-path connectors/matter-rs/Cargo.toml
+
+  docker:
+    # A push to main builds the same images in release.yml, so only pull requests need this one.
+    if: github.event_name == 'pull_request'
+    name: docker (${{ matrix.platform }})
+    # Each architecture builds on a runner of its own kind: emulating arm64 would take hours.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      # Only checks that the image builds; nothing is pushed, so forks need no secrets.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: false
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          # A pull request from a fork may not be allowed to write the cache; that must not fail the check.
+          cache-to: type=gha,mode=max,ignore-error=true,scope=${{ matrix.platform }}
