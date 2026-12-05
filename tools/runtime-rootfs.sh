@@ -37,6 +37,25 @@ for l in $libs; do
 	cp -L "$l" "$dest"
 done
 
+# The licence texts of every package whose files are now in the image (and of busybox and the CA bundle, copied
+# below): /usr/share/doc/<package>/copyright, where Debian/Ubuntu keep them. A file that has no package or no
+# copyright file is reported, not fatal.
+pkgs=$( { for l in $libs "/usr/lib/$arch/dri/iHD_drv_video.so" "/usr/lib/$arch/dri/radeonsi_drv_video.so" /bin/busybox /etc/ssl/certs/ca-certificates.crt; do
+	[ -e "$l" ] || continue
+	p=$(dpkg -S "$l" 2>/dev/null | head -n1 | cut -d: -f1)
+	[ -n "$p" ] || p=$(dpkg -S "$(readlink -f "$l")" 2>/dev/null | head -n1 | cut -d: -f1)
+	[ -n "$p" ] || echo "runtime-rootfs.sh: no package owns $l (no licence file for it)" >&2
+	echo "$p"
+done; echo ca-certificates; } | sort -u | grep -v '^$' || true)
+for p in $pkgs; do
+	if [ -r "/usr/share/doc/$p/copyright" ]; then
+		mkdir -p "$out/usr/share/doc/$p"
+		cp -L "/usr/share/doc/$p/copyright" "$out/usr/share/doc/$p/copyright"
+	else
+		echo "runtime-rootfs.sh: no /usr/share/doc/$p/copyright" >&2
+	fi
+done
+
 # CA certificates (curl and OpenSSL look in /etc/ssl/certs) and OpenSSL's own directory (cert.pem, openssl.cnf).
 mkdir -p "$out/etc/ssl/certs"
 cp -L /etc/ssl/certs/ca-certificates.crt "$out/etc/ssl/certs/"
