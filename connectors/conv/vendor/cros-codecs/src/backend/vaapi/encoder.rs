@@ -164,6 +164,8 @@ where
 
     _va_profile: VAProfile::Type,
     scratch_pool: VaSurfacePool<()>,
+    /// umfula: the H.264 slice header is supplied to the driver as a packed header (Mesa's encoder does not write one).
+    pub(crate) packed_slice_header: bool,
     _phantom: PhantomData<(M, H)>,
 }
 
@@ -187,24 +189,65 @@ where
 
         let rt_format = format_map.rt_format;
 
-        let va_config = display.create_config(
-            vec![
-                libva::VAConfigAttrib {
-                    type_: libva::VAConfigAttribType::VAConfigAttribRTFormat,
-                    value: rt_format,
-                },
-                libva::VAConfigAttrib {
-                    type_: libva::VAConfigAttribType::VAConfigAttribRateControl,
-                    value: bitrate_control,
-                },
-            ],
+        let entrypoint = if low_power {
+            VAEntrypointEncSliceLP
+        } else {
+            VAEntrypointEncSlice
+        };
+
+        // umfula: Mesa's H.264 encoder returns the slice data without a slice header, which the application has to
+        // supply as a packed header (FFmpeg does the same). Other drivers (Intel) write it themselves, so they are
+        // left as they were.
+        let is_h264 = matches!(
             va_profile,
-            if low_power {
-                VAEntrypointEncSliceLP
-            } else {
-                VAEntrypointEncSlice
+            VAProfile::VAProfileH264Baseline
+                | VAProfile::VAProfileH264Main
+                | VAProfile::VAProfileH264High
+                | VAProfile::VAProfileH264ConstrainedBaseline
+                | VAProfile::VAProfileH264MultiviewHigh
+                | VAProfile::VAProfileH264StereoHigh
+        );
+        let mesa_h264 = is_h264
+            && display
+                .query_vendor_string()
+                .map(|v| v.contains("Mesa"))
+                .unwrap_or(false);
+        let packed_slice_header = mesa_h264 && {
+            let mut attr = [libva::VAConfigAttrib {
+                type_: libva::VAConfigAttribType::VAConfigAttribEncPackedHeaders,
+                value: 0,
+            }];
+            display
+                .get_config_attributes(va_profile, entrypoint, &mut attr)
+                .is_ok()
+                && attr[0].value != libva::constants::VA_ATTRIB_NOT_SUPPORTED
+                && attr[0].value & libva::constants::VA_ENC_PACKED_HEADER_SLICE != 0
+        };
+        if mesa_h264 && !packed_slice_header {
+            // Without it the stream has no slice headers and nothing can decode it: fail here, not silently.
+            return Err(anyhow::anyhow!(
+                "this Mesa VA-API driver cannot take packed slice headers, which its H.264 encoder needs"
+            )
+            .into());
+        }
+
+        let mut attrs = vec![
+            libva::VAConfigAttrib {
+                type_: libva::VAConfigAttribType::VAConfigAttribRTFormat,
+                value: rt_format,
             },
-        )?;
+            libva::VAConfigAttrib {
+                type_: libva::VAConfigAttribType::VAConfigAttribRateControl,
+                value: bitrate_control,
+            },
+        ];
+        if packed_slice_header {
+            attrs.push(libva::VAConfigAttrib {
+                type_: libva::VAConfigAttribType::VAConfigAttribEncPackedHeaders,
+                value: libva::constants::VA_ENC_PACKED_HEADER_SLICE,
+            });
+        }
+        let va_config = display.create_config(attrs, va_profile, entrypoint)?;
 
         let context = display.create_context::<M>(
             &va_config,
@@ -229,6 +272,7 @@ where
             context,
             scratch_pool,
             _va_profile: va_profile,
+            packed_slice_header,
             _phantom: Default::default(),
         })
     }
