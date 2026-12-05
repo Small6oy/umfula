@@ -50,13 +50,14 @@ fn check(status: i32, what: &str) -> anyhow::Result<()> {
 }
 
 impl Vpp {
-    pub fn new(display: &Rc<Display>) -> anyhow::Result<Self> {
+    /// `width` x `height`: the size of the pictures drawn into. Mesa (AMD) refuses a context of size 0, Intel's driver does not care.
+    pub fn new(display: &Rc<Display>, width: u32, height: u32) -> anyhow::Result<Self> {
         let dpy = display.handle();
         let (mut config, mut context) = (0u32, 0u32);
         // SAFETY: a valid display; out-pointers to locals.
         unsafe {
             check(va::vaCreateConfig(dpy, va::VAProfile::VAProfileNone, va::VAEntrypoint::VAEntrypointVideoProc, std::ptr::null_mut(), 0, &mut config), "video processing config")?;
-            if let Err(e) = check(va::vaCreateContext(dpy, config, 0, 0, va::constants::VA_PROGRESSIVE as i32, std::ptr::null_mut(), 0, &mut context), "video processing context") {
+            if let Err(e) = check(va::vaCreateContext(dpy, config, width as i32, height as i32, va::constants::VA_PROGRESSIVE as i32, std::ptr::null_mut(), 0, &mut context), "video processing context") {
                 va::vaDestroyConfig(dpy, config);
                 return Err(e);
             }
