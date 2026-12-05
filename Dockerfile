@@ -46,13 +46,16 @@ RUN --mount=type=cache,id=umfula-cargo-registry-matter,target=/usr/local/cargo/r
 # Ubuntu 24.04 as the source of the few system libraries the programs load (libva and the Intel driver, CA
 # certificates).
 FROM ubuntu:24.04 AS rootfs
+ARG TARGETARCH
 # libva and the full Intel driver (multiverse; the free one has no H.265 encoder) are for umfula-conv: the GPU
 # is only opened while a conversion runs. These packages are only a source of files: tools/runtime-rootfs.sh takes
 # what the programs load into /out, and the image is /out on scratch (no apt, perl or coreutils: ~80 MB less).
+# Intel makes that driver for x86-64 only, so the arm64 image has no VA-API driver and umfula-conv cannot use a GPU there.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
-        libva2 libva-drm2 libdrm2 intel-media-va-driver-non-free \
+        libva2 libva-drm2 libdrm2 \
         busybox-static file \
+    && if [ "$TARGETARCH" = amd64 ]; then apt-get install -y --no-install-recommends intel-media-va-driver-non-free; fi \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /umfula /out/usr/local/bin/umfula
 # Connector programs, started only for clients that use them. See connectors/README.md.
