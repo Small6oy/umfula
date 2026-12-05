@@ -1,0 +1,225 @@
+# Setting up umfula
+
+This guide takes you from nothing to a running umfula with your cameras in it. The [README](../README.md) is the full reference (every setting, output and API call); this page is the shortest path through it.
+
+umfula runs in one of two ways:
+
+| | Docker | Plain binary |
+|---|---|---|
+| What you get | One image with umfula and all its helper programs, GPU driver included | `umfula` plus whichever helpers you build |
+| Good for | Most people; a home server or NAS | A host without Docker, a systemd service, a small box, development |
+| Platforms | Linux x86-64 (host networking needs Linux) | Linux; macOS works for RTSP (see [macOS](#macos)) |
+
+Both run the same program. Docker is only packaging.
+
+## 1. Before you start
+
+- **Your cameras' RTSP URLs**, for example `rtsp://user:password@192.0.2.10:554/ch0`. Thingino cameras use `/ch0` (main stream) and `/ch1` (sub stream). With discovery on, you can skip this and adopt Thingino and ONVIF cameras from the page instead.
+- **Two free ports**: RTSP (default 8554) and HTTP for the status page (default 8555). If something else already uses them, pick others (see [Ports](#ports)).
+- **A trusted network.** umfula has no login yet: anyone who can reach it can watch every stream and change the setup. Keep it on your LAN or behind a VPN, and don't forward its ports to the internet.
+
+## 2. Write the config
+
+```sh
+git clone https://github.com/Small6oy/umfula && cd umfula
+cp umfula.example.toml umfula.toml
+```
+
+Edit `umfula.toml`. A minimal setup with one camera:
+
+```toml
+data_dir = "/data"            # where adopted cameras and client pairings are saved
+
+[discovery]
+enabled = true                # find Thingino (mDNS) and ONVIF cameras on the LAN
+
+[rtsp]
+listen = "0.0.0.0:8554"
+
+[http]
+listen = "0.0.0.0:8555"
+
+[streams.front-door]
+source = "rtsp://user:password@192.0.2.10:554/ch0"
+
+[streams.front-door-sub]
+source = "rtsp://user:password@192.0.2.10:554/ch1"
+```
+
+Each `[streams.<name>]` becomes `rtsp://<umfula host>:8554/<name>`. Names may use letters, digits, `-`, `_` and `.`. By default a stream connects to the camera only while someone watches it. The other per-stream settings are in the [README](../README.md#configuration).
+
+`umfula.toml` holds camera passwords: keep it readable by you only (`chmod 600 umfula.toml`), and don't commit it (it is in `.gitignore`).
+
+## 3a. Run with Docker
+
+**With host networking (recommended, Linux only).** This setup is needed for camera discovery, HomeKit and ONVIF cameras, and it is the easy way to get WebRTC:
+
+```sh
+docker compose -f compose.host.yml up -d --build
+```
+
+`compose.host.yml` also passes the Intel GPU (`/dev/dri/renderD128`) through for video conversion. Set `group_add` to your host's render group: `getent group render` prints its number (the file says `992`). If the host has no Intel GPU, remove the `devices` and `group_add` lines. Everything still works except video conversion (see [GPU conversion](#gpu-conversion)). The file also mounts the host's CA bundle, which only matters if you point `[motion] frigate` at an https address signed by your own CA. Remove that mount and the `SSL_CERT_FILE` line if you don't.
+
+**With Docker's normal bridged network.** Use this when you only need RTSP, the page, HLS and snapshots:
+
+```sh
+docker compose up -d --build
+```
+
+Discovery, HomeKit and ONVIF cameras don't work through a bridged network, because they need multicast. To use other host ports, set `UMFULA_RTSP_PORT` / `UMFULA_HTTP_PORT` before `up`, and set `public_port` under `[rtsp]` so the page shows the right play URLs. For WebRTC in bridged mode, set `UMFULA_WEBRTC_IP` to the host's LAN address. Each viewer also needs a random UDP port, so host networking is simpler.
+
+The first build takes a few minutes (it compiles umfula and three helpers). Saved state lives in the `umfula-data` volume.
+
+Update later with:
+
+```sh
+git pull && docker compose -f compose.host.yml up -d --build
+```
+
+A restart drops connected clients for a few seconds. NVRs reconnect by themselves, and HomeKit and Matter pairings are kept.
+
+## 3b. Run as a plain binary
+
+### Build
+
+You need Rust 1.88 or newer ([rustup.rs](https://rustup.rs)). umfula itself needs no C libraries.
+
+```sh
+cargo build --release --locked                       # umfula
+(cd connectors/snap && cargo build --release --locked)       # snapshots (optional)
+(cd connectors/matter-rs && cargo build --release --locked)  # Matter cameras (optional)
+(cd connectors/conv && cargo build --release --locked)       # conversion (optional, Linux + libva-dev)
+```
+
+| Program | What needs it | Without it |
+|---|---|---|
+| `umfula` | everything | — |
+| `umfula-snap` | `/snapshot/<stream>.jpg`, ONVIF snapshots, the HLS poster, HomeKit snapshots | snapshot requests fail; streaming is unaffected |
+| `umfula-matter` | Matter clients | Matter clients can't start |
+| `umfula-conv` | converting video or sound for a client that can't take what the camera sends (HLS H.265 from an H.264 camera, HomeKit live sound, AAC for HKSV recordings) | those clients get no converted stream; everything sent as-is still works |
+
+HomeKit, WebRTC, HLS and ONVIF are built into `umfula`, so they need no helper.
+
+`umfula-conv` links libva. On Debian/Ubuntu, install `libva-dev` to build it, and `libva2 libva-drm2` plus a VA-API driver to run it (`intel-media-va-driver-non-free` for Intel; the free `intel-media-va-driver` has no H.265 encoder).
+
+### Install
+
+```sh
+sudo install -m 755 target/release/umfula /usr/local/bin/
+sudo install -d /usr/local/libexec/umfula/bin
+sudo install -m 755 connectors/snap/target/release/umfula-snap \
+                    connectors/matter-rs/target/release/umfula-matter \
+                    connectors/conv/target/release/umfula-conv \
+                    /usr/local/libexec/umfula/bin/
+```
+
+`/usr/local/libexec/umfula/bin` is where umfula looks for its helpers. To keep them somewhere else, set `UMFULA_CONNECTORS=<folder>`, or `UMFULA_SNAP=<file>` for the snapshot helper.
+
+Set `data_dir` in `umfula.toml` to a folder the service user can write, for example `/var/lib/umfula`. Then try it in the foreground:
+
+```sh
+umfula --config /etc/umfula/umfula.toml
+```
+
+Without `--config`, umfula reads `$UMFULA_CONFIG`, then `./umfula.toml`, then `/config/umfula.toml`.
+
+### Run it as a systemd service
+
+```ini
+# /etc/systemd/system/umfula.service
+[Unit]
+Description=umfula RTSP restreamer
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=umfula
+Group=umfula
+SupplementaryGroups=render
+ExecStart=/usr/local/bin/umfula --config /etc/umfula/umfula.toml
+Environment=UMFULA_LOG=info
+StateDirectory=umfula
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo useradd --system --no-create-home umfula
+sudo install -d -o umfula -m 750 /etc/umfula
+sudo install -o umfula -m 600 umfula.toml /etc/umfula/
+# in umfula.toml: data_dir = "/var/lib/umfula"   (StateDirectory creates it)
+sudo systemctl daemon-reload && sudo systemctl enable --now umfula
+journalctl -u umfula -f
+```
+
+`SupplementaryGroups=render` gives the conversion helper the GPU. Drop that line on a host without one.
+
+### macOS
+
+`umfula`, `umfula-snap` and `umfula-matter` build on macOS with the same `cargo build` commands. Tested: restreaming RTSP, snapshots, and Thingino/ONVIF discovery. Point `UMFULA_SNAP` (and `UMFULA_CONNECTORS` for Matter) at the built helpers, since `/usr/local/libexec` is not the usual place on a Mac:
+
+```sh
+UMFULA_SNAP=$PWD/connectors/snap/target/release/umfula-snap \
+UMFULA_MDNS_INTERFACES=en0 \
+  ./target/release/umfula --config umfula.toml
+```
+
+Set `UMFULA_MDNS_INTERFACES` to your network interface (`en0` or `en1`; `route get default | grep interface` shows which one). Otherwise mDNS also opens the Mac's VPN and AirDrop interfaces (`utun*`, `awdl0`).
+
+Not available on macOS: video conversion (`umfula-conv` needs VA-API, which is Linux only). HomeKit, WebRTC, HLS, ONVIF and Matter outputs have not been tested on macOS. For a permanent setup, use Linux.
+
+## 4. Check it works
+
+1. Open `http://<host>:8555/`. The map shows your streams, and with discovery on, the cameras it found.
+2. Play a stream: `ffplay -rtsp_transport tcp rtsp://<host>:8554/front-door`, or open it in VLC.
+3. Take a snapshot: `http://<host>:8555/snapshot/front-door.jpg`.
+4. `umfula --healthcheck` exits 0 when the running server answers (the Docker image uses it as its health check).
+
+For more logging, set `UMFULA_LOG=debug` (or e.g. `UMFULA_LOG=info,umfula::hub=debug`).
+
+## 5. Add cameras and clients
+
+- **Adopt a discovered camera:** click it on the map, enter its RTSP login, pick the streams and names. Adopted cameras are saved in `data_dir/adopted.json` (passwords included, readable by the service user only). A camera you already have in `umfula.toml` or from another restreamer can be adopted with **Replace**, so clients keep their URLs. See [Camera discovery and adopting](../README.md#camera-discovery-and-adopting).
+- **Add a source by hand:** **Add source** on the page, or a `[streams.*]` table in the config.
+- **Point clients at it:** NVRs and players use `rtsp://<host>:8554/<stream>`. Every stream also has a WebRTC page, an HLS playlist and a snapshot URL under **Ways to watch**.
+- **Apple Home, Matter or an ONVIF NVR:** **Add client**, pick the kind and the stream. The page shows the HomeKit setup code, the Matter QR code, or the ONVIF login. See [Clients](../README.md#clients).
+
+## Ports
+
+| Port | What | When |
+|---|---|---|
+| TCP 8554 | RTSP (`[rtsp] listen`) | always |
+| TCP 8555 | status page, API, WebRTC signalling, HLS, snapshots (`[http] listen`) | always (unless `listen = ""`) |
+| UDP 5353 | mDNS: Thingino discovery and HomeKit advertising | discovery on / HomeKit client added |
+| UDP 3702 | WS-Discovery: finding ONVIF cameras, and being found as one | discovery with `onvif = true` / ONVIF client added |
+| TCP random | one per HomeKit client | while it exists |
+| TCP 8600 and up | one per ONVIF client | while it exists |
+| UDP 5560 and up | one per Matter client | while it exists |
+| UDP random | one per WebRTC viewer | while watching |
+
+If 8554/8555 are taken (go2rtc and MediaMTX use 8554 too), change both `listen` lines, for example to 8594/8595. With bridged Docker, also set `public_port`.
+
+mDNS picks the host's real interfaces and skips virtual ones (Docker bridges, veth). If it picks the wrong ones, name them: `UMFULA_MDNS_INTERFACES=eth0`.
+
+## GPU conversion
+
+umfula only converts when a client asks for something the camera doesn't send, and only while that client watches. It uses VA-API on an Intel GPU (`/dev/dri/renderD128`; set `UMFULA_VAAPI_DEVICE` for another device). Without a GPU, video conversion fails with "no VA-API hardware encoder", while sound conversion (pure Rust) still works. Most setups never need video conversion if the cameras send H.264.
+
+## Back up
+
+Everything umfula learns at run time is in `data_dir`: adopted cameras, client names, HomeKit and Matter pairings, ONVIF logins. Back up that folder (or the `umfula-data` volume) together with `umfula.toml`. If you lose it, HomeKit and Matter clients have to be paired again.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| `cannot listen on 0.0.0.0:8554: Address already in use` | another restreamer has the port; change `listen` |
+| No cameras found | bridged Docker (use `compose.host.yml`), discovery off, or the camera is on another VLAN (mDNS doesn't cross VLANs) |
+| Apple Home can't find the camera | same as above: HomeKit needs mDNS, so host networking |
+| WebRTC page stays black | the browser can't reach umfula over UDP (bridged Docker without `UMFULA_WEBRTC_IP`, or from outside the LAN); use the HLS page instead |
+| Snapshot returns 502 | `umfula-snap` is missing (plain binary: install it or set `UMFULA_SNAP`), or the stream has no picture yet |
+| A client gets no converted stream | `umfula-conv` missing, no GPU in the container, or no access to the render group |
+| A stream keeps reconnecting | wrong URL or login (the page shows the camera's error), or `transport = "udp"` through a firewall |
