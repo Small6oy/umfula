@@ -95,7 +95,7 @@ pub fn router(outputs: Arc<Outputs>) -> Router {
 }
 
 /// The viewer's address: the first X-Forwarded-For entry behind a proxy
-/// (Traefik for umfula.lan), else the connection's.
+/// (e.g. Traefik), else the connection's.
 fn viewer(headers: &HeaderMap, conn: SocketAddr) -> IpAddr {
     headers
         .get("x-forwarded-for")

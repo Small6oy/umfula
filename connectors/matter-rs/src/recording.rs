@@ -1073,7 +1073,7 @@ mod tests {
 
     #[test]
     fn urls() {
-        assert_eq!(split_url("https://192.168.1.5:1234/streams/1/"), Some(("192.168.1.5".into(), 1234, "/streams/1/".into())));
+        assert_eq!(split_url("https://192.0.2.5:1234/streams/1/"), Some(("192.0.2.5".into(), 1234, "/streams/1/".into())));
         assert_eq!(split_url("https://host/"), Some(("host".into(), 443, "/".into())));
         assert_eq!(split_url("http://host/"), None);
         assert_eq!(split_url("https://host/a"), None);

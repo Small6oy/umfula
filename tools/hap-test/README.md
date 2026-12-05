@@ -10,8 +10,8 @@ run pair   "Front door" 123-45-678      # the client's name and setup code from 
 run dump   "Front door"                 # /accessories as JSON
 run get    "Front door" 1.5 1.49        # read characteristics (aid.iid)
 run put    "Front door" 1.55=0
-run stream "Front door" 48 1280 720 2000 10 192.168.1.5   # live view on service 48 for 10 s; the last argument is this machine's address
-HAPCTL_TALK=1 run stream "Front door" 48 1280 720 2000 10 192.168.1.5   # the same, talking (Opus silence; pass -e HAPCTL_TALK=1 to docker)
+run stream "Front door" 48 1280 720 2000 10   # live view on service 48 for 10 s; an optional last argument is this machine's address (default: found, or HAPCTL_ADDR)
+HAPCTL_TALK=1 run stream "Front door" 48 1280 720 2000 10   # the same, talking (Opus silence; pass -e HAPCTL_TALK=1 to docker)
 run record "Front door" 25              # HomeKit Secure Video: switch recording on, fetch a recording for 25 s
 run pairings "Front door"
 run unpair "Front door"
