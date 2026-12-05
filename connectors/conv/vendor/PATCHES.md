@@ -28,3 +28,6 @@ frames through GBM, which needs Mesa at run time. Test data, examples and benche
   `encoder/stateless/h264/vaapi.rs`: the header is rendered with `vaRenderPicture` after the picture's parameter buffers
   (before them Mesa hangs on the second picture) and its buffers are destroyed on every path, errors included; the start-code
   padding hack is skipped then.
+- `encoder/stateless/h264/predictor.rs`: the PPS's initial QP is 26 (was the middle of the QP range, 30) unless the rate
+  control is constant quality. Mesa's rate control starts at 26 and the slice header says "initial QP + 0": with 30 every
+  macroblock was decoded 4 steps off (flat colours too bright, 19 dB PSNR instead of 40).
