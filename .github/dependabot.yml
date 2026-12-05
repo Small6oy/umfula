@@ -1,0 +1,27 @@
+# Weekly update pull requests for the GitHub Actions the workflows use and for each Rust crate (the helpers under
+# connectors/ are separate crates with their own Cargo.lock). Updates are grouped so a week's worth is one pull
+# request per crate, not one per dependency.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directories:
+      - /
+      - /connectors/snap
+      - /connectors/conv
+      - /connectors/matter-rs
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns: ["*"]
+    # retina does not build with newer pretty-hex; the pin in Cargo.toml says why.
+    ignore:
+      - dependency-name: pretty-hex
