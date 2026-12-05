@@ -43,19 +43,20 @@ RUN --mount=type=cache,id=umfula-cargo-registry-matter,target=/usr/local/cargo/r
     cd /matter && find src -type f -exec touch {} + \
     && cargo build --release --locked && cp target/release/umfula-matter /umfula-matter
 
-# Ubuntu 24.04 as the source of the few system libraries the programs load (libva and the Intel driver, CA
-# certificates).
+# Ubuntu 24.04 as the source of the few system libraries the programs load (libva and the Intel and AMD drivers,
+# CA certificates).
 FROM ubuntu:24.04 AS rootfs
 ARG TARGETARCH
-# libva and the full Intel driver (multiverse; the free one has no H.265 encoder) are for umfula-conv: the GPU
-# is only opened while a conversion runs. These packages are only a source of files: tools/runtime-rootfs.sh takes
-# what the programs load into /out, and the image is /out on scratch (no apt, perl or coreutils: ~80 MB less).
-# Intel makes that driver for x86-64 only, so the arm64 image has no VA-API driver and umfula-conv cannot use a GPU there.
+# libva and the GPU drivers are for umfula-conv: Intel's full driver (multiverse; the free one has no H.265 encoder)
+# and Mesa's (radeonsi, for AMD; its LLVM makes it ~200 MB). The GPU is only opened while a conversion runs.
+# These packages are only a source of files: tools/runtime-rootfs.sh takes what the programs load into /out, and
+# the image is /out on scratch (no apt, perl or coreutils: ~80 MB less).
+# Both drivers are installed for x86-64 only, so the arm64 image has no VA-API driver and umfula-conv cannot use a GPU there.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         libva2 libva-drm2 libdrm2 \
         busybox-static file \
-    && if [ "$TARGETARCH" = amd64 ]; then apt-get install -y --no-install-recommends intel-media-va-driver-non-free; fi \
+    && if [ "$TARGETARCH" = amd64 ]; then apt-get install -y --no-install-recommends intel-media-va-driver-non-free mesa-va-drivers; fi \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /umfula /out/usr/local/bin/umfula
 # Connector programs, started only for clients that use them. See connectors/README.md.
@@ -71,6 +72,8 @@ COPY --from=rootfs /out /
 # Adopted cameras are saved here; a volume mounted on it starts out writable.
 COPY --from=build --chown=65532:65532 /data /data
 VOLUME /data
+# Mesa (AMD) keeps compiled shaders here; the user has no home directory.
+ENV MESA_SHADER_CACHE_DIR=/tmp/mesa-cache
 EXPOSE 8554 8555
 USER 65532
 HEALTHCHECK --interval=60s --timeout=5s --start-period=5s --retries=3 \

@@ -60,7 +60,7 @@ Prebuilt images for x86-64 and arm64 are published to `ghcr.io/small6oy/umfula`,
 docker compose -f compose.host.yml up -d --build
 ```
 
-`compose.host.yml` also passes the Intel GPU (`/dev/dri/renderD128`) through for video conversion. Set `group_add` to your host's render group: `getent group render` prints its number (the file says `992`). If the host has no Intel GPU (this includes most arm64 boards, where the image has no GPU driver), remove the `devices` and `group_add` lines. Everything still works except video conversion (see [GPU conversion](#gpu-conversion)). The file also mounts the host's CA bundle, which only matters if you point `[motion] frigate` at an https address signed by your own CA. Remove that mount and the `SSL_CERT_FILE` line if you don't.
+`compose.host.yml` also passes the Intel or AMD GPU (`/dev/dri/renderD128`) through for video conversion. Set `group_add` to your host's render group: `getent group render` prints its number (the file says `992`). If the host has neither (this includes most arm64 boards, where the image has no GPU driver), remove the `devices` and `group_add` lines. Everything still works except video conversion (see [GPU conversion](#gpu-conversion)). The file also mounts the host's CA bundle, which only matters if you point `[motion] frigate` at an https address signed by your own CA. Remove that mount and the `SSL_CERT_FILE` line if you don't.
 
 **With Docker's normal bridged network.** Use this when you only need RTSP, the page, HLS and snapshots:
 
@@ -102,7 +102,7 @@ cargo build --release --locked                       # umfula
 
 HomeKit, WebRTC, HLS and ONVIF are built into `umfula`, so they need no helper.
 
-`umfula-conv` links libva. On Debian/Ubuntu, install `libva-dev` to build it, and `libva2 libva-drm2` plus a VA-API driver to run it (`intel-media-va-driver-non-free` for Intel; the free `intel-media-va-driver` has no H.265 encoder).
+`umfula-conv` links libva. On Debian/Ubuntu, install `libva-dev` to build it, and `libva2 libva-drm2` plus a VA-API driver to run it (`intel-media-va-driver-non-free` for Intel, the free `intel-media-va-driver` has no H.265 encoder; `mesa-va-drivers` for AMD).
 
 ### Install
 
@@ -208,7 +208,7 @@ mDNS picks the host's real interfaces and skips virtual ones (Docker bridges, ve
 
 ## GPU conversion
 
-umfula only converts when a client asks for something the camera doesn't send, and only while that client watches. It uses VA-API on an Intel GPU (`/dev/dri/renderD128`; set `UMFULA_VAAPI_DEVICE` for another device). Without a GPU, video conversion fails with "no VA-API hardware encoder", while sound conversion (pure Rust) still works. Most setups never need video conversion if the cameras send H.264.
+umfula only converts when a client asks for something the camera doesn't send, and only while that client watches. It uses VA-API on an Intel or AMD GPU (`/dev/dri/renderD128`; for another device, for example `renderD129` when a host has an integrated and a discrete GPU, set `UMFULA_GPU=/dev/dri/renderD129` for `compose.host.yml` (in your shell or a `.env` file next to it: it maps that node in and passes it to umfula), or `UMFULA_VAAPI_DEVICE=/dev/dri/renderD129` for the plain binary, in the systemd unit's `Environment=`, or in your own container setup). AMD needs the `amdgpu` kernel driver (not the old `radeon`) and its firmware on the host; `vainfo --display drm --device /dev/dri/renderD128` should list H.264 and HEVC with `VAEntrypointEncSlice`. The image has both drivers (x86-64 only). H.265 conversion was already verified on Intel; H.265 and H.264 conversion on AMD (Radeon 780M, Mesa 25) were verified for this change, and the H.264 header path and the scaler and QP fixes it needed have not been run on Intel. On AMD, the H.264 encoder cannot go below a floor set by its highest quantiser: about 0.85 Mbit/s for simple pictures and 1.4 Mbit/s for very busy ones at 1280x720, 30 fps, however low the bitrate asked for (FFmpeg's `h264_vaapi` gives the same on this driver). H.265 meets low targets; so choose H.265, or a smaller picture (`720p`, `360p` in the stream's format), where such bitrates are wanted. Without a GPU, video conversion fails with "no VA-API hardware encoder", while sound conversion (pure Rust) still works. Most setups never need video conversion if the cameras send H.264.
 
 ## Back up
 

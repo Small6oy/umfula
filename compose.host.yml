@@ -10,10 +10,13 @@ services:
     container_name: umfula
     restart: unless-stopped
     network_mode: host
-    # GPU for conversion (umfula-conv, VA-API). Only opened while a conversion runs.
+    # GPU for conversion (umfula-conv, VA-API): Intel or AMD. Only opened while a conversion runs.
     # 992 = the host render group (getent group render).
+    # With more than one GPU, renderD128 may not be the one you want: set UMFULA_GPU (in your shell, or in a .env
+    # file next to this one) to its node, e.g. UMFULA_GPU=/dev/dri/renderD129. It is mapped in under the same path
+    # and handed to umfula as UMFULA_VAAPI_DEVICE (the environment line below).
     devices:
-      - /dev/dri/renderD128:/dev/dri/renderD128
+      - ${UMFULA_GPU:-/dev/dri/renderD128}:${UMFULA_GPU:-/dev/dri/renderD128}
     group_add:
       - "992"
     volumes:
@@ -23,6 +26,7 @@ services:
       - /etc/ssl/certs/ca-certificates.crt:/etc/ssl/host-ca-certificates.crt:ro
     environment:
       UMFULA_LOG: info
+      UMFULA_VAAPI_DEVICE: ${UMFULA_GPU:-/dev/dri/renderD128}
       SSL_CERT_FILE: /etc/ssl/host-ca-certificates.crt
 
 volumes:
