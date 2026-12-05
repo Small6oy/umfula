@@ -62,7 +62,7 @@ docker compose -f compose.host.yml up -d --build
 
 `compose.host.yml` also passes the Intel or AMD GPU (`/dev/dri/renderD128`) through for video conversion. Set `group_add` to your host's render group: `getent group render` prints its number (the file says `992`). If the host has neither (this includes most arm64 boards, where the image has no GPU driver), remove the `devices` and `group_add` lines. Everything still works except video conversion (see [GPU conversion](#gpu-conversion)). The file also mounts the host's CA bundle, which only matters if you point `[motion] frigate` at an https address signed by your own CA. Remove that mount and the `SSL_CERT_FILE` line if you don't.
 
-**With Docker's normal bridged network.** Use this when you only need RTSP, the page, HLS and snapshots:
+**With Docker's normal bridged network.** Use this when you only need RTSP, the page, HLS and snapshots. `compose.yml` has no GPU, so video conversion is off: HLS in its default H.265 needs the GPU for an H.264 camera; `/hls/<stream>@h264` passes the camera's video through and works without one. To convert, uncomment the `devices`, `group_add` and `UMFULA_VAAPI_DEVICE` lines in `compose.yml`, as in `compose.host.yml`:
 
 ```sh
 docker compose up -d --build

@@ -12,11 +12,19 @@ services:
     ports:
       - "${UMFULA_RTSP_PORT:-8554}:8554"   # RTSP
       - "${UMFULA_HTTP_PORT:-8555}:8555"   # status page + JSON API
+    # No GPU here, so no video conversion (HLS in its default H.265 from an H.264 camera fails; /hls/<stream>@h264 passes the video through).
+    # To convert on an Intel or AMD GPU, uncomment these, as in compose.host.yml (992 = the host render group,
+    # getent group render; UMFULA_GPU picks another node than renderD128), and the UMFULA_VAAPI_DEVICE line below.
+    # devices:
+    #   - ${UMFULA_GPU:-/dev/dri/renderD128}:${UMFULA_GPU:-/dev/dri/renderD128}
+    # group_add:
+    #   - "992"
     volumes:
       - ./umfula.toml:/config/umfula.toml:ro
       - umfula-data:/data
     environment:
       UMFULA_LOG: info
+      # UMFULA_VAAPI_DEVICE: ${UMFULA_GPU:-/dev/dri/renderD128}
 
 volumes:
   umfula-data:
