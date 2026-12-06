@@ -4,6 +4,7 @@
 mod backoff;
 mod clients;
 mod config;
+mod connectors;
 mod convert;
 mod converter;
 mod discovery;

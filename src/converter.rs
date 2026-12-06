@@ -40,10 +40,7 @@ const HELPER: &str = "umfula-conv";
 pub const SUBSCRIBER: &str = "umfula conversion";
 
 pub fn helper_path() -> PathBuf {
-    std::env::var_os("UMFULA_CONNECTORS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/usr/local/libexec/umfula/bin"))
-        .join(HELPER)
+    crate::connectors::path(HELPER)
 }
 
 /// True when this build has the converter.

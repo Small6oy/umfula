@@ -58,7 +58,8 @@ use rs_matter::dm::clusters::groups::{self, ClusterHandler as _};
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_DET};
 use rs_matter::dm::devices::DEV_TYPE_CAMERA;
 use rs_matter::dm::endpoints;
-use rs_matter::dm::networks::unix::UnixNetifs;
+// UnixNetifs on Linux/macOS, the if-addrs fallback on Windows.
+use rs_matter::dm::networks::SysNetifs;
 use rs_matter::dm::{DataModel, Dataver, Endpoint, Node};
 use rs_matter::error::Error;
 use rs_matter::im::{InteractionModel, InteractionModelState};
@@ -1320,7 +1321,7 @@ fn data_model<'a>(
     (
         NODE,
         endpoints::EthSysHandlerBuilder::new()
-            .netif_diag(&UnixNetifs)
+            .netif_diag(&SysNetifs)
             .build(matter, rand)
             .chain(
                 |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,

@@ -27,7 +27,9 @@ Supported codecs, all passed through without re-encoding:
 
 ## Run with Docker
 
-Step-by-step setup (Docker, a plain binary with systemd, macOS, ports, back-up, troubleshooting): **[docs/setup.md](docs/setup.md)**.
+Step-by-step setup (Docker, a plain binary with systemd, macOS, Windows, ports, back-up, troubleshooting): **[docs/setup.md](docs/setup.md)**.
+
+No Docker? Every [release](https://github.com/Small6oy/umfula/releases) also has ready-to-run archives for Linux (x86-64, ARM64), macOS (Apple silicon, Intel) and Windows: see [Download](docs/setup.md#download).
 
 ```sh
 git clone https://github.com/Small6oy/umfula && cd umfula

@@ -505,6 +505,7 @@ impl ZoneActivity {
 /// Reads the SDK certification tests' app pipe (`--app-pipe <fifo>`, JSON lines) and passes on
 /// `{"Name": "ZoneTriggered", "ZoneId": n}` as motion in zone n. Only when the option is given
 /// (umfula never gives it).
+#[cfg(unix)]
 pub fn read_app_pipe(path: PathBuf, on_zone: impl Fn(u16) + Send + 'static) {
     std::thread::spawn(move || {
         loop {
@@ -527,6 +528,10 @@ pub fn read_app_pipe(path: PathBuf, on_zone: impl Fn(u16) + Send + 'static) {
         }
     });
 }
+
+/// No FIFOs on Windows: the SDK tests run on Linux.
+#[cfg(not(unix))]
+pub fn read_app_pipe(_path: PathBuf, _on_zone: impl Fn(u16) + Send + 'static) {}
 
 #[cfg(test)]
 mod tests {

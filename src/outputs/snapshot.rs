@@ -187,9 +187,9 @@ async fn decode(helper: &PathBuf, codec: Codec, input: &[u8], width: u32, qualit
     Ok(Bytes::from(jpeg))
 }
 
-/// `UMFULA_SNAP`, else next to the other connectors in the image.
+/// `UMFULA_SNAP`, else where the other helpers are (`connectors.rs`).
 fn helper_path() -> PathBuf {
     std::env::var_os("UMFULA_SNAP")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/usr/local/libexec/umfula/bin/umfula-snap"))
+        .unwrap_or_else(|| crate::connectors::path("umfula-snap"))
 }

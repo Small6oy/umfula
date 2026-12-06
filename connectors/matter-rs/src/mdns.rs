@@ -119,7 +119,10 @@ async fn run_builtin_mdns<C: Crypto>(matter: &Matter<'_>, crypto: C) -> Result<(
     fn initialize_network() -> Result<(Ipv4Addr, Vec<Ipv6Addr>, u32), Error> {
         use rs_matter::error::ErrorCode;
 
-        let all = if_addrs::get_if_addrs().map_err(|_| ErrorCode::StdIoError)?;
+        let all = if_addrs::get_if_addrs().map_err(|e| {
+            error!("mDNS: listing network interfaces: {e}");
+            ErrorCode::StdIoError
+        })?;
         debug!("Available network interfaces: {:?}", all);
 
         // A quick and dirty way to pick the interface we want: find one that
@@ -243,18 +246,25 @@ async fn run_builtin_mdns<C: Crypto>(matter: &Matter<'_>, crypto: C) -> Result<(
     // NOTE:
     // When using a custom UDP stack (e.g. for `no_std` environments), replace with a UDP socket bind + multicast join for your custom UDP stack
     // The returned socket should be splittable into two halves, where each half implements `UdpSend` and `UdpReceive` respectively
-    let mut socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_reuse_address(true)?;
-    socket.set_only_v6(false)?;
-    socket.bind(&MDNS_SOCKET_DEFAULT_BIND_ADDR.into())?;
+    // umfula: each step logs its OS error (rs-matter's Error keeps only "StdIoError").
+    let step = |what: &'static str| move |e: std::io::Error| {
+        error!("mDNS: {what}: {e}");
+        e
+    };
+    let mut socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).map_err(step("UDP socket"))?;
+    socket.set_reuse_address(true).map_err(step("SO_REUSEADDR"))?;
+    socket.set_only_v6(false).map_err(step("dual-stack socket"))?;
+    socket.bind(&MDNS_SOCKET_DEFAULT_BIND_ADDR.into()).map_err(step("binding port 5353"))?;
     let socket = async_io::Async::<UdpSocket>::new_nonblocking(socket.into())?;
 
     socket
         .get_ref()
-        .join_multicast_v6(&MDNS_IPV6_BROADCAST_ADDR, interface)?;
+        .join_multicast_v6(&MDNS_IPV6_BROADCAST_ADDR, interface)
+        .map_err(step("joining the IPv6 mDNS group"))?;
     socket
         .get_ref()
-        .join_multicast_v4(&MDNS_IPV4_BROADCAST_ADDR, &ipv4_addr)?;
+        .join_multicast_v4(&MDNS_IPV4_BROADCAST_ADDR, &ipv4_addr)
+        .map_err(step("joining the IPv4 mDNS group"))?;
 
     BuiltinMdns::new()
         .run(

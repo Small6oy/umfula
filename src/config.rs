@@ -226,7 +226,9 @@ impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        Self::parse(&text).with_context(|| format!("in config {}", path.display()))
+        let mut cfg = Self::parse(&text).with_context(|| format!("in config {}", path.display()))?;
+        cfg.data_dir = cfg.data_dir.map(|d| absolute_data_dir(path, d)).transpose()?;
+        Ok(cfg)
     }
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
@@ -249,6 +251,16 @@ impl Config {
         }
         Ok(cfg)
     }
+}
+
+/// A relative `data_dir` (`data_dir = "data"`, as in the release archives) is relative to the config file's folder,
+/// made absolute here: helper programs run in their client's own folder, and a service may start umfula elsewhere.
+fn absolute_data_dir(config: &Path, dir: std::path::PathBuf) -> anyhow::Result<std::path::PathBuf> {
+    if dir.is_absolute() {
+        return Ok(dir);
+    }
+    let base = config.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::path::absolute(base.join(&dir)).with_context(|| format!("data_dir {}", dir.display()))
 }
 
 #[cfg(test)]
@@ -287,5 +299,14 @@ mod tests {
         let s = serde_json::to_string(&c).unwrap();
         assert!(s.contains("\"request_key_frames\":false"));
         assert!(!serde_json::from_str::<StreamConfig>(&s).unwrap().request_key_frames);
+    }
+
+    #[test]
+    fn relative_data_dir_is_beside_the_config() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(absolute_data_dir(Path::new("umfula.toml"), "data".into()).unwrap(), cwd.join("data"));
+        assert_eq!(absolute_data_dir(Path::new("conf/umfula.toml"), "data".into()).unwrap(), cwd.join("conf").join("data"));
+        let abs = cwd.join("elsewhere");
+        assert_eq!(absolute_data_dir(Path::new("conf/umfula.toml"), abs.clone()).unwrap(), abs);
     }
 }
