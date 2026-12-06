@@ -2996,7 +2996,6 @@ dependencies = [
  "socket2",
  "static_cell",
  "str0m",
- "time",
  "tracing-subscriber",
  "umfula-cmaf",
  "x509-parser",
