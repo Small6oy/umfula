@@ -22,6 +22,10 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
-    # retina does not build with newer pretty-hex; the pin in Cargo.toml says why.
+    # Patch releases only: minor and major ones (for 0.x crates a minor bump is a breaking one) change APIs that
+    # HomeKit pairing, Matter and WebRTC depend on, so they are taken by hand and tested on real devices.
     ignore:
+      # retina does not build with newer pretty-hex; the pin in Cargo.toml says why.
       - dependency-name: pretty-hex
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
