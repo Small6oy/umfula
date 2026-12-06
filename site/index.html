@@ -1,0 +1,936 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- /WRAP -->
+<title>umfula</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<meta name="description" content="umfula is a small RTSP restreamer written in Rust. It connects to each camera once and serves it to RTSP, WebRTC, HLS, ONVIF, HomeKit and Matter clients.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Crect width='256' height='256' rx='56' fill='%230d3b4f'/%3E%3Cg fill='none' stroke='%237fe3d4' stroke-linecap='round'%3E%3Cpath d='M34 128 C62 128 66 108 92 108 S118 128 132 128' stroke-width='22'/%3E%3Cpath d='M132 128 C162 128 168 70 222 66' stroke-width='13'/%3E%3Cpath d='M132 128 H222' stroke-width='13'/%3E%3Cpath d='M132 128 C162 128 168 186 222 190' stroke-width='13'/%3E%3C/g%3E%3Ccircle cx='34' cy='128' r='15' fill='%23f4c95d'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@500;700;800&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: a river read left to right. Cameras on the left, umfula in the middle, clients on the right,
+   the same map the status page draws. Dark water first; a pale-water light theme mirrors it. */
+:root {
+  --night: #071c26;      /* page ground (dark) */
+  --deep: #0d3b4f;       /* logo tile, raised bands */
+  --surface: #0b2a38;    /* cards */
+  --line: rgba(127, 227, 212, 0.16);
+  --fg: #e4f3f2;
+  --muted: #93b4b9;
+  --foam: #7fe3d4;       /* water, start */
+  --sky: #3fa9f5;        /* water, end */
+  --sun: #f4c95d;        /* the source dot */
+  --ember: #ff9f5a;      /* converted links, "out" on the status page */
+  --code-bg: #04141b;
+  --code-fg: #d7eeec;
+  --btn-fg: #071c26;
+  --shadow: 0 30px 60px -30px rgba(0, 0, 0, 0.6);
+  --f-display: "Schibsted Grotesk", "Helvetica Neue", Arial, sans-serif;
+  --f-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --wrap: 1140px;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --night: #eef6f5; --deep: #0d3b4f; --surface: #ffffff; --line: rgba(13, 59, 79, 0.14);
+    --fg: #0a2533; --muted: #4c6b74; --foam: #138f7f; --sky: #1677c9; --sun: #c98f0a; --ember: #d4600f;
+    --code-bg: #0a2533; --code-fg: #d7eeec; --btn-fg: #ffffff; --shadow: 0 30px 60px -34px rgba(10, 37, 51, 0.35);
+    color-scheme: light;
+  }
+}
+:root[data-theme="light"] {
+  --night: #eef6f5; --deep: #0d3b4f; --surface: #ffffff; --line: rgba(13, 59, 79, 0.14);
+  --fg: #0a2533; --muted: #4c6b74; --foam: #138f7f; --sky: #1677c9; --sun: #c98f0a; --ember: #d4600f;
+  --code-bg: #0a2533; --code-fg: #d7eeec; --btn-fg: #ffffff; --shadow: 0 30px 60px -34px rgba(10, 37, 51, 0.35);
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0; background: var(--night); color: var(--fg);
+  font: 400 17px/1.6 var(--f-body);
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--foam); text-underline-offset: 3px; }
+a:hover { color: var(--sky); }
+:focus-visible { outline: 2px solid var(--sun); outline-offset: 3px; border-radius: 6px; }
+code, kbd, pre { font-family: var(--f-mono); }
+p code, li code, dd code, td code {
+  font-size: 0.86em; padding: 0.1em 0.38em; border-radius: 5px;
+  background: color-mix(in srgb, var(--foam) 12%, transparent); color: var(--fg);
+}
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; margin: 0; letter-spacing: -0.02em; }
+h2 { font-size: clamp(30px, 4.4vw, 48px); line-height: 1.04; font-weight: 800; }
+h3 { font-size: 20px; line-height: 1.2; font-weight: 700; }
+p { margin: 0; }
+
+.wrap {
+  max-width: var(--wrap); margin: 0 auto;
+  padding-left: max(20px, env(safe-area-inset-left, 0px));
+  padding-right: max(20px, env(safe-area-inset-right, 0px));
+}
+section { padding-block: clamp(64px, 9vw, 112px); }
+.eyebrow {
+  font: 500 12.5px/1 var(--f-mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--foam);
+  display: inline-flex; align-items: center; gap: 10px;
+}
+.eyebrow::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--sun); }
+.lede { color: var(--muted); font-size: 18.5px; max-width: 62ch; }
+.section-head { display: grid; gap: 16px; margin-bottom: clamp(36px, 5vw, 56px); max-width: 760px; }
+
+/* ---------- nav ---------- */
+body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--night); }
+.nav {
+  position: sticky; top: env(safe-area-inset-top, 0px); z-index: 9;
+  background: color-mix(in srgb, var(--night) 82%, transparent);
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--line);
+}
+.nav .wrap { display: flex; align-items: center; gap: 28px; height: 64px; }
+.brand { display: flex; align-items: center; gap: 10px; color: var(--fg); text-decoration: none; font: 800 21px/1 var(--f-display); letter-spacing: -0.02em; }
+.brand svg { width: 32px; height: 32px; }
+.nav-links { display: flex; gap: 22px; margin-left: auto; }
+.nav-links a { color: var(--muted); text-decoration: none; font-size: 15px; font-weight: 500; }
+.nav-links a:hover { color: var(--fg); }
+.pill {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  height: 48px; padding: 0 22px; border-radius: 999px; font: 600 16px/1 var(--f-body);
+  text-decoration: none; border: 1px solid transparent; cursor: pointer;
+  transition: transform .2s var(--ease), background .2s, border-color .2s;
+}
+.pill:hover { transform: translateY(-1px); }
+.pill.solid { background: linear-gradient(100deg, var(--foam), var(--sky)); color: var(--btn-fg); }
+.pill.solid:hover { color: var(--btn-fg); }
+.pill.ghost { border-color: var(--line); color: var(--fg); background: color-mix(in srgb, var(--surface) 60%, transparent); }
+.pill.ghost:hover { border-color: var(--foam); color: var(--fg); }
+.pill.small { height: 38px; padding: 0 16px; font-size: 14.5px; }
+.pill svg { width: 18px; height: 18px; }
+@media (max-width: 900px) { .nav-links { display: none; } .nav .pill { margin-left: auto; } }
+
+/* ---------- hero ---------- */
+.hero { padding-block: clamp(48px, 7vw, 88px) 0; position: relative; overflow: hidden; }
+.hero-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; justify-items: start; }
+.hero h1 { font-size: clamp(44px, 7.6vw, 92px); line-height: 0.95; font-weight: 800; letter-spacing: -0.035em; }
+.hero h1 .flow {
+  background: linear-gradient(95deg, var(--foam) 10%, var(--sky) 90%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.hero .lede { font-size: clamp(17px, 2vw, 20.5px); max-width: 58ch; }
+.word { font-style: italic; color: var(--fg); }
+.cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 6px; }
+.meta { font: 400 13.5px/1.5 var(--f-mono); color: var(--muted); }
+.meta b { color: var(--fg); font-weight: 500; }
+
+.map-frame {
+  margin: clamp(40px, 6vw, 64px) 0 0; position: relative;
+  border: 1px solid var(--line); border-radius: 22px 22px 0 0; border-bottom: 0;
+  background:
+    radial-gradient(120% 90% at 50% 0%, color-mix(in srgb, var(--deep) 70%, transparent), transparent 70%),
+    var(--surface);
+  box-shadow: var(--shadow);
+}
+.map-bar { display: flex; align-items: center; gap: 14px; padding: 14px 18px; border-bottom: 1px solid var(--line); font: 400 13px/1 var(--f-mono); color: var(--muted); flex-wrap: wrap; }
+.map-bar .dots { display: flex; gap: 6px; }
+.map-bar .dots i { width: 10px; height: 10px; border-radius: 50%; background: var(--line); display: block; }
+.map-bar .url { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.legend { display: flex; gap: 16px; }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.legend i { width: 18px; height: 3px; border-radius: 2px; display: block; }
+#river { display: block; width: 100%; height: clamp(300px, 40vw, 430px); }
+.map-note { position: absolute; right: 16px; bottom: 12px; font: 400 12px/1 var(--f-mono); color: var(--muted); }
+
+/* ---------- facts ---------- */
+.facts { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding-block: 0; }
+.facts .wrap { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.fact { padding: 28px 24px 30px 0; display: grid; gap: 6px; align-content: start; }
+.fact + .fact { padding-left: 24px; border-left: 1px solid var(--line); }
+.fact b { font: 700 17px/1.25 var(--f-display); }
+.fact span { color: var(--muted); font-size: 15px; line-height: 1.5; }
+@media (max-width: 900px) {
+  .facts .wrap { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fact:nth-child(3) { padding-left: 0; border-left: 0; }
+  .fact:nth-child(n+3) { border-top: 1px solid var(--line); }
+}
+@media (max-width: 520px) {
+  .facts .wrap { grid-template-columns: minmax(0, 1fr); }
+  .fact, .fact + .fact { padding-left: 0; border-left: 0; }
+  .fact + .fact { border-top: 1px solid var(--line); }
+}
+
+/* ---------- marquee ---------- */
+.marquee { overflow: hidden; background: var(--deep); color: #e4f3f2; padding-block: 18px; }
+.marquee-track { display: flex; width: max-content; animation: drift 70s linear infinite; }
+.marquee-track span { font: 600 18px/1 var(--f-display); white-space: nowrap; padding: 0 22px; display: inline-flex; align-items: center; gap: 44px; }
+.marquee-track span::after { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #f4c95d; display: inline-block; }
+@keyframes drift { to { transform: translateX(-50%); } }
+
+/* ---------- how it works ---------- */
+.pipe { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0; position: relative; margin-bottom: 56px; }
+.stage { position: relative; padding: 22px 18px 20px; display: grid; gap: 8px; align-content: start; }
+.stage .k { font: 500 12px/1 var(--f-mono); color: var(--muted); letter-spacing: 0.06em; }
+.stage b { font: 700 18px/1.2 var(--f-display); }
+.stage p { color: var(--muted); font-size: 14.5px; line-height: 1.5; }
+.stage::before {
+  content: ""; position: absolute; left: 18px; right: 18px; top: 0; height: 4px; border-radius: 2px;
+  background: linear-gradient(90deg, var(--foam), var(--sky));
+}
+.stage.cam::before { background: var(--sun); }
+.stage.out::before { background: linear-gradient(90deg, var(--sky), var(--ember)); }
+.stage.hub { background: color-mix(in srgb, var(--deep) 45%, transparent); border-radius: 16px; }
+.stage.hub b { color: var(--foam); }
+@media (max-width: 860px) {
+  .pipe { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .stage { padding-left: 30px; }
+  .stage::before { left: 10px; right: auto; top: 22px; bottom: 20px; width: 4px; height: auto; }
+}
+.rules { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 44px 56px; }
+.rule { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 4px 16px; }
+.rule svg { width: 44px; height: 44px; grid-row: span 2; }
+.rule h3 { align-self: center; }
+.rule p { color: var(--muted); grid-column: 2; }
+@media (max-width: 760px) { .rules { grid-template-columns: minmax(0, 1fr); gap: 32px; } }
+
+/* ---------- outputs ---------- */
+.band { background: var(--surface); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.out-split { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); gap: 40px; }
+@media (max-width: 900px) { .out-split { grid-template-columns: minmax(0, 1fr); } }
+.out-col h3 { margin-bottom: 6px; }
+.out-col > p { color: var(--muted); margin-bottom: 20px; font-size: 15.5px; }
+.links-table { width: 100%; border-collapse: collapse; font-size: 15px; }
+.links-table th { text-align: left; font: 600 15px/1.3 var(--f-body); padding: 13px 12px 13px 0; white-space: nowrap; vertical-align: top; }
+.links-table td { padding: 13px 0; border-top: 1px solid var(--line); vertical-align: top; }
+.links-table th { border-top: 1px solid var(--line); }
+.links-table tr:first-child td, .links-table tr:first-child th { border-top: 0; }
+.links-table td code { white-space: nowrap; }
+.table-scroll { overflow-x: auto; }
+.cams { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+@media (max-width: 1100px) { .cams { grid-template-columns: minmax(0, 1fr); } }
+.cam-card {
+  border: 1px solid var(--line); border-radius: 18px; padding: 20px; display: grid; gap: 10px; align-content: start;
+  background: var(--night);
+}
+.cam-card .tag { font: 500 12px/1 var(--f-mono); color: var(--ember); letter-spacing: 0.06em; text-transform: uppercase; }
+.cam-card p { color: var(--muted); font-size: 15px; line-height: 1.55; }
+.cam-card ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; font-size: 14.5px; }
+.cam-card li { display: flex; gap: 8px; }
+.cam-card li::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--foam); margin-top: 0.62em; }
+
+/* ---------- feature rows ---------- */
+.rows { display: grid; gap: clamp(64px, 8vw, 100px); }
+.row { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); gap: clamp(28px, 5vw, 64px); align-items: center; }
+.row.flip > :first-child { order: 2; }
+@media (max-width: 860px) { .row, .row.flip { grid-template-columns: minmax(0, 1fr); } .row.flip > :first-child { order: 0; } }
+.row-copy { display: grid; gap: 14px; }
+.row-copy h2 { font-size: clamp(28px, 3.6vw, 40px); }
+.row-copy p { color: var(--muted); }
+.panel {
+  border: 1px solid var(--line); border-radius: 20px; background: var(--surface); box-shadow: var(--shadow);
+  padding: 22px; display: grid; gap: 14px; min-width: 0;
+}
+.panel-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; font: 700 16px/1.2 var(--f-display); flex-wrap: wrap; }
+.badge { font: 500 12px/1 var(--f-mono); padding: 6px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+.badge.live { color: var(--foam); border-color: color-mix(in srgb, var(--foam) 40%, transparent); }
+.badge.warn { color: var(--sun); border-color: color-mix(in srgb, var(--sun) 40%, transparent); }
+.badge.conv { color: var(--ember); border-color: color-mix(in srgb, var(--ember) 40%, transparent); }
+.kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 18px; font-size: 14.5px; margin: 0; }
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; font-family: var(--f-mono); font-size: 13.5px; overflow-wrap: anywhere; }
+.frames { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; }
+.frames i { height: 34px; border-radius: 4px; background: color-mix(in srgb, var(--foam) 22%, transparent); display: block; }
+.frames i.key { background: var(--sun); }
+.frames i.same { background: var(--foam); }
+.frames-label { display: flex; justify-content: space-between; font: 400 12.5px/1.3 var(--f-mono); color: var(--muted); gap: 12px; }
+.choice { display: flex; flex-wrap: wrap; gap: 8px; }
+.choice span { border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; font-size: 14px; }
+.choice span.on { border-color: var(--foam); color: var(--foam); }
+.conv-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; gap: 10px 14px; align-items: center; font-size: 14.5px; }
+.conv-grid .arrow { height: 3px; border-radius: 2px; background: linear-gradient(90deg, var(--foam), var(--sky)); }
+.conv-grid .arrow.c { background: linear-gradient(90deg, var(--sky), var(--ember)); }
+.conv-grid code { font-size: 13px; }
+
+/* ---------- rest grid ---------- */
+.rest { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 36px 40px; }
+@media (max-width: 900px) { .rest { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .rest { grid-template-columns: minmax(0, 1fr); } }
+.tile { display: grid; gap: 8px; align-content: start; }
+.tile .ico {
+  width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center;
+  background: color-mix(in srgb, var(--foam) 12%, transparent); color: var(--foam);
+}
+.tile .ico svg { width: 22px; height: 22px; }
+.tile b { font: 700 17px/1.25 var(--f-display); margin-top: 6px; }
+.tile p { color: var(--muted); font-size: 15px; line-height: 1.55; }
+
+/* ---------- numbers ---------- */
+.nums { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+@media (max-width: 900px) { .nums { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 460px) { .nums { grid-template-columns: minmax(0, 1fr); } }
+.num { border: 1px solid var(--line); border-radius: 18px; padding: 22px; display: grid; gap: 8px; align-content: start; background: var(--surface); }
+.num strong { font: 800 clamp(34px, 4vw, 46px)/1 var(--f-display); letter-spacing: -0.03em; font-variant-numeric: tabular-nums; color: var(--fg); }
+.num strong small { font-size: 0.5em; font-weight: 700; color: var(--muted); margin-left: 4px; }
+.num span { color: var(--muted); font-size: 14.5px; line-height: 1.5; }
+.footnote { color: var(--muted); font-size: 13.5px; margin-top: 18px; }
+
+/* ---------- install ---------- */
+.install { display: grid; grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr); gap: clamp(28px, 5vw, 64px); align-items: start; }
+@media (max-width: 900px) { .install { grid-template-columns: minmax(0, 1fr); } }
+.install-copy { display: grid; gap: 16px; }
+.install-copy p { color: var(--muted); }
+.tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
+.tab {
+  font: 600 14.5px/1 var(--f-body); color: var(--muted); background: transparent; border: 1px solid var(--line);
+  border-radius: 999px; padding: 10px 16px; cursor: pointer;
+}
+.tab[aria-selected="true"] { color: var(--btn-fg); background: var(--foam); border-color: var(--foam); }
+.term { background: var(--code-bg); color: var(--code-fg); border-radius: 18px; overflow: hidden; box-shadow: var(--shadow); }
+.term-bar { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid rgba(127,227,212,0.12); font: 400 12.5px/1 var(--f-mono); color: #93b4b9; }
+.term-bar .dots { display: flex; gap: 6px; }
+.term-bar .dots i { width: 10px; height: 10px; border-radius: 50%; background: rgba(127,227,212,0.18); display: block; }
+.term-bar .copy { margin-left: auto; font: 500 12.5px/1 var(--f-mono); color: #7fe3d4; background: transparent; border: 1px solid rgba(127,227,212,0.3); border-radius: 8px; padding: 7px 10px; cursor: pointer; }
+.term pre { margin: 0; padding: 18px 20px 22px; overflow-x: auto; font-size: 14px; line-height: 1.7; }
+.term .c { color: #6f9196; }
+.term .ok { color: #7fe3d4; }
+.downloads { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; margin-top: 14px; }
+.dl {
+  display: grid; gap: 2px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px;
+  text-decoration: none; color: var(--fg); background: var(--surface); transition: border-color .2s;
+}
+.dl:hover { border-color: var(--foam); color: var(--fg); }
+.dl b { font: 600 15px/1.3 var(--f-body); }
+.dl span { font: 400 12.5px/1.4 var(--f-mono); color: var(--muted); }
+
+/* ---------- faq ---------- */
+.faq { display: grid; grid-template-columns: minmax(0, 0.75fr) minmax(0, 1.25fr); gap: clamp(28px, 5vw, 64px); }
+@media (max-width: 900px) { .faq { grid-template-columns: minmax(0, 1fr); } }
+.faq-intro { display: grid; gap: 14px; align-content: start; position: sticky; top: 96px; }
+@media (max-width: 900px) { .faq-intro { position: static; } }
+.faq-intro p { color: var(--muted); }
+.faq dl { margin: 0; display: grid; }
+.faq dt { font: 700 18px/1.3 var(--f-display); padding-top: 22px; border-top: 1px solid var(--line); }
+.faq dt:first-child { border-top: 0; padding-top: 0; }
+.faq dd { margin: 8px 0 22px; color: var(--muted); }
+
+/* ---------- closing ---------- */
+.closing { background: var(--deep); color: #e4f3f2; text-align: left; }
+.closing .wrap { display: grid; gap: 22px; justify-items: start; }
+.closing h2 { font-size: clamp(36px, 6vw, 68px); color: #e4f3f2; }
+.closing h2 em { font-style: normal; color: #7fe3d4; }
+.closing p { color: #a9c8cc; max-width: 56ch; font-size: 18px; }
+.closing .pill.ghost { color: #e4f3f2; border-color: rgba(127,227,212,0.3); background: transparent; }
+.closing .pill.solid { background: linear-gradient(100deg, #7fe3d4, #3fa9f5); color: #071c26; }
+.closing .meta { color: #a9c8cc; }
+.closing .meta b { color: #e4f3f2; }
+.closing svg.logo { width: 64px; height: 64px; }
+
+footer { border-top: 1px solid var(--line); padding-block: 28px 36px; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 14px 24px; align-items: center; justify-content: space-between; font-size: 14px; color: var(--muted); }
+footer nav { display: flex; flex-wrap: wrap; gap: 18px; }
+footer a { color: var(--muted); text-decoration: none; }
+footer a:hover { color: var(--fg); }
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .marquee-track { animation: none; }
+  .pill { transition: none; }
+}
+</style>
+<!-- WRAP -->
+</head>
+<body>
+<!-- /WRAP -->
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="#top" aria-label="umfula home">
+      <svg viewBox="0 0 256 256" aria-hidden="true"><defs><linearGradient id="lg-a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0d3b4f"/><stop offset="1" stop-color="#0a2533"/></linearGradient><linearGradient id="lw-a" gradientUnits="userSpaceOnUse" x1="34" y1="0" x2="222" y2="0"><stop offset="0" stop-color="#7fe3d4"/><stop offset="1" stop-color="#3fa9f5"/></linearGradient></defs><rect width="256" height="256" rx="56" fill="url(#lg-a)"/><g fill="none" stroke="url(#lw-a)" stroke-linecap="round" stroke-linejoin="round"><path d="M34 128 C62 128 66 108 92 108 S118 128 132 128" stroke-width="22"/><path d="M132 128 C162 128 168 70 222 66" stroke-width="13"/><path d="M132 128 C166 128 186 128 222 128" stroke-width="13"/><path d="M132 128 C162 128 168 186 222 190" stroke-width="13"/></g><circle cx="34" cy="128" r="15" fill="#f4c95d"/></svg>
+      umfula
+    </a>
+    <nav class="nav-links" aria-label="Sections">
+      <a href="#how">How it works</a>
+      <a href="#outputs">Outputs</a>
+      <a href="#features">Features</a>
+      <a href="#install">Install</a>
+      <a href="#faq">FAQ</a>
+      <a href="https://github.com/Small6oy/umfula">GitHub</a>
+    </nav>
+    <a class="pill solid small" href="#install">Get umfula</a>
+  </div>
+</header>
+
+<main id="top">
+<section class="hero" aria-labelledby="hero-title">
+  <div class="wrap">
+    <div class="hero-grid">
+      <span class="eyebrow">umfula · isiNdebele for “river”</span>
+      <h1 id="hero-title">One camera in.<br><span class="flow">Every app out.</span></h1>
+      <p class="lede">umfula is a small RTSP restreamer written in Rust. It connects to each camera <span class="word">once</span> and serves that stream to your NVR, your browser, Apple Home, Matter and ONVIF clients, so the camera only ever has one viewer.</p>
+      <div class="cta-row">
+        <a class="pill solid" href="#install">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19h14"/></svg>
+          Install umfula
+        </a>
+        <a class="pill ghost" href="https://github.com/Small6oy/umfula">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.34 1.08 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02a9.5 9.5 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2Z"/></svg>
+          View on GitHub
+        </a>
+      </div>
+      <p class="meta"><b data-version>v0.23.0</b> · MIT · Linux, macOS, Windows · Docker image for amd64 and arm64</p>
+    </div>
+
+    <figure class="map-frame" aria-label="Animated example of umfula's status map: three cameras flow into umfula, which serves six clients">
+      <div class="map-bar">
+        <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="url">http://nas.local:8555/</span>
+        <span class="legend" aria-hidden="true">
+          <span><i style="background:linear-gradient(90deg,var(--foam),var(--sky))"></i>as sent</span>
+          <span><i style="background:var(--ember)"></i>converted</span>
+        </span>
+      </div>
+      <canvas id="river" role="img" aria-label="Cameras front-door, driveway and garden each connect once to umfula. umfula serves Frigate over RTSP, Apple Home over HomeKit, Home Assistant over Matter, a browser over WebRTC, an iPhone over HLS and an NVR over ONVIF."></canvas>
+      <figcaption class="map-note">example map · line width follows bit rate</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="facts" aria-label="At a glance">
+  <div class="wrap">
+    <div class="fact"><b>One connection per camera</b><span>However many apps watch, the camera serves one stream to umfula.</span></div>
+    <div class="fact"><b>Written in Rust</b><span>One program, no runtime. C only where a video codec needs it.</span></div>
+    <div class="fact"><b>Idle means idle</b><span>Cameras, outputs and discovery run only while someone uses them.</span></div>
+    <div class="fact"><b>A restreamer, not an NVR</b><span>It records nothing. Point your NVR at it for that.</span></div>
+  </div>
+</section>
+
+<div class="marquee" aria-hidden="true">
+  <div class="marquee-track">
+    <span>RTSP</span><span>WebRTC · WHEP</span><span>Low-Latency HLS</span><span>HomeKit Secure Video</span><span>Matter 1.5 cameras</span><span>ONVIF Profile S</span><span>JPEG snapshots</span><span>H.264 · H.265</span><span>AAC · Opus · G.711</span><span>Thingino discovery</span><span>Key-frame cache</span><span>GPU conversion</span>
+    <span>RTSP</span><span>WebRTC · WHEP</span><span>Low-Latency HLS</span><span>HomeKit Secure Video</span><span>Matter 1.5 cameras</span><span>ONVIF Profile S</span><span>JPEG snapshots</span><span>H.264 · H.265</span><span>AAC · Opus · G.711</span><span>Thingino discovery</span><span>Key-frame cache</span><span>GPU conversion</span>
+  </div>
+</div>
+
+<section id="how" aria-labelledby="how-title">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">How it works</span>
+      <h2 id="how-title">Pull once. Fan out. Never let a slow client hold up the camera.</h2>
+      <p class="lede">Every stream has one source task that talks to the camera, and every viewer has a queue of its own. Frames pass through untouched unless a client asks for a format the camera does not send.</p>
+    </div>
+
+    <div class="pipe" role="list">
+      <div class="stage cam" role="listitem"><span class="k">CAMERA</span><b>RTSP source</b><p>Any H.264 or H.265 camera, with basic or digest login.</p></div>
+      <div class="stage" role="listitem"><span class="k">ONE PER STREAM</span><b>Source task</b><p>Built on retina. Reconnects with back-off; timestamps carry on across the gap.</p></div>
+      <div class="stage hub" role="listitem"><span class="k">IN MEMORY</span><b>Stream hub</b><p>Holds the frames since the last key frame, so a new viewer starts at once.</p></div>
+      <div class="stage" role="listitem"><span class="k">ONE PER VIEWER</span><b>Bounded queue</b><p>A viewer that falls behind loses frames and resumes at the next key frame.</p></div>
+      <div class="stage out" role="listitem"><span class="k">CLIENT</span><b>Six ways out</b><p>RTSP, WebRTC, HLS, ONVIF, HomeKit and Matter.</p></div>
+    </div>
+
+    <div class="rules">
+      <div class="rule">
+        <svg viewBox="0 0 44 44" fill="none" aria-hidden="true"><rect x="1" y="1" width="42" height="42" rx="12" stroke="var(--line)" stroke-width="2"/><circle cx="22" cy="22" r="9" stroke="var(--foam)" stroke-width="2.5"/><path d="M22 17v5l3 2" stroke="var(--sun)" stroke-width="2.5" stroke-linecap="round"/></svg>
+        <h3>On demand</h3>
+        <p>A camera is contacted only while someone watches, and released 15 seconds after the last viewer leaves. Keep a stream connected all the time with <code>on_demand = false</code>.</p>
+      </div>
+      <div class="rule">
+        <svg viewBox="0 0 44 44" fill="none" aria-hidden="true"><rect x="1" y="1" width="42" height="42" rx="12" stroke="var(--line)" stroke-width="2"/><path d="M11 16h22M11 22h14M11 28h8" stroke="var(--foam)" stroke-width="2.5" stroke-linecap="round"/><circle cx="31" cy="28" r="3" fill="var(--ember)"/></svg>
+        <h3>Slow clients stay their own problem</h3>
+        <p>Each viewer has a 256-frame queue. One that stops reading is dropped after a timeout. The camera and every other viewer carry on.</p>
+      </div>
+      <div class="rule">
+        <svg viewBox="0 0 44 44" fill="none" aria-hidden="true"><rect x="1" y="1" width="42" height="42" rx="12" stroke="var(--line)" stroke-width="2"/><path d="M12 24a10 10 0 0 1 17-7.2M32 20a10 10 0 0 1-17 7.2" stroke="var(--foam)" stroke-width="2.5" stroke-linecap="round"/><path d="M29 12v5h-5M15 32v-5h5" stroke="var(--sun)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <h3>Camera drops, viewers don't</h3>
+        <p>When Wi-Fi blinks, umfula reconnects to the camera with back-off while connected viewers stay connected, then picks up with continuous timestamps.</p>
+      </div>
+      <div class="rule">
+        <svg viewBox="0 0 44 44" fill="none" aria-hidden="true"><rect x="1" y="1" width="42" height="42" rx="12" stroke="var(--line)" stroke-width="2"/><rect x="10" y="14" width="5" height="16" rx="1.5" fill="var(--sun)"/><rect x="18" y="18" width="4" height="12" rx="1.5" fill="var(--foam)"/><rect x="25" y="18" width="4" height="12" rx="1.5" fill="var(--foam)"/><rect x="32" y="18" width="3" height="12" rx="1.5" fill="var(--foam)" opacity=".5"/></svg>
+        <h3>Pictures start at once</h3>
+        <p>New viewers get the frames since the camera's last key frame, then live video. When that key frame is too old, umfula asks the camera for a fresh one.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="outputs" class="band" aria-labelledby="out-title">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Outputs</span>
+      <h2 id="out-title">Every stream is already a link. Some apps want a camera.</h2>
+      <p class="lede">RTSP, WebRTC, HLS and snapshots need no set-up: every stream always has them, shared by any number of viewers. For HomeKit, Matter and ONVIF, umfula creates a camera that the app pairs with.</p>
+    </div>
+
+    <div class="out-split">
+      <div class="out-col">
+        <h3>Links every stream has</h3>
+        <p>Nothing to add. Whatever connects shows up on the map by address and program, and you can name it in place.</p>
+        <div class="table-scroll">
+          <table class="links-table">
+            <tr><th>RTSP</th><td><code>rtsp://host:8554/front-door</code></td></tr>
+            <tr><th>WebRTC</th><td><code>/play/front-door</code> page<br><code>/whep/front-door</code> for WHEP players</td></tr>
+            <tr><th>HLS</th><td><code>/hls/front-door</code> (H.265)<br><code>/hls/front-door@h264</code></td></tr>
+            <tr><th>Snapshot</th><td><code>/snapshot/front-door.jpg?width=640</code></td></tr>
+          </table>
+        </div>
+      </div>
+      <div class="cams">
+        <article class="cam-card">
+          <span class="tag">Apple Home</span>
+          <h3>HomeKit</h3>
+          <p>A camera in the Home app, paired with a setup code from the page. Runs inside umfula, in Rust.</p>
+          <ul><li>Live view with sound</li><li>HomeKit Secure Video recording</li><li>Motion and person sensors from camera or Frigate detections</li></ul>
+        </article>
+        <article class="cam-card">
+          <span class="tag">Home Assistant, SmartThings</span>
+          <h3>Matter</h3>
+          <p>A Matter 1.5 camera with a QR and manual pairing code. Live view over WebRTC with sound, and snapshots.</p>
+          <ul><li>Its own small Rust helper per camera</li><li>Video passed through as sent</li></ul>
+        </article>
+        <article class="cam-card">
+          <span class="tag">UniFi Protect, Synology, Blue Iris</span>
+          <h3>ONVIF</h3>
+          <p>A Profile S camera on its own port with its own login, found by ONVIF discovery.</p>
+          <ul><li>Device, profiles, stream and snapshot URIs</li><li>Optional sub stream as the second profile</li></ul>
+        </article>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="features" aria-labelledby="feat-title">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Features</span>
+      <h2 id="feat-title">Built for a house full of cameras and apps.</h2>
+    </div>
+
+    <div class="rows">
+      <div class="row">
+        <div class="row-copy">
+          <span class="eyebrow">Status page · port 8555</span>
+          <h2>See every stream and every viewer on one map.</h2>
+          <p>Cameras on the left, umfula in the middle, clients on the right. Lines carry moving dots while data flows and grow thicker with the bit rate. Click anything for its details: rates, a two-minute chart, dropped frames, play links and the program on the other end.</p>
+          <p>On a phone the same data shows as plain tables. Everything on the page is also in <code>GET /api/streams</code>.</p>
+        </div>
+        <div class="panel" aria-label="Example stream details panel">
+          <div class="panel-title">front-door <span class="badge live">live · 6 min 52 s</span></div>
+          <dl class="kv">
+            <dt>Coming in</dt><dd>H.265 1920×1080 · 15 fps · 1.9 Mbit/s</dd>
+            <dt>Going out</dt><dd>4 viewers · 7.4 Mbit/s</dd>
+            <dt>Frigate</dt><dd>RTSP · Lavf61.7.100 · 0 dropped</dd>
+            <dt>Apple Home</dt><dd>HomeKit · H.264 as sent</dd>
+            <dt>iPhone</dt><dd>HLS · H.265 · 1–3 s behind live</dd>
+            <dt>Browser</dt><dd>WebRTC · /play/front-door</dd>
+          </dl>
+        </div>
+      </div>
+
+      <div class="row flip">
+        <div class="row-copy">
+          <span class="eyebrow">Discovery and adopting</span>
+          <h2>Finds your cameras. Notices when you already have them.</h2>
+          <p>umfula browses mDNS for <a href="https://thingino.com">Thingino</a> cameras and sends ONVIF WS-Discovery probes. Click a camera, enter its login, pick main and sub streams, and adopt.</p>
+          <p>If that camera already reaches you through go2rtc, MediaMTX or an NVR, umfula compares the pictures side by side for about six seconds. A restreamer passes the camera's frames through unchanged, so shared frames mean the same camera. Then you choose: keep both, or replace the old route without changing any client's URL.</p>
+        </div>
+        <div class="panel" aria-label="Example same-camera check">
+          <div class="panel-title">Same camera? <span class="badge warn">match found</span></div>
+          <div class="frames" aria-hidden="true">
+            <i class="key"></i><i class="same"></i><i class="same"></i><i class="same"></i><i class="same"></i><i class="same"></i><i class="key"></i><i class="same"></i><i class="same"></i><i class="same"></i><i class="same"></i><i class="same"></i>
+          </div>
+          <div class="frames-label"><span>driveway (adopting)</span><span>rtsp://nvr:8554/drive</span></div>
+          <div class="frames" aria-hidden="true">
+            <i class="key"></i><i class="same"></i><i class="same"></i><i class="same"></i><i class="same"></i><i class="same"></i><i class="key"></i><i class="same"></i><i class="same"></i><i class="same"></i><i class="same"></i><i class="same"></i>
+          </div>
+          <p style="color:var(--muted);font-size:14.5px">184 of 184 frames identical over 6 s.</p>
+          <div class="choice"><span class="on">Keep both</span><span>Replace</span><span>Link by hand</span></div>
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="row-copy">
+          <span class="eyebrow">Conversion</span>
+          <h2>Converts only for the client that needs it.</h2>
+          <p>By default a stream goes out exactly as it came in. When a client wants something the camera doesn't send, such as H.265 for HLS from an H.264 camera, or Opus sound for HomeKit, umfula converts once per stream and target and shares the result with every client that wants it.</p>
+          <p>Video runs on the GPU through VA-API (Intel Quick Sync, AMD). It runs only while that client is receiving.</p>
+        </div>
+        <div class="panel" aria-label="Example conversions">
+          <div class="panel-title">garden · H.264 + AAC from the camera</div>
+          <div class="conv-grid">
+            <span>RTSP</span><span class="arrow"></span><code>H.264 + AAC</code>
+            <span>HLS @h264</span><span class="arrow"></span><code>H.264 + AAC</code>
+            <span>HLS</span><span class="arrow c"></span><code>H.265 + AAC</code>
+            <span>HomeKit live</span><span class="arrow c"></span><code>H.264 + Opus</code>
+            <span>Matter</span><span class="arrow c"></span><code>H.264 + Opus</code>
+          </div>
+          <p style="color:var(--muted);font-size:14.5px">Five clients, two conversions (H.265 video, Opus sound), each shared by whoever needs it and stopped when they leave.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="rest-title">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">And the rest</span>
+      <h2 id="rest-title">The small things that make it pleasant to live with.</h2>
+    </div>
+    <div class="rest">
+      <div class="tile"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="13" rx="2"/><circle cx="12" cy="12.5" r="3.5"/><path d="M8 6l1.5-2h5L16 6"/></svg></span><b>Snapshots of any stream</b><p>A JPEG of the stream right now, decoded in pure Rust from the key-frame cache. About 0.1 to 0.3 s for a 640-wide picture.</p></div>
+      <div class="tile"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h4l2-6 4 12 2-6h4"/></svg></span><b>Motion for HomeKit</b><p>From the camera's own detections over MQTT, or Frigate's tracked objects. A parked car isn't motion.</p></div>
+      <div class="tile"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h10M4 17h6"/><path d="m16 15 2 2 3-4"/></svg></span><b>Config files stay yours</b><p>Edits made on the page are saved as a copy beside the config. “Undo changes” brings the file's version back.</p></div>
+      <div class="tile"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v4h4"/></svg></span><b>WebRTC that repairs itself</b><p>Lost packets are resent from a 1024-packet buffer. If the picture still breaks, the browser gets the frames since the last key frame again.</p></div>
+      <div class="tile"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4H6a2 2 0 0 0-2 2v4l-2 2 2 2v4a2 2 0 0 0 2 2h2M16 4h2a2 2 0 0 1 2 2v4l2 2-2 2v4a2 2 0 0 1-2 2h-2"/></svg></span><b>A plain JSON API</b><p>Streams, clients, cameras and counters. Add sources, adopt cameras and add clients over HTTP.</p></div>
+      <div class="tile"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/><circle cx="12" cy="12" r="5"/></svg></span><b>Discovery only while you look</b><p>No mDNS thread or ONVIF probes run unless the page or API is in use. A hidden browser tab doesn't count.</p></div>
+    </div>
+  </div>
+</section>
+
+<section aria-labelledby="nums-title">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">By the numbers</span>
+      <h2 id="nums-title">Small where it counts.</h2>
+    </div>
+    <div class="nums">
+      <div class="num"><strong>1</strong><span>connection to each camera, however many viewers</span></div>
+      <div class="num"><strong>1–3<small>s</small></strong><span>behind live for Low-Latency HLS players such as Safari and hls.js</span></div>
+      <div class="num"><strong>≤ 4<small>s</small></strong><span>behind live for a viewer that starts from the key-frame cache</span></div>
+      <div class="num"><strong>~10<small>MB</small></strong><span>for each Matter camera's helper process</span></div>
+    </div>
+    <p class="footnote">Figures from the project README. HLS delay depends on the camera's key-frame interval.</p>
+  </div>
+</section>
+
+<section id="install" class="band" aria-labelledby="install-title">
+  <div class="wrap install">
+    <div class="install-copy">
+      <span class="eyebrow">Install</span>
+      <h2 id="install-title">Running in a few minutes.</h2>
+      <p>Docker is the easy way and includes every helper and the GPU driver. Use host networking for camera discovery, HomeKit and ONVIF. Without Docker, each release has ready-to-run archives.</p>
+      <p>Then play <code>rtsp://&lt;host&gt;:8554/&lt;stream&gt;</code> and open <code>http://&lt;host&gt;:8555/</code> for the map.</p>
+      <p><a href="https://github.com/Small6oy/umfula/blob/main/docs/setup.md">Read the full setup guide</a></p>
+    </div>
+    <div>
+      <div class="tabs" role="tablist" aria-label="Install method">
+        <button class="tab" role="tab" id="tab-docker" aria-controls="pane-docker" aria-selected="true">Docker</button>
+        <button class="tab" role="tab" id="tab-binary" aria-controls="pane-binary" aria-selected="false" tabindex="-1">Download</button>
+        <button class="tab" role="tab" id="tab-source" aria-controls="pane-source" aria-selected="false" tabindex="-1">From source</button>
+      </div>
+
+      <div class="term" role="tabpanel" id="pane-docker" aria-labelledby="tab-docker">
+        <div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>docker<button class="copy" type="button">Copy</button></div>
+<pre><code><span class="c"># get the compose files and an example config</span>
+git clone https://github.com/Small6oy/umfula &amp;&amp; cd umfula
+cp umfula.example.toml umfula.toml   <span class="c"># add your cameras</span>
+
+<span class="c"># host networking: discovery, HomeKit, ONVIF, WebRTC</span>
+docker compose -f compose.host.yml up -d --build
+
+<span class="c"># or pull ghcr.io/small6oy/umfula:latest instead of building</span>
+<span class="ok">✓ umfula listening on :8554 (RTSP) and :8555 (page)</span></code></pre>
+      </div>
+
+      <div class="term" role="tabpanel" id="pane-binary" aria-labelledby="tab-binary" hidden>
+        <div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>shell<button class="copy" type="button">Copy</button></div>
+<pre><code><span class="c"># unpack the archive for your platform, then</span>
+cd umfula-<span data-version-bare>0.23.0</span>-linux-x86_64
+cp umfula.example.toml umfula.toml   <span class="c"># add your cameras</span>
+./umfula                             <span class="c"># Windows: umfula.exe</span></code></pre>
+      </div>
+
+      <div class="term" role="tabpanel" id="pane-source" aria-labelledby="tab-source" hidden>
+        <div class="term-bar"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>cargo · Rust 1.88+<button class="copy" type="button">Copy</button></div>
+<pre><code>git clone https://github.com/Small6oy/umfula &amp;&amp; cd umfula
+cp umfula.example.toml umfula.toml
+cargo run --release -- --config umfula.toml
+
+<span class="c"># optional helpers: snapshots, Matter, conversion</span>
+(cd connectors/snap &amp;&amp; cargo build --release --locked)
+(cd connectors/matter-rs &amp;&amp; cargo build --release --locked)
+(cd connectors/conv &amp;&amp; cargo build --release --locked)</code></pre>
+      </div>
+
+      <div class="downloads" aria-label="Downloads">
+        <a class="dl" data-asset="linux-x86_64.tar.gz" href="https://github.com/Small6oy/umfula/releases/download/v0.23.0/umfula-0.23.0-linux-x86_64.tar.gz"><b>Linux x86-64</b><span>.tar.gz · static, any distro</span></a>
+        <a class="dl" data-asset="linux-arm64.tar.gz" href="https://github.com/Small6oy/umfula/releases/download/v0.23.0/umfula-0.23.0-linux-arm64.tar.gz"><b>Linux ARM64</b><span>.tar.gz · Raspberry Pi 4/5</span></a>
+        <a class="dl" data-asset="macos-arm64.tar.gz" href="https://github.com/Small6oy/umfula/releases/download/v0.23.0/umfula-0.23.0-macos-arm64.tar.gz"><b>macOS Apple silicon</b><span>.tar.gz</span></a>
+        <a class="dl" data-asset="macos-x86_64.tar.gz" href="https://github.com/Small6oy/umfula/releases/download/v0.23.0/umfula-0.23.0-macos-x86_64.tar.gz"><b>macOS Intel</b><span>.tar.gz</span></a>
+        <a class="dl" data-asset="windows-x86_64.zip" href="https://github.com/Small6oy/umfula/releases/download/v0.23.0/umfula-0.23.0-windows-x86_64.zip"><b>Windows x86-64</b><span>.zip · Windows 10/11</span></a>
+        <a class="dl" href="https://github.com/Small6oy/umfula/releases"><b>All releases</b><span>with .sha256 checksums</span></a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="faq" aria-labelledby="faq-title">
+  <div class="wrap faq">
+    <div class="faq-intro">
+      <span class="eyebrow">Questions</span>
+      <h2 id="faq-title">Before you point a camera at it.</h2>
+      <p>The <a href="https://github.com/Small6oy/umfula#readme">README</a> covers every setting, output and API call.</p>
+    </div>
+    <dl>
+      <dt>Is it a replacement for go2rtc or MediaMTX?</dt>
+      <dd>It fills the same spot: one connection to each camera, many clients. umfula adds HomeKit, Matter and ONVIF cameras, Thingino and ONVIF discovery, and the live map. It does not do RTMP, SRT or two-way audio.</dd>
+      <dt>Does it record?</dt>
+      <dd>No, and it won't. umfula keeps no footage. Point Frigate or any NVR at its RTSP links for recording. HomeKit Secure Video is recorded by your Apple home hub, not by umfula.</dd>
+      <dt>Is there a login?</dt>
+      <dd>Not yet. Anyone who can reach the RTSP port can play every stream, and anyone who can reach the page can change the set-up. Keep it on your LAN or behind a VPN and don't forward its ports. A login for RTSP is first on the roadmap.</dd>
+      <dt>Which cameras work?</dt>
+      <dd>Any camera that sends H.264 or H.265 over RTSP. Thingino cameras are found by mDNS and ONVIF cameras by WS-Discovery, and both can be adopted from the page.</dd>
+      <dt>Does WebRTC work from outside my network?</dt>
+      <dd>Only over a VPN. umfula has no STUN or TURN, so the browser must reach it over UDP. HLS works over plain HTTP from anywhere you can reach the page.</dd>
+      <dt>Does it re-encode my video?</dt>
+      <dd>Only for a client that asks for a codec the camera doesn't send, and only while that client watches. Everything else is passed through untouched.</dd>
+    </dl>
+  </div>
+</section>
+
+<section class="closing" aria-labelledby="close-title">
+  <div class="wrap">
+    <svg class="logo" viewBox="0 0 256 256" aria-hidden="true"><defs><linearGradient id="lg-b" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0d3b4f"/><stop offset="1" stop-color="#0a2533"/></linearGradient><linearGradient id="lw-b" gradientUnits="userSpaceOnUse" x1="34" y1="0" x2="222" y2="0"><stop offset="0" stop-color="#7fe3d4"/><stop offset="1" stop-color="#3fa9f5"/></linearGradient></defs><rect width="256" height="256" rx="56" fill="url(#lg-b)" stroke="rgba(127,227,212,.25)" stroke-width="4"/><g fill="none" stroke="url(#lw-b)" stroke-linecap="round" stroke-linejoin="round"><path d="M34 128 C62 128 66 108 92 108 S118 128 132 128" stroke-width="22"/><path d="M132 128 C162 128 168 70 222 66" stroke-width="13"/><path d="M132 128 C166 128 186 128 222 128" stroke-width="13"/><path d="M132 128 C162 128 168 186 222 190" stroke-width="13"/></g><circle cx="34" cy="128" r="15" fill="#f4c95d"/></svg>
+    <h2 id="close-title">One source. <em>Many channels.</em></h2>
+    <p>Free and open source under the MIT licence. Bug reports and pull requests are welcome on GitHub.</p>
+    <div class="cta-row">
+      <a class="pill solid" href="#install">Install umfula</a>
+      <a class="pill ghost" href="https://github.com/Small6oy/umfula/releases">Release notes</a>
+    </div>
+    <p class="meta"><b data-version>v0.23.0</b> · Docker: <b>ghcr.io/small6oy/umfula</b></p>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>umfula · MIT licence · RTP packetisers adapted from <a href="https://github.com/harlanc/xiu">xiu</a>, RTSP client <a href="https://github.com/scottlamb/retina">retina</a></span>
+    <nav aria-label="Project links">
+      <a href="https://github.com/Small6oy/umfula">GitHub</a>
+      <a href="https://github.com/Small6oy/umfula/releases">Releases</a>
+      <a href="https://github.com/Small6oy/umfula/blob/main/docs/setup.md">Setup guide</a>
+      <a href="https://github.com/Small6oy/umfula/blob/main/LICENSE">Licence</a>
+    </nav>
+  </div>
+</footer>
+
+<script>
+(() => {
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  /* ---------- tabs ---------- */
+  const tabs = [...document.querySelectorAll(".tab")];
+  function select(tab) {
+    tabs.forEach(t => {
+      const on = t === tab;
+      t.setAttribute("aria-selected", on);
+      t.tabIndex = on ? 0 : -1;
+      document.getElementById(t.getAttribute("aria-controls")).hidden = !on;
+    });
+  }
+  tabs.forEach((t, i) => {
+    t.addEventListener("click", () => select(t));
+    t.addEventListener("keydown", e => {
+      const d = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+      if (!d) return;
+      const n = tabs[(i + d + tabs.length) % tabs.length];
+      select(n); n.focus();
+    });
+  });
+
+  /* ---------- copy buttons ---------- */
+  document.querySelectorAll(".term .copy").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const pre = btn.closest(".term").querySelector("pre");
+      const text = [...pre.querySelectorAll("code")].map(c => c.innerText).join("\n")
+        .split("\n").filter(l => !l.startsWith("✓")).join("\n").trim();
+      const done = () => { btn.textContent = "Copied"; setTimeout(() => btn.textContent = "Copy", 1600); };
+      const fallback = () => {
+        const r = document.createRange(); r.selectNodeContents(pre);
+        const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+        btn.textContent = "Press ⌘C"; setTimeout(() => btn.textContent = "Copy", 2200);
+      };
+      try { navigator.clipboard.writeText(text).then(done, fallback); } catch (e) { fallback(); }
+    });
+  });
+
+  /* ---------- latest release (GitHub Pages only; silently keeps the built-in version elsewhere) ---------- */
+  fetch("https://api.github.com/repos/Small6oy/umfula/releases/latest")
+    .then(r => r.ok ? r.json() : Promise.reject())
+    .then(rel => {
+      const tag = rel.tag_name, bare = tag.replace(/^v/, "");
+      document.querySelectorAll("[data-version]").forEach(el => el.textContent = tag);
+      document.querySelectorAll("[data-version-bare]").forEach(el => el.textContent = bare);
+      document.querySelectorAll("[data-asset]").forEach(a => {
+        const name = `umfula-${bare}-${a.dataset.asset}`;
+        if (rel.assets.some(x => x.name === name)) a.href = `https://github.com/Small6oy/umfula/releases/download/${tag}/${name}`;
+      });
+    }).catch(() => {});
+
+  /* ---------- the river map ---------- */
+  const cv = document.getElementById("river");
+  const ctx = cv.getContext("2d");
+  const sources = [
+    { name: "front-door", sub: "H.265 · 1.9 Mbit/s", rate: 1.9 },
+    { name: "driveway",   sub: "H.264 · 2.6 Mbit/s", rate: 2.6 },
+    { name: "garden",     sub: "H.264 · 1.2 Mbit/s", rate: 1.2 },
+  ];
+  const clients = [
+    { name: "Frigate",        short: "RTSP",    sub: "RTSP",    from: [0, 1, 2], conv: false },
+    { name: "Apple Home",     short: "HomeKit", sub: "HomeKit", from: [1],       conv: true },
+    { name: "Home Assistant", short: "Matter",  sub: "Matter",  from: [2],       conv: true },
+    { name: "Browser",        short: "WebRTC",  sub: "WebRTC",  from: [0],       conv: false },
+    { name: "iPhone",         short: "HLS",     sub: "HLS",     from: [1],       conv: true },
+    { name: "NVR",            short: "ONVIF",   sub: "ONVIF",   from: [0, 2],    conv: false },
+  ];
+  let W = 0, H = 0, dpr = 1, colors = {}, links = [], particles = [], hub = { x: 0, y: 0, r: 0 }, narrow = false;
+
+  function readColors() {
+    const s = getComputedStyle(document.documentElement);
+    const g = n => s.getPropertyValue(n).trim();
+    colors = { fg: g("--fg"), muted: g("--muted"), foam: g("--foam"), sky: g("--sky"), sun: g("--sun"),
+               ember: g("--ember"), line: g("--line"), surface: g("--surface"), deep: g("--deep") };
+  }
+
+  function bez(p, t) {
+    const u = 1 - t;
+    return {
+      x: u*u*u*p[0] + 3*u*u*t*p[2] + 3*u*t*t*p[4] + t*t*t*p[6],
+      y: u*u*u*p[1] + 3*u*u*t*p[3] + 3*u*t*t*p[5] + t*t*t*p[7],
+    };
+  }
+
+  function layout() {
+    const r = cv.getBoundingClientRect();
+    dpr = Math.min(devicePixelRatio || 1, 2);
+    W = r.width; H = r.height;
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+    narrow = W < 640;
+    const padY = narrow ? 34 : 46;
+    const lx = narrow ? W * 0.27 : W * 0.2;
+    const rx = narrow ? W * 0.73 : W * 0.78;
+    hub = { x: W * 0.5, y: H * 0.5, r: narrow ? 22 : 30 };
+    const sy = i => padY + (H - 2 * padY) * ((i + 0.5) / sources.length);
+    const cy = i => padY * 0.7 + (H - 1.4 * padY) * ((i + 0.5) / clients.length);
+    sources.forEach((s, i) => { s.x = lx; s.y = sy(i); });
+    clients.forEach((c, i) => { c.x = rx; c.y = cy(i); });
+
+    links = [];
+    sources.forEach(s => {
+      const mx = (s.x + hub.x) / 2;
+      links.push({ p: [s.x, s.y, mx, s.y, mx, hub.y, hub.x - hub.r, hub.y], w: 2 + s.rate * 2.2, kind: "in", rate: s.rate });
+    });
+    clients.forEach(c => {
+      const rate = c.from.reduce((a, i) => a + sources[i].rate, 0);
+      const mx = (hub.x + c.x) / 2;
+      links.push({ p: [hub.x + hub.r, hub.y, mx, hub.y, mx, c.y, c.x, c.y], w: 1.5 + rate * 1.1, kind: c.conv ? "conv" : "out", rate });
+    });
+    particles = [];
+    links.forEach((l, li) => {
+      const n = Math.max(2, Math.round(l.rate * 2.2));
+      for (let k = 0; k < n; k++) particles.push({ li, t: Math.random(), v: 0.0018 + Math.random() * 0.0012 + l.rate * 0.00025 });
+    });
+  }
+
+  function linkStroke(l) {
+    if (l.kind === "conv") {
+      const g = ctx.createLinearGradient(l.p[0], 0, l.p[6], 0);
+      g.addColorStop(0, colors.sky); g.addColorStop(1, colors.ember); return g;
+    }
+    const g = ctx.createLinearGradient(l.p[0], 0, l.p[6], 0);
+    g.addColorStop(0, l.kind === "in" ? colors.foam : colors.sky);
+    g.addColorStop(1, l.kind === "in" ? colors.sky : colors.foam);
+    return g;
+  }
+
+  function label(text, x, y, align, font, color) {
+    ctx.font = font; ctx.fillStyle = color; ctx.textAlign = align; ctx.textBaseline = "middle";
+    ctx.fillText(text, x, y);
+  }
+
+  function draw() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    ctx.lineCap = "round";
+    links.forEach(l => {
+      ctx.globalAlpha = 0.28;
+      ctx.strokeStyle = linkStroke(l); ctx.lineWidth = l.w;
+      ctx.beginPath(); ctx.moveTo(l.p[0], l.p[1]); ctx.bezierCurveTo(l.p[2], l.p[3], l.p[4], l.p[5], l.p[6], l.p[7]); ctx.stroke();
+    });
+    ctx.globalAlpha = 1;
+
+    particles.forEach(pt => {
+      const l = links[pt.li];
+      const q = bez(l.p, pt.t);
+      ctx.fillStyle = l.kind === "in" ? colors.foam : l.kind === "conv" ? (pt.t > 0.5 ? colors.ember : colors.sky) : colors.sky;
+      ctx.beginPath(); ctx.arc(q.x, q.y, Math.min(3.2, 1.4 + l.w * 0.18), 0, Math.PI * 2); ctx.fill();
+    });
+
+    // hub
+    ctx.fillStyle = colors.deep;
+    const s = hub.r * 2.1, hx = hub.x - s / 2, hy = hub.y - s / 2, rr = s * 0.24;
+    ctx.beginPath(); ctx.roundRect ? ctx.roundRect(hx, hy, s, s, rr) : ctx.rect(hx, hy, s, s); ctx.fill();
+    ctx.strokeStyle = colors.foam; ctx.globalAlpha = 0.5; ctx.lineWidth = 1.5; ctx.stroke(); ctx.globalAlpha = 1;
+    const g = ctx.createLinearGradient(hx, 0, hx + s, 0); g.addColorStop(0, "#7fe3d4"); g.addColorStop(1, "#3fa9f5");
+    ctx.strokeStyle = g; ctx.lineWidth = s * 0.07;
+    const k = s / 256;
+    ctx.save(); ctx.translate(hx, hy); ctx.scale(k, k);
+    ctx.lineWidth = 20;
+    [[34,128, 62,128, 66,108, 92,108], [92,108, 118,108, 118,128, 132,128], [132,128, 162,128, 168,70, 222,66], [132,128, 166,128, 186,128, 222,128], [132,128, 162,128, 168,186, 222,190]]
+      .forEach((p, i) => { ctx.lineWidth = i < 2 ? 22 : 13; ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.bezierCurveTo(p[2], p[3], p[4], p[5], p[6], p[7]); ctx.stroke(); });
+    ctx.fillStyle = "#f4c95d"; ctx.beginPath(); ctx.arc(34, 128, 15, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    label("umfula", hub.x, hub.y + s / 2 + 16, "center", `700 ${narrow ? 12 : 14}px ${getComputedStyle(document.body).getPropertyValue("--f-display") || "sans-serif"}`, colors.fg);
+
+    // column heads
+    const head = narrow ? 11 : 12;
+    label("CAMERAS", sources[0].x, 14, "center", `500 ${head}px "IBM Plex Mono", monospace`, colors.muted);
+    label("CLIENTS", clients[0].x, 14, "center", `500 ${head}px "IBM Plex Mono", monospace`, colors.muted);
+
+    // sources
+    sources.forEach(sv => {
+      ctx.fillStyle = colors.sun; ctx.beginPath(); ctx.arc(sv.x, sv.y, narrow ? 6 : 8, 0, Math.PI * 2); ctx.fill();
+      const tx = sv.x - (narrow ? 12 : 16);
+      label(sv.name, tx, sv.y - (narrow ? 0 : 8), "right", `600 ${narrow ? 12 : 15}px "IBM Plex Sans", sans-serif`, colors.fg);
+      if (!narrow) label(sv.sub, tx, sv.y + 10, "right", `400 12px "IBM Plex Mono", monospace`, colors.muted);
+    });
+    // clients
+    clients.forEach(c => {
+      ctx.fillStyle = c.conv ? colors.ember : colors.sky;
+      ctx.beginPath(); ctx.arc(c.x, c.y, narrow ? 5 : 7, 0, Math.PI * 2); ctx.fill();
+      const tx = c.x + (narrow ? 11 : 15);
+      label(narrow ? c.short : c.name, tx, c.y - (narrow ? 0 : 8), "left", `600 ${narrow ? 12 : 15}px "IBM Plex Sans", sans-serif`, colors.fg);
+      if (!narrow) label(c.sub + (c.conv ? " · converted" : ""), tx, c.y + 10, "left", `400 12px "IBM Plex Mono", monospace`, colors.muted);
+    });
+  }
+
+  function tick() {
+    particles.forEach(p => { p.t += p.v; if (p.t > 1) p.t -= 1; });
+    draw();
+    if (running) requestAnimationFrame(tick);
+  }
+
+  let running = false;
+  function start() {
+    if (reduce || running) return;
+    running = true; requestAnimationFrame(tick);
+  }
+  function stop() { running = false; }
+
+  readColors(); layout(); draw();
+  new ResizeObserver(() => { layout(); draw(); }).observe(cv);
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { readColors(); draw(); });
+  new MutationObserver(() => { readColors(); draw(); }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  if (document.fonts) document.fonts.ready.then(draw);
+  // animate only while the map is on screen, like umfula itself
+  new IntersectionObserver(es => es.forEach(e => e.isIntersecting ? start() : stop())).observe(cv);
+})();
+</script>
+<!-- WRAP -->
+</body>
+</html>
+<!-- /WRAP -->
