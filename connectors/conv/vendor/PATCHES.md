@@ -2,7 +2,9 @@
 
 `cros-libva` 0.0.7 and `cros-codecs` 0.0.5 (ChromiumOS, BSD-3-Clause, see each LICENSE), unchanged apart from the
 patches below. 0.0.5 is the last `cros-codecs` that decodes into plain VA-API surfaces: later releases allocate
-frames through GBM, which needs Mesa at run time. Test data, examples and benches were left out.
+frames through GBM, which needs Mesa at run time. Test data, examples and benches were left out, and so were the upstream projects' own files that no build here reads
+(CI, GitHub and lint settings, contributing guides, `Cargo.lock`, `Cargo.toml.orig`, `.cargo_vcs_info.json`, and
+`cros-libva`'s `bindgen.sh` / `libva-wrapper.h`, which only regenerate `src/bindings`).
 
 ## cros-libva
 

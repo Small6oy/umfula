@@ -6,6 +6,8 @@ A small RTSP restreamer written in Rust. It connects to each camera once and ser
 
 *umfula* is isiNdebele for "river": one source, many channels.
 
+**Website: [small6oy.github.io/umfula](https://small6oy.github.io/umfula/)**: what it does and how it works, at a glance.
+
 > **Status: early (0.12).** It relays H.264, H.265 and common audio over RTSP, and on to WebRTC, HLS, ONVIF, HomeKit and Matter clients; it takes JPEG snapshots of any stream, finds Thingino cameras on the network, and shows a live map of cameras and clients. It converts video and sound only for a client that asks for something the camera does not send, and only while that client watches. It does no recording. See [Limits](#limits) and [Roadmap](#roadmap).
 
 ## What it does
@@ -313,7 +315,7 @@ camera --RTSP--> source task (retina) --> stream hub --> client task --RTSP--> c
 - `src/store.rs`: saving adopted streams.
 - `assets/index.html`: the status page (one file, no build step).
 
-Tests: `cargo test`. `tests/tools/mock_source.py` is a tiny RTSP source that serves an H.264 or H.265 file, for end-to-end checks without a camera.
+Tests: `cargo test`. `tests/tools/mock_source.rs` is a tiny RTSP source that serves an H.264 or H.265 file, for end-to-end checks without a camera: `cargo run --release --example mock_source -- sample.h265 h265 18600`.
 
 ## Credits and licence
 

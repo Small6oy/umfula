@@ -62,6 +62,15 @@ str0m = { version = "0.24.1", default-features = false, features = ["rust-crypto
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Test tools, built by `cargo test` so they keep compiling; never part of the image or a release.
+[[example]]
+name = "mock_source"
+path = "tests/tools/mock_source.rs"
+
+[[example]]
+name = "bench"
+path = "tests/bench/bench.rs"
+
 [profile.release]
 lto = "thin"
 strip = true

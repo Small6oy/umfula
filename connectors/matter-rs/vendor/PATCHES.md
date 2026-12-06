@@ -1,7 +1,8 @@
 # Vendored crates
 
 `rs-matter-dm` 0.5.1 (project-chip/rs-matter, Apache-2.0, see its LICENSE), used through `[patch.crates-io]` in
-`../Cargo.toml`, unchanged apart from:
+`../Cargo.toml`, unchanged apart from the files left out (`Cargo.lock`, `Cargo.toml.orig`, `.cargo_vcs_info.json`,
+`.cargo-ok`: no build here reads them) and:
 
 - `src/clusters/app/cam_av_stream.rs`: snapshots. `CameraAvStreamHooks::capture_snapshot` (a JPEG of the camera now;
   default: fails), snapshot stream state, the `SnapshotCapabilities` and `AllocatedSnapshotStreams` attributes, the
