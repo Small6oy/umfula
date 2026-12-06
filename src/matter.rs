@@ -64,7 +64,7 @@ pub struct Matter {
     /// Answers the camera program's snapshot requests (SNAP on the media socket).
     snapshots: Option<Arc<crate::outputs::snapshot::Snapshots>>,
     data_dir: Option<PathBuf>,
-    bin_dir: PathBuf,
+    binary: PathBuf,
     running: Mutex<HashMap<String, Running>>,
     /// Answers MOTION on the media socket (push-AV recordings on motion).
     motion: Arc<crate::motion::Motion>,
@@ -77,15 +77,13 @@ impl Matter {
         motion: Arc<crate::motion::Motion>,
         snapshots: Option<Arc<crate::outputs::snapshot::Snapshots>>,
     ) -> Arc<Self> {
-        let bin_dir = std::env::var_os("UMFULA_CONNECTORS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/usr/local/libexec/umfula/bin"));
-        Arc::new(Self { hub, snapshots, data_dir, bin_dir, running: Mutex::new(HashMap::new()), motion })
+        let binary = crate::connectors::path(BINARY);
+        Arc::new(Self { hub, snapshots, data_dir, binary, running: Mutex::new(HashMap::new()), motion })
     }
 
     /// True when the Matter camera program is installed.
     pub fn available(&self) -> bool {
-        self.bin_dir.join(BINARY).is_file()
+        self.binary.is_file()
     }
 
     fn client_dir(&self, id: &str) -> Option<PathBuf> {
@@ -235,7 +233,7 @@ impl Matter {
         stopped: &mut watch::Receiver<bool>,
     ) -> anyhow::Result<bool> {
         if !self.available() {
-            bail!("{BINARY} is not installed in {}", self.bin_dir.display());
+            bail!("{BINARY} is not installed ({} is missing)", self.binary.display());
         }
         self.provision(&c.id)?;
         let mut setup = load_setup(dir).context("reading setup.json")?;
@@ -247,9 +245,7 @@ impl Matter {
             setup.port = port;
             save_setup(dir, &setup)?;
         }
-        let sock = dir.join("media.sock");
-        let _ = std::fs::remove_file(&sock);
-        let listener = tokio::net::UnixListener::bind(&sock).with_context(|| format!("binding {}", sock.display()))?;
+        let (listener, sock) = crate::media::Listener::bind(dir)?;
         let mut allowed = vec![c.stream.clone()];
         let mut rings = format!("main={}", c.stream);
         if let Some(sub) = c.sub.as_ref().filter(|s| *s != &c.stream) {
@@ -259,7 +255,7 @@ impl Matter {
         let media = tokio::spawn(crate::media::serve(listener, self.hub.clone(), allowed, label.to_string(), self.snapshots.clone(), c.want(), Some(self.motion.clone())));
         let _media = AbortOnDrop(media);
 
-        let mut child = Command::new(self.bin_dir.join(BINARY))
+        let mut child = Command::new(&self.binary)
             .env_clear()
             .env("UMFULA_SOCK", &sock)
             .env("UMFULA_RINGS", rings)

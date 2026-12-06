@@ -1,4 +1,5 @@
-# Checks every pull request: the tests, the helper programs build, and the Docker image builds (not pushed).
+# Checks every pull request: the tests, the helper programs build, the Docker image builds (not pushed), and the
+# plain programs for Linux, macOS and Windows build and pass the tests there (binaries.yml; archives kept 7 days).
 name: CI
 
 on:
@@ -65,3 +66,9 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.platform }}
           # A pull request from a fork may not be allowed to write the cache; that must not fail the check.
           cache-to: type=gha,mode=max,ignore-error=true,scope=${{ matrix.platform }}
+
+  binaries:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/binaries.yml
+    with:
+      version: pr${{ github.event.number }}

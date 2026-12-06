@@ -1,0 +1,114 @@
+# Builds umfula and its helpers as plain programs for Linux, macOS and Windows, and packs one archive per platform
+# with tools/package-release.sh, kept as workflow artifacts named umfula-<platform>. Called by ci.yml (pull
+# requests: also runs the tests on macOS and Windows) and by release.yml (which attaches the archives to the release).
+name: Binaries
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version in the archive names (a leading "v" is dropped).
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: binaries (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux: umfula and the Rust-only helpers are static (musl), so they run on any distribution.
+          # umfula-conv links libva, so it is built against glibc on the oldest supported Ubuntu runner.
+          - name: linux-x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            conv: true
+          - name: linux-arm64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
+            conv: true
+          - name: macos-arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            test: true
+          - name: macos-x86_64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+          - name: windows-x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            test: true
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          workspaces: |
+            .
+            connectors/snap
+            connectors/matter-rs
+            connectors/conv
+      - name: Linux build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools libva-dev pkg-config
+      # aws-lc-sys (TLS for the Matter connector) assembles with NASM on Windows.
+      - uses: ilammy/setup-nasm@v1
+        if: runner.os == 'Windows'
+      # Linux runs these in ci.yml already; here the platforms that the Docker image does not cover.
+      - name: Tests
+        if: matrix.test
+        run: |
+          cargo test --locked
+          cargo test --locked --manifest-path connectors/matter-rs/Cargo.toml
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          for crate in . connectors/snap connectors/matter-rs; do
+            cargo build --release --locked --target "$TARGET" --manifest-path "$crate/Cargo.toml"
+          done
+      - name: Build umfula-conv
+        if: matrix.conv
+        run: cargo build --release --locked --manifest-path connectors/conv/Cargo.toml
+      - name: Pack
+        env:
+          TARGET: ${{ matrix.target }}
+          NAME: ${{ matrix.name }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          ext=""
+          [ "$RUNNER_OS" = Windows ] && ext=.exe
+          VERSION=${VERSION#v}
+          files=(
+            "target/$TARGET/release/umfula$ext"
+            "connectors/snap/target/$TARGET/release/umfula-snap$ext"
+            "connectors/matter-rs/target/$TARGET/release/umfula-matter$ext"
+          )
+          [ -f connectors/conv/target/release/umfula-conv ] && files+=(connectors/conv/target/release/umfula-conv)
+          tools/package-release.sh "$VERSION" "$NAME" dist "${files[@]}"
+      # Every program must at least start and print its version on the machine it was built for.
+      - name: Smoke test
+        if: matrix.name != 'macos-x86_64'
+        run: |
+          ext=""
+          [ "$RUNNER_OS" = Windows ] && ext=.exe
+          "target/${{ matrix.target }}/release/umfula$ext" --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: umfula-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7

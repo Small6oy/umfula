@@ -4,8 +4,30 @@
 //! u8, flags u8, 0 u16, length u32 BE, timestamp in microseconds i64 BE) and its payload.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as Conn;
+#[cfg(not(unix))]
+use std::net::TcpStream as Conn;
 use std::path::PathBuf;
+
+/// Connects to umfula's media socket: a Unix socket path, or on Windows `tcp:127.0.0.1:<port>#<token>`, where
+/// the first line sent must be the token.
+fn connect(socket: &std::path::Path) -> std::io::Result<Conn> {
+    #[cfg(unix)]
+    {
+        Conn::connect(socket)
+    }
+    #[cfg(not(unix))]
+    {
+        let bad = || std::io::Error::other(format!("bad UMFULA_SOCK {}", socket.display()));
+        let s = socket.to_str().ok_or_else(bad)?;
+        let (addr, token) = s.strip_prefix("tcp:").and_then(|r| r.split_once('#')).ok_or_else(bad)?;
+        let mut c = Conn::connect(addr)?;
+        c.set_nodelay(true)?;
+        c.write_all(format!("{token}\n").as_bytes())?;
+        Ok(c)
+    }
+}
 
 const INFO: u8 = 1;
 const FRAME: u8 = 2;
@@ -149,7 +171,7 @@ fn motion_message(body: &[u8]) -> (Option<bool>, Vec<[f32; 4]>) {
     (state, boxes)
 }
 
-fn read_msg(s: &mut UnixStream) -> std::io::Result<(u8, u8, i64, Vec<u8>)> {
+fn read_msg(s: &mut Conn) -> std::io::Result<(u8, u8, i64, Vec<u8>)> {
     let mut h = [0u8; 16];
     s.read_exact(&mut h)?;
     let len = u32::from_be_bytes(h[4..8].try_into().unwrap()) as usize;
@@ -182,7 +204,7 @@ impl Media {
 
     /// The stream's description (`codec=h264 width=W height=H`, of the asked form); does not start the stream.
     pub fn info(&self) -> std::io::Result<String> {
-        let mut s = UnixStream::connect(&self.socket)?;
+        let mut s = connect(&self.socket)?;
         s.write_all(self.open_line(false).as_bytes())?;
         match read_msg(&mut s)? {
             (INFO, _, _, body) => Ok(String::from_utf8_lossy(&body).trim().to_string()),
@@ -202,7 +224,7 @@ impl Media {
     }
 
     fn pump(&self, tx: &async_channel::Sender<Frame>, opus: bool) -> std::io::Result<()> {
-        let mut s = UnixStream::connect(&self.socket)?;
+        let mut s = connect(&self.socket)?;
         s.write_all(self.open_line(opus).as_bytes())?;
         let (kind, _, _, body) = read_msg(&mut s)?;
         if kind != INFO {
@@ -254,7 +276,7 @@ impl Media {
     }
 
     fn talk_pump(&self, rx: &async_channel::Receiver<(i64, Vec<u8>)>) -> std::io::Result<u64> {
-        let mut s = UnixStream::connect(&self.socket)?;
+        let mut s = connect(&self.socket)?;
         s.write_all(format!("TALK {}\n", self.stream).as_bytes())?;
         let (kind, _, _, body) = read_msg(&mut s)?;
         if kind != INFO {
@@ -279,7 +301,7 @@ impl Media {
     /// Follows the stream's motion (`MOTION <stream>`): `f` gets each state (Some(moving), None = no motion
     /// source) and says whether to go on; `keep` is asked every 2 s even when nothing changes.
     pub fn follow_motion(&self, mut f: impl FnMut(Option<bool>, Vec<[f32; 4]>) -> bool, keep: impl Fn() -> bool) -> std::io::Result<()> {
-        let mut s = UnixStream::connect(&self.socket)?;
+        let mut s = connect(&self.socket)?;
         s.write_all(format!("MOTION {} boxes\n", self.stream).as_bytes())?;
         s.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
         loop {
@@ -304,7 +326,7 @@ impl Media {
 
     /// One JPEG of the stream now, `width` wide at most (umfula scales it; 0 = the camera's size).
     pub fn snapshot(&self, width: u16, quality: u8) -> std::io::Result<Vec<u8>> {
-        let mut s = UnixStream::connect(&self.socket)?;
+        let mut s = connect(&self.socket)?;
         s.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
         s.write_all(format!("OPEN {}\n", self.stream).as_bytes())?;
         let (kind, _, _, body) = read_msg(&mut s)?;

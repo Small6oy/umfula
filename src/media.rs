@@ -1,6 +1,8 @@
 //! Media socket for connector processes (the Matter camera program).
 //!
-//! A connector reads a stream over a Unix socket instead of RTSP:
+//! A connector reads a stream over a Unix socket instead of RTSP (on Windows, which has no Unix sockets in tokio:
+//! a TCP port on 127.0.0.1, and the connector's first line must be the secret token umfula gave it, see
+//! [`Listener`]):
 //!
 //! - connector: `OPEN <stream>\n`, umfula answers INFO (or END);
 //!   `OPEN <stream> audio\n` opens the stream's AAC track instead;
@@ -35,12 +37,73 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info};
 
 use crate::hub::{Codec, Hub, Item, StreamInfo, Subscription};
 use crate::outputs::snapshot::Snapshots;
+
+#[cfg(unix)]
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(not(unix))]
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+
+/// Where connectors reach umfula. Unix: a socket file in the client's folder. Elsewhere: a TCP port on
+/// 127.0.0.1 that any local program could reach, so each connection must start with a secret token.
+pub struct Listener {
+    #[cfg(unix)]
+    inner: tokio::net::UnixListener,
+    #[cfg(not(unix))]
+    inner: tokio::net::TcpListener,
+    #[cfg(not(unix))]
+    token: String,
+}
+
+impl Listener {
+    /// Opens the media socket for a client whose files are in `dir`. Returns it and the address to give
+    /// the connector in `UMFULA_SOCK`: the socket's path, or `tcp:127.0.0.1:<port>#<token>`.
+    pub fn bind(dir: &std::path::Path) -> anyhow::Result<(Self, std::ffi::OsString)> {
+        #[cfg(unix)]
+        {
+            use anyhow::Context;
+            let sock = dir.join("media.sock");
+            let _ = std::fs::remove_file(&sock);
+            let inner = tokio::net::UnixListener::bind(&sock).with_context(|| format!("binding {}", sock.display()))?;
+            Ok((Self { inner }, sock.into_os_string()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            let std = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+            std.set_nonblocking(true)?;
+            let port = std.local_addr()?.port();
+            let token = format!("{:032x}", rand::random::<u128>());
+            let addr = format!("tcp:127.0.0.1:{port}#{token}");
+            Ok((Self { inner: tokio::net::TcpListener::from_std(std)?, token }, addr.into()))
+        }
+    }
+
+    async fn accept(&self) -> std::io::Result<(OwnedReadHalf, OwnedWriteHalf)> {
+        let (conn, _) = self.inner.accept().await?;
+        #[cfg(not(unix))]
+        conn.set_nodelay(true)?;
+        Ok(conn.into_split())
+    }
+
+    /// Unix: nothing (the socket file is the client's own). Elsewhere: the connection's first line must be
+    /// the token.
+    async fn check(&self, _rd: &mut BufReader<OwnedReadHalf>) -> std::io::Result<()> {
+        #[cfg(not(unix))]
+        {
+            let mut line = String::new();
+            _rd.read_line(&mut line).await?;
+            if line.trim_end().as_bytes() != self.token.as_bytes() {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "wrong media token"));
+            }
+        }
+        Ok(())
+    }
+}
 
 const INFO: u8 = 1;
 const FRAME: u8 = 2;
@@ -54,7 +117,7 @@ const MOTION: u8 = 7;
 /// how its subscriptions appear on the status page. `snapshots` answers
 /// SNAP (None: SNAP gets NOPICTURE).
 pub async fn serve(
-    listener: UnixListener,
+    listener: Listener,
     hub: Arc<Hub>,
     allowed: Vec<String>,
     label: String,
@@ -62,15 +125,22 @@ pub async fn serve(
     want: crate::convert::Want,
     motion: Option<Arc<crate::motion::Motion>>,
 ) {
+    let listener = Arc::new(listener);
     loop {
-        let Ok((conn, _)) = listener.accept().await else {
+        let Ok((rd, wr)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         };
         let (hub, allowed, label, snapshots, want, motion) =
             (hub.clone(), allowed.clone(), label.clone(), snapshots.clone(), want.clone(), motion.clone());
+        let listener = listener.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(conn, &hub, &allowed, &label, snapshots.as_deref(), &want, motion.as_deref()).await {
+            let mut rd = BufReader::new(rd);
+            if let Err(e) = listener.check(&mut rd).await {
+                debug!(client = %label, "media connection refused: {e}");
+                return;
+            }
+            if let Err(e) = handle((rd, wr), &hub, &allowed, &label, snapshots.as_deref(), &want, motion.as_deref()).await {
                 debug!(client = %label, "media connection ended: {e}");
             }
         });
@@ -149,7 +219,7 @@ fn asc(fmtp: &str) -> Option<(u8, u32, u8)> {
 }
 
 async fn handle(
-    conn: UnixStream,
+    (mut rd, mut wr): (BufReader<OwnedReadHalf>, OwnedWriteHalf),
     hub: &Hub,
     allowed: &[String],
     label: &str,
@@ -157,8 +227,6 @@ async fn handle(
     want: &crate::convert::Want,
     motion: Option<&crate::motion::Motion>,
 ) -> std::io::Result<()> {
-    let (rd, mut wr) = conn.into_split();
-    let mut rd = BufReader::new(rd);
     let mut first = String::new();
     if rd.read_line(&mut first).await? == 0 {
         return Ok(());
@@ -331,8 +399,8 @@ async fn handle(
 
 /// `TALK <stream>`: the connector's Opus packets to the camera's speaker until it closes the connection.
 async fn talk(
-    mut rd: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut wr: tokio::net::unix::OwnedWriteHalf,
+    mut rd: BufReader<OwnedReadHalf>,
+    mut wr: OwnedWriteHalf,
     hub: &Hub,
     allowed: &[String],
     label: &str,
@@ -402,8 +470,8 @@ async fn talk(
 /// `MOTION <stream>`: the stream's motion now and at each change; motion stays on 10 s after the
 /// last moving object (as HomeKit's sensor does), so one walk past is one push.
 async fn follow_motion(
-    mut rd: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut wr: tokio::net::unix::OwnedWriteHalf,
+    mut rd: BufReader<OwnedReadHalf>,
+    mut wr: OwnedWriteHalf,
     motion: &crate::motion::Motion,
     label: &str,
     name: &str,
@@ -532,11 +600,19 @@ impl Clock {
     }
 }
 
+#[cfg(unix)]
 fn monotonic_raw_us() -> i64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: a valid pointer to a timespec on the stack.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) };
     ts.tv_sec * 1_000_000 + ts.tv_nsec / 1000
+}
+
+/// No CLOCK_MONOTONIC_RAW: time since umfula started (only the steps between timestamps matter).
+#[cfg(not(unix))]
+fn monotonic_raw_us() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as i64
 }
 
 #[cfg(test)]

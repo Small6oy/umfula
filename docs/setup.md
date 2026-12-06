@@ -28,7 +28,7 @@ cp umfula.example.toml umfula.toml
 Edit `umfula.toml`. A minimal setup with one camera:
 
 ```toml
-data_dir = "/data"            # where adopted cameras and client pairings are saved
+data_dir = "/data"            # where adopted cameras and client pairings are saved (relative: beside this file)
 
 [discovery]
 enabled = true                # find Thingino (mDNS) and ONVIF cameras on the LAN
@@ -82,6 +82,28 @@ A restart drops connected clients for a few seconds. NVRs reconnect by themselve
 
 ## 3b. Run as a plain binary
 
+### Download
+
+Each [release](https://github.com/Small6oy/umfula/releases) has an archive per platform with `umfula` and its helpers in one folder:
+
+| Archive | Runs on | Helpers |
+|---|---|---|
+| `umfula-<version>-linux-x86_64.tar.gz` | any 64-bit Linux on Intel/AMD | snap, matter (static); conv (needs glibc 2.35+, `libva2`, a VA-API driver) |
+| `umfula-<version>-linux-arm64.tar.gz` | any 64-bit ARM Linux (Raspberry Pi 4/5 with a 64-bit OS) | snap, matter (static); conv (no GPU drivers tested on ARM) |
+| `umfula-<version>-macos-arm64.tar.gz` | Apple silicon Macs | snap, matter |
+| `umfula-<version>-macos-x86_64.tar.gz` | Intel Macs | snap, matter |
+| `umfula-<version>-windows-x86_64.zip` | 64-bit Windows 10/11 | snap, matter |
+
+Each archive has a `.sha256` file next to it. Unpack it, then:
+
+```sh
+cd umfula-<version>-<platform>
+cp umfula.example.toml umfula.toml     # add your cameras; data_dir = "data", the folder beside umfula.toml
+./umfula                               # Windows: umfula.exe
+```
+
+umfula looks for its helpers next to itself, so keep them in the same folder (or see [Install](#install) for the Linux layout). To run it as a service on Linux, install the files as below and use the [systemd unit](#run-it-as-a-systemd-service).
+
 ### Build
 
 You need Rust 1.88 or newer ([rustup.rs](https://rustup.rs)). umfula itself needs no C libraries.
@@ -115,7 +137,7 @@ sudo install -m 755 connectors/snap/target/release/umfula-snap \
                     /usr/local/libexec/umfula/bin/
 ```
 
-`/usr/local/libexec/umfula/bin` is where umfula looks for its helpers. To keep them somewhere else, set `UMFULA_CONNECTORS=<folder>`, or `UMFULA_SNAP=<file>` for the snapshot helper.
+umfula looks for its helpers in `$UMFULA_CONNECTORS` when set, else next to the `umfula` program, else in `/usr/local/libexec/umfula/bin`. `UMFULA_SNAP=<file>` points at the snapshot helper alone.
 
 Set `data_dir` in `umfula.toml` to a folder the service user can write, for example `/var/lib/umfula`. Then try it in the foreground:
 
@@ -161,17 +183,27 @@ journalctl -u umfula -f
 
 ### macOS
 
-`umfula`, `umfula-snap` and `umfula-matter` build on macOS with the same `cargo build` commands. Tested: restreaming RTSP, snapshots, and Thingino/ONVIF discovery. Point `UMFULA_SNAP` (and `UMFULA_CONNECTORS` for Matter) at the built helpers, since `/usr/local/libexec` is not the usual place on a Mac:
+Use the macOS archive from [Download](#download), or build with the same `cargo build` commands (`umfula-conv` does not build on macOS). Without Gatekeeper approval, macOS refuses programs from a download: clear the quarantine flag once after unpacking:
 
 ```sh
-UMFULA_SNAP=$PWD/connectors/snap/target/release/umfula-snap \
-UMFULA_MDNS_INTERFACES=en0 \
-  ./target/release/umfula --config umfula.toml
+xattr -dr com.apple.quarantine umfula-<version>-macos-arm64
+cd umfula-<version>-macos-arm64
+UMFULA_MDNS_INTERFACES=en0 ./umfula
 ```
 
-Set `UMFULA_MDNS_INTERFACES` to your network interface (`en0` or `en1`; `route get default | grep interface` shows which one). Otherwise mDNS also opens the Mac's VPN and AirDrop interfaces (`utun*`, `awdl0`).
+Set `UMFULA_MDNS_INTERFACES` to your network interface (`en0` or `en1`; `route get default | grep interface` shows which one). Otherwise mDNS also opens the Mac's VPN and AirDrop interfaces (`utun*`, `awdl0`). The first start asks whether umfula may accept incoming network connections: allow it.
 
-Not available on macOS: video conversion (`umfula-conv` needs VA-API, which is Linux only). HomeKit, WebRTC, HLS, ONVIF and Matter outputs have not been tested on macOS. For a permanent setup, use Linux.
+Run natively rather than in Docker Desktop on a Mac: Docker Desktop has no host networking, so discovery, HomeKit and Matter (multicast) would not work.
+
+Not available on macOS: video conversion (`umfula-conv` needs VA-API, which is Linux only). Tested on macOS: restreaming RTSP, snapshots, Thingino/ONVIF discovery. HomeKit, WebRTC, HLS, ONVIF and Matter outputs have not been tested there.
+
+### Windows
+
+Use the Windows archive from [Download](#download) and run `umfula.exe` from its folder (it reads `umfula.toml` there). Windows Defender Firewall asks on the first start whether umfula may accept connections: allow it on private networks.
+
+On Windows, umfula talks to the Matter helper over a TCP port on `127.0.0.1` with a secret token per client (Linux and macOS use a Unix socket). If Apple's Bonjour service is installed, it shares UDP port 5353 with umfula's mDNS.
+
+Not available on Windows: video conversion. Windows builds are compiled and tested in CI. Under Wine, restreaming, snapshots and the Matter helper's connection to umfula work; Matter then stops because Wine cannot list the network interfaces for mDNS (a Wine limit, as far as we know). Nothing has been tried on a real Windows PC yet. To run it in the background, register `umfula.exe` as a service with a service wrapper such as [WinSW](https://github.com/winsw/winsw) or NSSM, with the archive folder as the working folder.
 
 ## 4. Check it works
 
