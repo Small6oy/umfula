@@ -43,21 +43,32 @@ RUN --mount=type=cache,id=umfula-cargo-registry-matter,target=/usr/local/cargo/r
     cd /matter && find src -type f -exec touch {} + \
     && cargo build --release --locked && cp target/release/umfula-matter /umfula-matter
 
+# AMD VA-API driver for umfula-conv: Mesa's radeonsi built without LLVM (~20 MB instead of Ubuntu's ~225 MB with
+# LLVM), plus the newer libdrm it needs. x86-64 only; on arm64 /mesa-out stays empty. See tools/build-mesa.sh.
+FROM ubuntu:24.04 AS mesa
+COPY tools/build-mesa.sh /build-mesa.sh
+RUN /build-mesa.sh /mesa-out
+
 # Ubuntu 24.04 as the source of the few system libraries the programs load (libva and the Intel and AMD drivers,
 # CA certificates).
 FROM ubuntu:24.04 AS rootfs
 ARG TARGETARCH
 # libva and the GPU drivers are for umfula-conv: Intel's full driver (multiverse; the free one has no H.265 encoder)
-# and Mesa's (radeonsi, for AMD; its LLVM makes it ~200 MB). The GPU is only opened while a conversion runs.
+# and Mesa's (radeonsi, for AMD, from the mesa stage). The GPU is only opened while a conversion runs.
 # These packages are only a source of files: tools/runtime-rootfs.sh takes what the programs load into /out, and
 # the image is /out on scratch (no apt, perl or coreutils: ~80 MB less).
-# Both drivers are installed for x86-64 only, so the arm64 image has no VA-API driver and umfula-conv cannot use a GPU there.
+# libelf, libexpat, libzstd and zlib are what the self-built AMD driver links.
+# Both drivers are there for x86-64 only, so the arm64 image has no VA-API driver and umfula-conv cannot use a GPU there.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         libva2 libva-drm2 libdrm2 \
         busybox-static file \
-    && if [ "$TARGETARCH" = amd64 ]; then apt-get install -y --no-install-recommends intel-media-va-driver-non-free mesa-va-drivers; fi \
+    && if [ "$TARGETARCH" = amd64 ]; then apt-get install -y --no-install-recommends intel-media-va-driver-non-free libelf1t64 libexpat1 libzstd1 zlib1g; fi \
     && rm -rf /var/lib/apt/lists/*
+# The AMD driver and its libdrm go where Ubuntu's would be (the newer libdrm.so.2 replaces Ubuntu's; same ABI), so
+# runtime-rootfs.sh finds them like the packaged files. Their licences go straight into the image.
+COPY --from=mesa /mesa-out/ /
+COPY --from=mesa /mesa-out/usr/share/doc/umfula/ /out/usr/share/doc/umfula/
 COPY --from=build /umfula /out/usr/local/bin/umfula
 # Connector programs, started only for clients that use them. See connectors/README.md.
 COPY connectors/bin/ /out/usr/local/libexec/umfula/bin/

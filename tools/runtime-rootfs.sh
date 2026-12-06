@@ -15,20 +15,28 @@ chmod 1777 "$out/tmp"
 # The GPU driver is opened by libva at run time, so ldd of the programs does not show it.
 mkdir -p "$out/usr/lib/$arch/dri"
 # (The image has them for x86-64 only; the directory stays so the lookup below always has something to search.)
-# iHD is Intel's, radeonsi is Mesa's for AMD.
+# iHD is Intel's (Ubuntu package), radeonsi is Mesa's for AMD (built without LLVM by tools/build-mesa.sh).
 for d in iHD radeonsi; do
 	[ ! -e "/usr/lib/$arch/dri/${d}_drv_video.so" ] || cp -L "/usr/lib/$arch/dri/${d}_drv_video.so" "$out/usr/lib/$arch/dri/"
 done
 
 # libdrm's table of AMD GPU names, which Mesa reads at start (without it: a harmless error on stderr).
 [ ! -e /usr/share/libdrm/amdgpu.ids ] || cp -a --parents /usr/share/libdrm/amdgpu.ids "$out"
+# Mesa's per-driver defaults (drirc).
+[ ! -d /usr/share/drirc.d ] || cp -a --parents /usr/share/drirc.d "$out"
 
 # Everything the programs and the driver link, followed to the real files.
 progs=$(find "$out/usr/local" "$out/usr/lib/$arch/dri" -type f -perm -u+x -o -type f -name '*.so*' | sort -u)
+# A program built elsewhere may want a library the packages do not have: fail the build, not the camera. (The check
+# runs outside any pipe or $(...): an exit in there would only end the subshell and the build would go on.)
+missing=0
+for f in $progs; do
+	file -b "$f" 2>/dev/null | grep -q '^ELF' || continue
+	if ldd "$f" | grep -q 'not found'; then echo "$f:" >&2; ldd "$f" | grep 'not found' >&2; missing=1; fi
+done
+[ "$missing" = 0 ] || { echo "runtime-rootfs.sh: libraries missing, install their packages in the rootfs stage" >&2; exit 1; }
 libs=$(for f in $progs; do
 	file -b "$f" 2>/dev/null | grep -q '^ELF' || continue
-	# A program built elsewhere may want a library the packages do not have: fail the build, not the camera.
-	if ldd "$f" | grep -q 'not found'; then echo "$f: $(ldd "$f" | grep 'not found')" >&2; exit 1; fi
 	ldd "$f" | awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\// { print $1 }'
 done | sort -u)
 for l in $libs; do
@@ -38,12 +46,18 @@ for l in $libs; do
 done
 
 # The licence texts of every package whose files are now in the image (and of busybox and the CA bundle, copied
-# below): /usr/share/doc/<package>/copyright, where Debian/Ubuntu keep them. A file that has no package or no
-# copyright file is reported, not fatal.
-pkgs=$( { for l in $libs "/usr/lib/$arch/dri/iHD_drv_video.so" "/usr/lib/$arch/dri/radeonsi_drv_video.so" /bin/busybox /etc/ssl/certs/ca-certificates.crt; do
+# below; the bundle is generated, so ca-certificates is named by hand): /usr/share/doc/<package>/copyright, where
+# Debian/Ubuntu keep them. A file that has no package or no copyright file is reported, not fatal. Libraries built
+# from source (build-mesa.sh) bring their own licences in /usr/share/doc/umfula/ and are listed in
+# source-built.txt, so they are skipped here. (dpkg -S also prints "diversion by <pkg> from: <path>" lines.)
+built=/usr/share/doc/umfula/source-built.txt
+[ -r "$built" ] || built=/dev/null
+owner() { dpkg -S "$1" 2>/dev/null | grep -v '^diversion ' | head -n1 | cut -d: -f1; }
+pkgs=$( { for l in $libs "/usr/lib/$arch/dri/iHD_drv_video.so" "/usr/lib/$arch/dri/radeonsi_drv_video.so" /bin/busybox; do
 	[ -e "$l" ] || continue
-	p=$(dpkg -S "$l" 2>/dev/null | head -n1 | cut -d: -f1)
-	[ -n "$p" ] || p=$(dpkg -S "$(readlink -f "$l")" 2>/dev/null | head -n1 | cut -d: -f1)
+	! grep -qxF -e "$l" -e "$(readlink -f "$l")" "$built" || continue
+	p=$(owner "$l")
+	[ -n "$p" ] || p=$(owner "$(readlink -f "$l")")
 	[ -n "$p" ] || echo "runtime-rootfs.sh: no package owns $l (no licence file for it)" >&2
 	echo "$p"
 done; echo ca-certificates; } | sort -u | grep -v '^$' || true)
