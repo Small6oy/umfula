@@ -36,7 +36,7 @@ version = "0"
 features = ["release_max_level_debug"]
 
 [dependencies.thiserror]
-version = "1"
+version = "2"
 
 [dev-dependencies.crc32fast]
 version = "1.2.1"

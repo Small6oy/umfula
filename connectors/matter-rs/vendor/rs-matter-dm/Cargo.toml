@@ -262,14 +262,14 @@ version = "0.5.1"
 default-features = false
 
 [target.'cfg(all(unix, not(target_os = "espidf")))'.dependencies.nix]
-version = "0.31"
+version = "0.32"
 features = ["net"]
 
 [target."cfg(windows)".dependencies.async-channel]
 version = "2"
 
 [target."cfg(windows)".dependencies.windows]
-version = "0.62"
+version = "0.101"
 features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WiFi",
