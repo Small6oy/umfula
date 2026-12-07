@@ -412,15 +412,15 @@ async fn talk(
     let Some(state) = hub.streams().into_iter().find(|s| s.name == name) else {
         return send(&mut wr, END, 0, 0, b"no such stream").await;
     };
-    let mut bc = match crate::talk::Backchannel::open(&state.cfg.source).await {
+    let (mut bc, what) = match crate::talk::Sink::open(crate::talk::Mode::Opus, &state.cfg.source).await {
         Ok(b) => b,
         Err(e) => {
             info!(client = %label, stream = %name, "talk: {e:#}");
             return send(&mut wr, END, 0, 0, format!("{e:#}").as_bytes()).await;
         }
     };
-    info!(client = %label, stream = %name, "talk: the camera's backchannel is open, {}", bc.offered);
-    send(&mut wr, INFO, 0, 0, format!("codec=opus backchannel={}\n", bc.offered).as_bytes()).await?;
+    info!(client = %label, stream = %name, "talk: {what}");
+    send(&mut wr, INFO, 0, 0, format!("codec=opus backchannel={}\n", bc.offered()).as_bytes()).await?;
     let mut packets = 0u64;
     let ended: anyhow::Result<()> = loop {
         // fill_buf can be cancelled without losing bytes: the keep-alive goes out after 15 s of silence.
@@ -450,13 +450,12 @@ async fn talk(
         if h[0] != TALK {
             continue;
         }
-        if let Err(e) = bc.send(ts, &body).await {
+        if let Err(e) = bc.send(crate::talk::Mode::Opus, ts, &body).await {
             break Err(e);
         }
         packets += 1;
     };
-    let received = bc.received().map(|(got, lost)| format!(" (the camera reported {got} received, {lost} lost)")).unwrap_or_default();
-    bc.close().await;
+    let received = bc.close().await;
     match ended {
         Ok(()) => info!(client = %label, stream = %name, "talk ended, {packets} packets to the camera{received}"),
         Err(e) => {
