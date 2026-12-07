@@ -305,7 +305,7 @@ pub struct Talker {
 
 /// A Talker's packets: Opus to be put in RTP, or RTP packets to forward as they are.
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
+pub(crate) enum Mode {
     Opus,
     Raw,
 }
@@ -336,13 +336,61 @@ impl Talker {
     }
 }
 
+/// Where a talker's Opus goes: the camera's own RTSP backchannel.
+pub(crate) enum Sink {
+    Camera(Backchannel),
+}
+
+impl Sink {
+    /// Opens the camera's backchannel for `mode`.
+    pub(crate) async fn open(mode: Mode, source: &str) -> anyhow::Result<(Sink, String)> {
+        let b = match mode {
+            Mode::Opus => Backchannel::open(source).await?,
+            Mode::Raw => Backchannel::open_raw(source).await?,
+        };
+        let offered = format!("the camera's backchannel is open, {}", b.offered);
+        Ok((Sink::Camera(b), offered))
+    }
+
+    pub(crate) async fn send(&mut self, mode: Mode, ts: i64, packet: &[u8]) -> anyhow::Result<()> {
+        match (self, mode) {
+            (Sink::Camera(b), Mode::Opus) => b.send(ts, packet).await,
+            (Sink::Camera(b), Mode::Raw) => b.forward(packet).await,
+        }
+    }
+
+    /// What the camera offered, for the log and the connector.
+    pub(crate) fn offered(&self) -> &str {
+        match self {
+            Sink::Camera(b) => &b.offered,
+        }
+    }
+
+    /// Keeps an idle RTSP session alive.
+    pub(crate) async fn keepalive(&mut self) -> anyhow::Result<()> {
+        match self {
+            Sink::Camera(b) => b.keepalive().await,
+        }
+    }
+
+    /// Closes it; what the camera reported, for the log.
+    pub(crate) async fn close(self) -> String {
+        match self {
+            Sink::Camera(b) => {
+                let received = b.received().map(|(got, lost)| format!(" (the camera reported {got} received, {lost} lost)")).unwrap_or_default();
+                b.close().await;
+                received
+            }
+        }
+    }
+}
+
 async fn talker(mut rx: tokio::sync::mpsc::Receiver<(i64, Vec<u8>)>, source: String, label: String, stream: String, mode: Mode) {
-    let mut bc: Option<Backchannel> = None;
+    let mut bc: Option<Sink> = None;
     let mut sent = 0u64;
     let mut refused_at: Option<tokio::time::Instant> = None;
-    async fn end(bc: Backchannel, sent: u64, label: &str, stream: &str, why: &str) {
-        let received = bc.received().map(|(got, lost)| format!(" (the camera reported {got} received, {lost} lost)")).unwrap_or_default();
-        bc.close().await;
+    async fn end(bc: Sink, sent: u64, label: &str, stream: &str, why: &str) {
+        let received = bc.close().await;
         info!(client = %label, stream = %stream, "talk ended ({why}), {sent} packets to the camera{received}");
     }
     loop {
@@ -366,13 +414,9 @@ async fn talker(mut rx: tokio::sync::mpsc::Receiver<(i64, Vec<u8>)>, source: Str
             if refused_at.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
                 continue;
             }
-            let opened = match mode {
-                Mode::Opus => Backchannel::open(&source).await,
-                Mode::Raw => Backchannel::open_raw(&source).await,
-            };
-            match opened {
-                Ok(b) => {
-                    info!(client = %label, stream = %stream, "talk: the camera's backchannel is open, {}", b.offered);
+            match Sink::open(mode, &source).await {
+                Ok((b, what)) => {
+                    info!(client = %label, stream = %stream, "talk: {what}");
                     bc = Some(b);
                     sent = 0;
                 }
@@ -384,11 +428,7 @@ async fn talker(mut rx: tokio::sync::mpsc::Receiver<(i64, Vec<u8>)>, source: Str
             }
         }
         let b = bc.as_mut().unwrap();
-        let r = match mode {
-            Mode::Opus => b.send(ts, &opus).await,
-            Mode::Raw => b.forward(&opus).await,
-        };
-        if let Err(e) = r {
+        if let Err(e) = b.send(mode, ts, &opus).await {
             end(bc.take().unwrap(), sent, &label, &stream, &format!("{e:#}")).await;
         } else {
             sent += 1;
