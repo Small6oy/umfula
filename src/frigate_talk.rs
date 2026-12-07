@@ -6,7 +6,8 @@
 //! is that talk goes where the video comes from: a stream whose source is go2rtc (its stream, with a backchannel,
 //! not pulled from the source's own host) talks through go2rtc; any other source talks to its own RTSP backchannel
 //! (`talk.rs`). go2rtc's RTSP side offers only G.711, so a go2rtc source never has a usable backchannel of its own.
-//! A talk session is opened only to the stream's source or to Frigate, never both.
+//! Only a source on Frigate's own host is asked about. A talk session is opened only to the stream's source or to
+//! Frigate, never both.
 //!
 //! umfula is the WebRTC offerer: a `sendonly` Opus audio section for the voice (and a `recvonly` one, see `open`), the offer POSTed to
 //! `{frigate}/api/go2rtc/webrtc?src=<name>`, the answer applied. go2rtc's answer lists the address it believes it
@@ -88,6 +89,9 @@ fn pulls_from(streams: &Value, name: &str, host: &str) -> bool {
 /// camera itself talks to the camera). Remembered per Frigate, name and source host, so a talk that opens and closes
 /// again and again asks once. When Frigate cannot be asked the answer is no, and the log says so.
 pub async fn is_go2rtc_source(base: &str, name: &str, source: &str) -> bool {
+    if !same_host(base, source).await {
+        return false;
+    }
     type Cache = HashMap<(String, String, String), (Instant, bool)>;
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
@@ -113,6 +117,26 @@ pub async fn is_go2rtc_source(base: &str, name: &str, source: &str) -> bool {
     };
     cache.lock().unwrap().insert(key, (Instant::now(), yes));
     yes
+}
+
+/// Whether `source` is on Frigate's host (the same name, or a name or address that resolves to one of its addresses).
+/// Only then can it be go2rtc's stream: a camera whose path happens to end like a go2rtc stream's name is not.
+async fn same_host(base: &str, source: &str) -> bool {
+    let host = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase()));
+    let (Some(frigate), Some(src)) = (host(base), host(source)) else { return false };
+    if frigate == src {
+        return true;
+    }
+    let addrs = |h: String| async move {
+        tokio::time::timeout(HTTP_LIMIT, tokio::net::lookup_host((h.as_str(), 0)))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|a| a.map(|a| a.ip()).collect::<Vec<IpAddr>>())
+            .unwrap_or_default()
+    };
+    let (a, b) = tokio::join!(addrs(frigate), addrs(src));
+    a.iter().any(|ip| b.contains(ip))
 }
 
 fn urlencode(s: &str) -> String {
@@ -373,6 +397,17 @@ mod tests {
         assert_eq!(sdp.matches("a=sendonly").count(), 1);
         assert_eq!(sdp.matches("a=recvonly").count(), 1);
         assert!(sdp.contains("opus/48000/2") && !sdp.contains("m=video"));
+    }
+
+    #[tokio::test]
+    async fn only_a_source_on_frigates_host_can_be_go2rtc() {
+        assert!(same_host("http://192.168.0.12:5000", "rtsp://192.168.0.12:8554/driveway").await);
+        assert!(same_host("https://NVR.example", "rtsp://u:p@nvr.example:8554/driveway").await);
+        assert!(same_host("http://[::1]:5000", "rtsp://[::1]:8554/driveway").await);
+        assert!(!same_host("http://192.168.0.12:5000", "rtsp://192.168.0.44/ch0").await);
+        assert!(!same_host("http://192.168.0.12:5000", "not a url").await);
+        // A camera is never asked about: no request goes to Frigate (nothing listens at 192.0.2.1).
+        assert!(!is_go2rtc_source("http://192.0.2.1:9", "ch0", "rtsp://192.168.0.44/ch0").await);
     }
 
     #[test]
