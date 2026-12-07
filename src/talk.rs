@@ -3,7 +3,8 @@
 //! DESCRIBE with `Require: www.onvif.org/ver20/backchannel` shows the backchannel as an audio track marked
 //! `sendonly`; it is set up alone, interleaved on the RTSP connection (`$`, channel 0), and played. The
 //! controller's Opus packets go to the camera as they come: Thingino's rsd takes opus/48000/2 and decodes it
-//! for the speaker. Nothing is decoded or re-encoded here. One RTSP session per talker, open only while it
+//! for the speaker. Nothing is decoded or re-encoded here. When `[motion] frigate` is set and its go2rtc has the
+//! stream with a backchannel, the packets go there instead (`frigate_talk.rs`), so the camera gets no new session. One RTSP session per talker, open only while it
 //! talks: dropping the [`Backchannel`] ends it (TEARDOWN, then the connection closes).
 //!
 //! RTSP clients of umfula can talk too (`rtsp.rs`): umfula offers the camera's own backchannel track and
@@ -11,7 +12,7 @@
 
 use std::time::Duration;
 
-use anyhow::{anyhow, bail};
+use anyhow::{Context, anyhow, bail};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
 
@@ -336,14 +337,27 @@ impl Talker {
     }
 }
 
-/// Where a talker's Opus goes: the camera's own RTSP backchannel.
+/// Where a talker's Opus goes: go2rtc through Frigate, or the camera's own RTSP backchannel.
 pub(crate) enum Sink {
+    Frigate(crate::frigate_talk::Call),
     Camera(Backchannel),
 }
 
 impl Sink {
-    /// Opens the camera's backchannel for `mode`.
+    /// Talk goes where the video comes from. A source that is go2rtc's stream (see `frigate_talk.rs`) talks through
+    /// go2rtc (the camera keeps its one session with go2rtc, and go2rtc takes Opus); this does not fall back to the
+    /// source's backchannel, because go2rtc's RTSP side has none that takes Opus. Any other source talks to its own
+    /// RTSP backchannel.
     pub(crate) async fn open(mode: Mode, source: &str) -> anyhow::Result<(Sink, String)> {
+        if mode == Mode::Opus
+            && let Some(base) = crate::frigate_talk::base()
+            && let Some(name) = crate::frigate_talk::candidate(source)
+            && crate::frigate_talk::is_go2rtc_source(base, &name, source).await
+        {
+            let c = crate::frigate_talk::Call::open(base, &name).await.context("talk through Frigate")?;
+            let offered = c.offered.clone();
+            return Ok((Sink::Frigate(c), offered));
+        }
         let b = match mode {
             Mode::Opus => Backchannel::open(source).await?,
             Mode::Raw => Backchannel::open_raw(source).await?,
@@ -354,21 +368,24 @@ impl Sink {
 
     pub(crate) async fn send(&mut self, mode: Mode, ts: i64, packet: &[u8]) -> anyhow::Result<()> {
         match (self, mode) {
+            (Sink::Frigate(c), _) => c.send(ts, packet).await,
             (Sink::Camera(b), Mode::Opus) => b.send(ts, packet).await,
             (Sink::Camera(b), Mode::Raw) => b.forward(packet).await,
         }
     }
 
-    /// What the camera offered, for the log and the connector.
+    /// What the camera (or go2rtc) offered, for the log and the connector.
     pub(crate) fn offered(&self) -> &str {
         match self {
+            Sink::Frigate(c) => &c.offered,
             Sink::Camera(b) => &b.offered,
         }
     }
 
-    /// Keeps an idle RTSP session alive.
+    /// Keeps an idle RTSP session alive (the WebRTC one keeps itself).
     pub(crate) async fn keepalive(&mut self) -> anyhow::Result<()> {
         match self {
+            Sink::Frigate(_) => Ok(()),
             Sink::Camera(b) => b.keepalive().await,
         }
     }
@@ -376,6 +393,10 @@ impl Sink {
     /// Closes it; what the camera reported, for the log.
     pub(crate) async fn close(self) -> String {
         match self {
+            Sink::Frigate(c) => {
+                c.close().await;
+                String::new()
+            }
             Sink::Camera(b) => {
                 let received = b.received().map(|(got, lost)| format!(" (the camera reported {got} received, {lost} lost)")).unwrap_or_default();
                 b.close().await;
@@ -529,5 +550,31 @@ mod tests {
             let _ = receiver_report(&m.bytes(&[0x81, 201, 0, 7, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
             let _ = resolve(&m.text("rtsp://cam/ch0"), &m.text("backchannel"));
         }
+    }
+
+    /// With Frigate configured and go2rtc holding the stream, a source that is the camera itself still talks to the
+    /// camera: `UMFULA_TALK_TEST=rtsp://user:pass@cam/ch0 UMFULA_FRIGATE_TEST=http://frigate:5000
+    /// UMFULA_TALK_PACKETS=tone.pk cargo test -- --ignored direct_camera` (go2rtc has this camera's stream)
+    /// (the packet file is described at `tone_through_frigate`).
+    #[tokio::test]
+    #[ignore]
+    async fn direct_camera_talks_to_the_camera() {
+        let url = std::env::var("UMFULA_TALK_TEST").expect("UMFULA_TALK_TEST");
+        crate::frigate_talk::configure(Some(&std::env::var("UMFULA_FRIGATE_TEST").expect("UMFULA_FRIGATE_TEST")));
+        let data = std::fs::read(std::env::var("UMFULA_TALK_PACKETS").expect("UMFULA_TALK_PACKETS")).unwrap();
+        let (mut sink, what) = Sink::open(Mode::Opus, &url).await.unwrap();
+        eprintln!("{what}");
+        assert!(matches!(sink, Sink::Camera(_)), "went through Frigate: {what}");
+        let mut rest = &data[..];
+        let mut i = 0i64;
+        while rest.len() > 2 {
+            let n = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+            sink.send(Mode::Opus, i * 20_000, &rest[2..2 + n]).await.unwrap();
+            rest = &rest[2 + n..];
+            i += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        eprintln!("{}", sink.close().await);
     }
 }
