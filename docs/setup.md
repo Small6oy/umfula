@@ -233,6 +233,9 @@ For more logging, set `UMFULA_LOG=debug` (or e.g. `UMFULA_LOG=info,umfula::hub=d
 | TCP 8600 and up | one per ONVIF client | while it exists |
 | UDP 5560 and up | one per Matter client | while it exists |
 | UDP random | one per WebRTC viewer | while watching |
+| UDP random | one per talk through Frigate | while talking |
+
+**Talk:** it goes where the video comes from. With `[motion] frigate` set, a stream whose source is Frigate's go2rtc (`rtsp://<frigate host>:8554/<name>`, the name being the end of the URL) talks through go2rtc's WebRTC port (8555 by default, which must be reachable from umfula). umfula opens a UDP socket towards the Frigate host and sends first, so nothing needs to be published for it. It was tried with umfula run from a build on the same LAN as Frigate and the cameras; neither compose file has been tried, and `UMFULA_WEBRTC_IP` is not used for talk. The source needs no `?backchannel=1` (go2rtc's RTSP side offers only G.711 on it, and umfula sends Opus). A stream whose source is the camera itself talks to the camera's own backchannel, which must offer Opus. If go2rtc cannot be asked, talk uses the stream's own backchannel, which for a go2rtc source does not work; the log says why.
 
 If 8554/8555 are taken (go2rtc and MediaMTX use 8554 too), change both `listen` lines, for example to 8594/8595. With bridged Docker, also set `public_port`.
 
