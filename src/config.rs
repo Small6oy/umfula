@@ -32,7 +32,9 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct MotionConfig {
-    /// MQTT broker the cameras publish their detections on, `host:port`.
+    /// MQTT broker the cameras publish their detections on:
+    /// `mqtt://[user:password@]host[:port]` (user and password percent-encoded
+    /// like in an rtsp:// URL), or the older `host:port`, which logs in anonymously.
     #[serde(default)]
     pub mqtt: Option<String>,
     /// The detections topic, `{camera}` = the camera's name
@@ -44,6 +46,46 @@ pub struct MotionConfig {
     /// e.g. through SSL_CERT_FILE).
     #[serde(default)]
     pub frigate: Option<String>,
+}
+
+/// Where `[motion] mqtt` points: host, port and the optional login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MqttBroker {
+    pub host: String,
+    pub port: u16,
+    pub login: Option<(String, String)>,
+}
+
+impl MqttBroker {
+    /// `mqtt://[user[:password]@]host[:port]`, or the older bare `host[:port]`
+    /// (no login; a port that doesn't parse means 1883, as it always did).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        const USAGE: &str = "use mqtt://[user:password@]host[:port]";
+        if !s.contains("://") {
+            let (host, port) = match s.rsplit_once(':') {
+                Some((h, p)) => (h, p.parse().unwrap_or(1883)),
+                None => (s, 1883),
+            };
+            if host.is_empty() {
+                return Err(USAGE.into());
+            }
+            return Ok(Self { host: host.into(), port, login: None });
+        }
+        let url = url::Url::parse(s).map_err(|_| USAGE.to_string())?;
+        match url.scheme() {
+            "mqtt" => {}
+            "mqtts" => return Err("mqtts:// (TLS) is not supported; use mqtt://".into()),
+            _ => return Err(USAGE.into()),
+        }
+        let host = url.host_str().filter(|h| !h.is_empty()).ok_or_else(|| USAGE.to_string())?;
+        let login = (!url.username().is_empty()).then(|| {
+            (
+                crate::rtspc::urlencoding_decode(url.username()),
+                crate::rtspc::urlencoding_decode(url.password().unwrap_or("")),
+            )
+        });
+        Ok(Self { host: host.trim_matches(['[', ']']).into(), port: url.port().unwrap_or(1883), login })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -233,6 +275,9 @@ impl Config {
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let cfg: Config = toml::from_str(text)?;
+        if let Some(m) = &cfg.motion.mqtt {
+            MqttBroker::parse(m).map_err(|e| anyhow::anyhow!("motion.mqtt: {e}"))?;
+        }
         for (name, s) in &cfg.streams {
             if !valid_stream_name(name) {
                 bail!("stream name {name:?}: use letters, digits, '-', '_' and '.' only");
@@ -282,6 +327,29 @@ mod tests {
         assert_eq!(cfg.rtsp.listen, "0.0.0.0:8554");
         assert!(cfg.streams["front"].on_demand);
         assert!(!cfg.streams["back"].on_demand);
+    }
+
+    #[test]
+    fn mqtt_broker_forms() {
+        let b = |h: &str, p, l: Option<(&str, &str)>| MqttBroker {
+            host: h.into(),
+            port: p,
+            login: l.map(|(u, w)| (u.into(), w.into())),
+        };
+        // The older forms keep their meaning.
+        assert_eq!(MqttBroker::parse("192.0.2.5:1884").unwrap(), b("192.0.2.5", 1884, None));
+        assert_eq!(MqttBroker::parse("broker.lan").unwrap(), b("broker.lan", 1883, None));
+        assert_eq!(MqttBroker::parse("broker.lan:abc").unwrap(), b("broker.lan", 1883, None));
+        // URLs, with and without a login.
+        assert_eq!(MqttBroker::parse("mqtt://h").unwrap(), b("h", 1883, None));
+        assert_eq!(MqttBroker::parse("mqtt://u:p%40w@h:1884").unwrap(), b("h", 1884, Some(("u", "p@w"))));
+        assert_eq!(MqttBroker::parse("mqtt://u@h").unwrap(), b("h", 1883, Some(("u", ""))));
+        assert!(MqttBroker::parse("mqtts://h").unwrap_err().contains("TLS"));
+        assert!(MqttBroker::parse("http://h").is_err());
+        assert!(MqttBroker::parse("mqtt://").is_err());
+        assert!(Config::parse("[motion]\nmqtt = \"mqtt://u:p@h\"").is_ok());
+        assert!(Config::parse("[motion]\nmqtt = \"192.0.2.5:1883\"").is_ok());
+        assert!(Config::parse("[motion]\nmqtt = \"mqtts://h\"").is_err());
     }
 
     #[test]
