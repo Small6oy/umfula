@@ -27,7 +27,8 @@ listen = "0.0.0.0:8555"
 # Motion for HomeKit (sensor, class sensors, HKSV). Optional; nothing
 # connects until a HomeKit client asks. Each stream picks its source on the page.
 # [motion]
-# mqtt = "192.0.2.5:1883"                   # cameras' detections (Thingino camdet-pub)
+# mqtt = "mqtt://user:password@192.0.2.5:1883"  # cameras' detections (Thingino camdet-pub); login optional,
+#                                           # percent-encode odd characters; a bare "192.0.2.5:1883" still works
 # topic = "thingino/{camera}/detections"    # the default
 # frigate = "https://frigate.example"       # Frigate's API without login, or an https proxy to it
 

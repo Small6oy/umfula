@@ -529,11 +529,11 @@ async fn run_mqtt(me: Weak<Motion>, broker: String, cam: String, topic: String) 
         Some((base, _)) => format!("{base}/consumer/umfula"),
         None => format!("{topic}/consumer/umfula"),
     };
-    let (host, port) = match broker.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(1883)),
-        None => (broker.clone(), 1883),
-    };
-    let mut opts = MqttOptions::new(format!("umfula-{cam}-{}", std::process::id()), host, port);
+    let Ok(target) = crate::config::MqttBroker::parse(&broker) else { return };
+    let mut opts = MqttOptions::new(format!("umfula-{cam}-{}", std::process::id()), target.host, target.port);
+    if let Some((user, pass)) = target.login {
+        opts.set_credentials(user, pass);
+    }
     opts.set_keep_alive(Duration::from_secs(15));
     opts.set_last_will(LastWill::new(&consumer, "offline", QoS::AtLeastOnce, true));
     let (client, mut events) = AsyncClient::new(opts, 16);
