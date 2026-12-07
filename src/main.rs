@@ -25,6 +25,7 @@ mod rtsp;
 mod rtspc;
 mod sdp;
 mod store;
+mod frigate_talk;
 mod talk;
 
 use std::path::PathBuf;
@@ -129,6 +130,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let set_aside = saved.replaced.keys().cloned().collect();
     let hub = hub::Hub::start(&cfg, &saved.streams, &set_aside);
+    frigate_talk::configure(cfg.motion.frigate.as_deref());
     let motion = motion::Motion::new(cfg.motion.clone(), &saved.motion);
     let outputs = cfg
         .data_dir

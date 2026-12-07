@@ -252,6 +252,12 @@ fn local_ip_towards(peer: IpAddr) -> std::io::Result<IpAddr> {
     if let Some(ip) = std::env::var("UMFULA_WEBRTC_IP").ok().and_then(|s| s.parse().ok()) {
         return Ok(ip);
     }
+    kernel_ip_towards(peer)
+}
+
+/// The local address the kernel would send from towards `peer`, whatever `UMFULA_WEBRTC_IP` says (for sessions umfula
+/// starts itself, where the other side learns the address from the first packet).
+pub(crate) fn kernel_ip_towards(peer: IpAddr) -> std::io::Result<IpAddr> {
     let any: SocketAddr = if peer.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { "[::]:0".parse().unwrap() };
     let s = std::net::UdpSocket::bind(any)?;
     s.connect(SocketAddr::new(peer, 9))?;
