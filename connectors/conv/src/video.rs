@@ -184,6 +184,9 @@ struct Pipeline<'a> {
     /// The frame rate the encoder was opened with.
     fps: u32,
     max_height: Option<u32>,
+    /// 90 kHz ticks between kept pictures (from max_fps), and when the next one is due.
+    step: Option<u64>,
+    next_due: Option<u64>,
     decoder: Decoder,
     signal: VideoSignal,
     /// Input key flags by timestamp, until their picture comes out of the decoder.
@@ -229,6 +232,8 @@ pub fn run(device: &str, t: &TrackSpec, rx: Receiver<Frame>, out: &Out) {
         kbps,
         fps: 25,
         max_height: t.output.max_height,
+        step: t.output.max_fps.filter(|f| *f > 0).map(|f| 90_000 / f as u64),
+        next_due: None,
         decoder,
         signal: VideoSignal::default(),
         keys: VecDeque::new(),
@@ -359,6 +364,14 @@ impl Pipeline<'_> {
                 key = k;
             }
         }
+        if let Some(step) = self.step {
+            // Too soon after the last kept picture: drop it (its surface goes back to the decoder).
+            if !key && self.next_due.is_some_and(|due| pts + step / 4 < due) {
+                return Ok(());
+            }
+            let due = self.next_due.unwrap_or(pts);
+            self.next_due = Some(due.max(pts.saturating_sub(step / 2)) + step);
+        }
         let disp = h.display_resolution();
         if self.size.is_none() {
             let th = match self.max_height {
@@ -393,6 +406,7 @@ impl Pipeline<'_> {
             }
             let gap = self.held[1].0.saturating_sub(self.held[0].0).max(1);
             let fps = ((90_000 + gap / 2) / gap).clamp(1, 120) as u32;
+            let fps = self.step.map_or(fps, |s| fps.min((90_000 / s) as u32));
             self.open_encoder(fps)?;
             for (pts, key, s) in std::mem::take(&mut self.held) {
                 self.encode(pts, key, s)?;

@@ -16,12 +16,13 @@ All integers little-endian. stdin: one JSON line, then frames `[u8 id][u8 flags]
 
 ```json
 {"device":"/dev/dri/renderD128","tracks":[
- {"id":0,"kind":"video","in":{"codec":"h264"},"out":{"codec":"h265","bitrate_kbps":1750,"max_height":null}},
+ {"id":0,"kind":"video","in":{"codec":"h264"},"out":{"codec":"h265","bitrate_kbps":1750,"max_height":null,"max_fps":null}},
  {"id":1,"kind":"audio","in":{"codec":"aac","rate":16000,"channels":1,"config":"1408"},"out":{"codec":"opus","channels":1,"bitrate_kbps":32}}]}
 ```
 
 stdout: `[u8 type]` then 1 = packet `[u8 id][u8 flags][u64 pts][u32 len][data]`, 2 = config `[u8 id][u32 len][data]` (AAC AudioSpecificConfig, once before that track's first packet), 3 = note `[u32 len][text]`. On a fatal error a note comes first, then the process exits 2 (no VA-API) or 1 (anything else).
 
 - Video: key frames follow the input (an input key frame becomes an IDR, the encoder adds none), timestamps pass through, no B-frames, VPS/SPS/PPS in-band on every key frame, the camera's colour range and space kept. The encoder opens on the second picture, because it needs the frame rate.
+- Video `out.max_fps` (optional): at most that many pictures a second. Pictures in between are dropped after decoding (input key frames are always kept, so every output P-frame still has its reference), and the encoder is opened at the lower rate. Used by cronos-hub vidfetch for 25 fps screens and to cap 60 fps sources at 30.
 - Audio: output pts in the output clock (Opus 48000, G.711 8000, AAC its rate), from the input pts less the encoder's delay (AAC 1024, Opus 312 samples), so sound stays in step with the picture. A gap or jump over 200 ms starts again from the new timestamp.
 - EOF on stdin flushes every encoder and exits 0.

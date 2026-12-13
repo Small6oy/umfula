@@ -1,6 +1,6 @@
 [package]
 name = "umfula-conv"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "umfula's conversion helper: frames in, converted frames out (video on VA-API, audio in Rust)"
 license = "MIT"

@@ -61,6 +61,10 @@ pub struct Side {
     pub bitrate_kbps: Option<u32>,
     #[serde(default)]
     pub max_height: Option<u32>,
+    /// Video: at most this many pictures a second; the ones in between are dropped after decoding
+    /// (input key frames are always kept).
+    #[serde(default)]
+    pub max_fps: Option<u32>,
 }
 
 pub struct Frame {
