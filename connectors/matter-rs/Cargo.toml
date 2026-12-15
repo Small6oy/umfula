@@ -10,10 +10,11 @@ publish = false
 [workspace]
 
 [dependencies]
-rs-matter = { version = "=0.5.1", features = ["async-io", "groups", "persistent-subscriptions", "max-groups-per-fabric-12", "max-group-keys-per-fabric-3", "max-group-endpoints-per-fabric-3", "max-sessions-32", "large-buffers-1048576"] }
+rs-matter = { version = "=0.5.1", features = ["async-io", "groups", "persistent-subscriptions", "max-groups-per-fabric-12", "max-group-keys-per-fabric-3", "max-group-endpoints-per-fabric-3", "max-sessions-16", "large-buffers-65536"] }
 str0m = "0.18"
-log = "0.4"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "tracing-log"] }
+log = { version = "0.4", features = ["std"] }
+# str0m logs through tracing; its `log` feature hands the events to the connector's logger (log_stderr.rs).
+tracing = { version = "0.1", default-features = false, features = ["std", "log"] }
 embassy-sync = "0.8"
 embassy-time = { version = "0.5", features = ["std"] }
 embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-64"] }

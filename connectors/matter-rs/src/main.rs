@@ -84,6 +84,7 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 // The generated TLV builder for an `ICECandidateStruct` array element.
 
+mod log_stderr;
 mod media;
 mod mdns;
 mod recording;
@@ -976,8 +977,9 @@ impl WebRtcHooks for Str0mHooks {
 // ---------------------------------------------------------------------------
 
 static MATTER: StaticCell<Matter> = StaticCell::new();
-// 6 large (1 MB) buffers: snapshots are large responses, and other exchanges (reports,
-// WebRTC signalling) on the same TCP connection hold some at the same time.
+// 6 large buffers (64 KB, `large-buffers-65536`: a snapshot is at most 62,000 bytes, see `capture_snapshot`, and an
+// SDP offer at most SDP_LEN): snapshots are large responses, and other exchanges (reports, WebRTC signalling) on the
+// same TCP connection hold some at the same time.
 static BUFFERS: StaticCell<MatterBuffers<9, 6>> = StaticCell::new();
 static TCP_BUFFERS: StaticCell<rs_matter::transport::network::tcp::TcpNetworkBuffers> =
     StaticCell::new();
@@ -1006,15 +1008,8 @@ static SHARED: StaticCell<Str0mShared> = StaticCell::new();
 // ---------------------------------------------------------------------------
 
 fn main() -> Result<(), Error> {
-    // rs-matter logs through `log` (bridged by tracing-subscriber), str0m through `tracing`; RUST_LOG overrides.
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new("info,str0m=warn")
-    });
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(true)
-        .with_ansi(false)
-        .init();
+    // rs-matter logs through `log`, str0m through `tracing` (its `log` feature passes it on); RUST_LOG overrides.
+    log_stderr::init("info,str0m=warn");
 
     let args = Args::parse();
     let basic: &'static BasicInfoConfig<'static> = Box::leak(Box::new(BasicInfoConfig {
