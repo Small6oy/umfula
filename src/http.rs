@@ -41,7 +41,7 @@ pub struct App {
     pub saved: Arc<tokio::sync::Mutex<Saved>>,
     /// WebRTC and ONVIF routes (need data_dir, like every added client).
     pub outputs: Option<Arc<crate::outputs::Outputs>>,
-    /// Motion for HomeKit (camera detections or Frigate).
+    /// Motion for HomeKit (the camera's detections).
     pub motion: Arc<crate::motion::Motion>,
 }
 
@@ -1128,7 +1128,7 @@ async fn set_client_format(State(app): State<App>, Json(req): Json<ClientFormatR
 #[derive(Deserialize)]
 struct MotionRequest {
     stream: String,
-    /// auto, camera, frigate, off, `camera:<name>` or `frigate:<name>`.
+    /// auto, camera, off or `camera:<name>`.
     #[serde(default)]
     source: String,
 }

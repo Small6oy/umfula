@@ -60,7 +60,7 @@ Prebuilt images for x86-64 and arm64 are published to `ghcr.io/small6oy/umfula`,
 docker compose -f compose.host.yml up -d --build
 ```
 
-`compose.host.yml` also passes the Intel or AMD GPU (`/dev/dri/renderD128`) through for video conversion. Set `group_add` to your host's render group: `getent group render` prints its number (the file says `992`). If the host has neither (this includes most arm64 boards, where the image has no GPU driver), remove the `devices` and `group_add` lines. Everything still works except video conversion (see [GPU conversion](#gpu-conversion)). The file also mounts the host's CA bundle, which only matters if you point `[motion] frigate` at an https address signed by your own CA. Remove that mount and the `SSL_CERT_FILE` line if you don't.
+`compose.host.yml` also passes the Intel or AMD GPU (`/dev/dri/renderD128`) through for video conversion. Set `group_add` to your host's render group: `getent group render` prints its number (the file says `992`). If the host has neither (this includes most arm64 boards, where the image has no GPU driver), remove the `devices` and `group_add` lines. Everything still works except video conversion (see [GPU conversion](#gpu-conversion)).
 
 **With Docker's normal bridged network.** Use this when you only need RTSP, the page, HLS and snapshots. `compose.yml` has no GPU, so video conversion is off: HLS in its default H.265 needs the GPU for an H.264 camera; `/hls/<stream>@h264` passes the camera's video through and works without one. To convert, uncomment the `devices`, `group_add` and `UMFULA_VAAPI_DEVICE` lines in `compose.yml`, as in `compose.host.yml`:
 
@@ -233,9 +233,8 @@ For more logging, set `UMFULA_LOG=debug` (or e.g. `UMFULA_LOG=info,umfula::hub=d
 | TCP 8600 and up | one per ONVIF client | while it exists |
 | UDP 5560 and up | one per Matter client | while it exists |
 | UDP random | one per WebRTC viewer | while watching |
-| UDP random | one per talk through Frigate | while talking |
 
-**Talk:** it goes where the video comes from. With `[motion] frigate` set, a stream whose source is Frigate's go2rtc (`rtsp://<frigate host>:8554/<name>`, the name being the end of the URL) talks through go2rtc's WebRTC port (8555 by default, which must be reachable from umfula). umfula opens a UDP socket towards the Frigate host and sends first, so nothing needs to be published for it. It was tried with umfula run from a build on the same LAN as Frigate and the cameras; neither compose file has been tried, and `UMFULA_WEBRTC_IP` is not used for talk. The source needs no `?backchannel=1` (go2rtc's RTSP side offers only G.711 on it, and umfula sends Opus). A stream whose source is the camera itself talks to the camera's own backchannel, which must offer Opus. If go2rtc cannot be asked, talk uses the stream's own backchannel, which for a go2rtc source does not work; the log says why.
+**Talk:** it goes to the source's own RTSP backchannel (ONVIF), which must offer Opus. The source needs no `?backchannel=1`.
 
 If 8554/8555 are taken (go2rtc and MediaMTX use 8554 too), change both `listen` lines, for example to 8594/8595. With bridged Docker, also set `public_port`.
 

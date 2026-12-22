@@ -25,7 +25,6 @@ mod rtsp;
 mod rtspc;
 mod sdp;
 mod store;
-mod frigate_talk;
 mod talk;
 
 use std::path::PathBuf;
@@ -109,8 +108,7 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
         .init();
 
-    // TLS (Frigate over https/wss): rustls with ring, trusting the system's certificates
-    // (SSL_CERT_FILE can point at a bundle that has a home CA).
+    // TLS: rustls with ring as the process-wide provider.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let path = config_path()?;
     let cfg = config::Config::load(&path)?;
@@ -130,7 +128,6 @@ async fn main() -> anyhow::Result<()> {
     }
     let set_aside = saved.replaced.keys().cloned().collect();
     let hub = hub::Hub::start(&cfg, &saved.streams, &set_aside);
-    frigate_talk::configure(cfg.motion.frigate.as_deref());
     let motion = motion::Motion::new(cfg.motion.clone(), &saved.motion);
     let outputs = cfg
         .data_dir

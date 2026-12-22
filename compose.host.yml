@@ -22,12 +22,9 @@ services:
     volumes:
       - ./umfula.toml:/config/umfula.toml:ro
       - umfula-data:/data
-      # The host's CA bundle, which trusts the home CA (an https Frigate proxy for motion).
-      - /etc/ssl/certs/ca-certificates.crt:/etc/ssl/host-ca-certificates.crt:ro
     environment:
       UMFULA_LOG: info
       UMFULA_VAAPI_DEVICE: ${UMFULA_GPU:-/dev/dri/renderD128}
-      SSL_CERT_FILE: /etc/ssl/host-ca-certificates.crt
 
 volumes:
   umfula-data:

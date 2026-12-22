@@ -8,14 +8,11 @@
 //!   rvd's boxes over MQTT (`thingino/<camera>/detections`, camdet-pub).
 //!   umfula also says it is listening (`thingino/<camera>/consumer/umfula`
 //!   = `online`, retained, `offline` as its MQTT will), so the camera
-//!   publishes while umfula needs it;
-//! - **frigate**: Frigate's tracked objects, from its websocket (`/ws`,
-//!   `events`; ws:// or wss:// as the configured address is http or https),
-//!   for cameras without a detector of their own.
+//!   publishes while umfula needs it.
 //!
-//! A stream's source is set on its panel: auto (the camera when it
-//! publishes, else Frigate), camera, frigate or off; `camera:<name>` and
-//! `frigate:<name>` use another name than the stream's.
+//! A stream's source is set on its panel: auto (the camera's detections
+//! under the stream's name), camera, off, or `camera:<name>` for another
+//! name than the stream's.
 //!
 //! Only objects that move count, so a parked car is not motion. For the
 //! camera umfula judges that itself from the boxes: an object moves when
@@ -23,8 +20,7 @@
 //! frame away. The camera's own `moving` flag and track ids are not enough:
 //! a parked car's box jitters and gets flagged, and a fast walker gets a new
 //! track id in every set. One stray box is never motion (it has no earlier
-//! box). A Frigate object counts while Frigate calls it active (not
-//! stationary, not a false positive).
+//! box).
 //!
 //! Nothing runs until a connector asks (`MOTION` on its media socket); the
 //! connections close a minute after the last question.
@@ -33,7 +29,6 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
 use serde_json::{Value, json};
 use tracing::{debug, info};
 
@@ -58,8 +53,6 @@ const MAX_JUMP: f32 = 0.25;
 const STALE: Duration = Duration::from_secs(30);
 /// After connecting, a source counts as there while it gets going.
 const GRACE: Duration = Duration::from_secs(20);
-/// A Frigate object with no news for this long is dropped.
-const FRIGATE_HOLD: Duration = Duration::from_secs(60);
 /// Connections close this long after the last question.
 const IDLE: Duration = Duration::from_secs(60);
 
@@ -81,7 +74,6 @@ pub enum Choice {
     Auto,
     Off,
     Camera(Option<String>),
-    Frigate(Option<String>),
 }
 
 impl Choice {
@@ -102,8 +94,7 @@ impl Choice {
             ("" | "auto", None) => Self::Auto,
             ("off", None) => Self::Off,
             ("camera", n) => Self::Camera(n),
-            ("frigate", n) => Self::Frigate(n),
-            _ => return Err(format!("{s:?}: use auto, camera, frigate or off")),
+            _ => return Err(format!("{s:?}: use auto, camera or off")),
         })
     }
 
@@ -112,9 +103,7 @@ impl Choice {
             Self::Auto => "auto".into(),
             Self::Off => "off".into(),
             Self::Camera(None) => "camera".into(),
-            Self::Frigate(None) => "frigate".into(),
             Self::Camera(Some(n)) => format!("camera:{n}"),
-            Self::Frigate(Some(n)) => format!("frigate:{n}"),
         }
     }
 }
@@ -164,13 +153,6 @@ struct Camera {
     moving: VecDeque<(Instant, [f32; 4])>,
 }
 
-#[derive(Default)]
-struct FrigateCam {
-    seen: Seen,
-    /// Active objects: event id -> (class index, last news).
-    active: HashMap<String, (usize, Instant)>,
-}
-
 struct Conn {
     task: tokio::task::AbortHandle,
     wanted: Instant,
@@ -181,10 +163,8 @@ struct Conn {
 #[derive(Default)]
 struct State {
     cameras: HashMap<String, Camera>,
-    frigate: HashMap<String, FrigateCam>,
     /// MQTT connections by camera name.
     mqtt: HashMap<String, Conn>,
-    frigate_conn: Option<Conn>,
     /// Last question per stream, and what it was told (for the page).
     asked: HashMap<String, (Instant, Option<Reply>)>,
 }
@@ -215,7 +195,7 @@ impl Motion {
     }
 
     pub fn configured(&self) -> bool {
-        self.cfg.mqtt.is_some() || self.cfg.frigate.is_some()
+        self.cfg.mqtt.is_some()
     }
 
     /// The `[motion] mqtt` broker, also used for the cameras' privacy mode (HomeKit).
@@ -251,7 +231,6 @@ impl Motion {
         let now = Instant::now();
         let choice = self.choice(stream);
         let mut st = self.state.lock().unwrap();
-        refresh_frigate(&mut st, now);
         let reply = match &choice {
             Choice::Off => None,
             Choice::Camera(name) => {
@@ -259,30 +238,19 @@ impl Motion {
                 self.want_mqtt(&mut st, cam, now);
                 Self::camera_reply(&st, cam, now)
             }
-            Choice::Frigate(name) => {
-                let cam = name.as_deref().unwrap_or(stream);
-                self.want_frigate(&mut st, now);
-                Self::frigate_reply(&st, cam, now)
-            }
             Choice::Auto => {
                 self.want_mqtt(&mut st, stream, now);
                 let fresh = st.cameras.get(stream).and_then(|c| c.seen.last_msg).is_some_and(|t| now.duration_since(t) < STALE);
-                // The camera gets GRACE to speak before Frigate stands in, so a
-                // camera that sends sparsely does not start on Frigate.
+                // The camera gets GRACE to speak, so a camera that sends sparsely
+                // does not start as "no source".
                 let camera_starting = st.mqtt.get(stream).is_some_and(|c| now.duration_since(c.since) < GRACE);
                 if fresh {
                     Self::camera_reply(&st, stream, now)
+                } else if camera_starting {
+                    // Still finding out whether the camera has it.
+                    Some(Reply { source: "starting", motion: false, class_mask: 0 })
                 } else {
-                    self.want_frigate(&mut st, now);
-                    let frigate_knows = st.frigate.get(stream).and_then(|c| c.seen.last_msg).is_some_and(|t| now.duration_since(t) < STALE);
-                    if frigate_knows && !camera_starting {
-                        Self::frigate_reply(&st, stream, now)
-                    } else if camera_starting || st.frigate_conn.as_ref().is_some_and(|c| now.duration_since(c.since) < GRACE) {
-                        // Still finding out which one has it.
-                        Some(Reply { source: "starting", motion: false, class_mask: 0 })
-                    } else {
-                        None
-                    }
+                    None
                 }
             }
         };
@@ -298,12 +266,12 @@ impl Motion {
     }
 
     /// Where the moving objects are now (x0, y0, x1, y1, 0-1 of the frame), when the camera's own
-    /// detections are the source; empty otherwise (Frigate's boxes are not used).
+    /// detections are the source; empty otherwise.
     pub fn moving_boxes(&self, stream: &str) -> Vec<[f32; 4]> {
         let cam = match self.choice(stream) {
             Choice::Camera(name) => name.unwrap_or_else(|| stream.to_string()),
             Choice::Auto => stream.to_string(),
-            Choice::Frigate(_) | Choice::Off => return Vec::new(),
+            Choice::Off => return Vec::new(),
         };
         let now = Instant::now();
         let st = self.state.lock().unwrap();
@@ -323,16 +291,6 @@ impl Motion {
         Some(seen.map(|c| c.seen.reply("camera", now)).unwrap_or(Reply { source: "camera", motion: false, class_mask: 0 }))
     }
 
-    fn frigate_reply(st: &State, cam: &str, now: Instant) -> Option<Reply> {
-        let c = st.frigate_conn.as_ref()?;
-        let seen = st.frigate.get(cam);
-        let fresh = seen.and_then(|c| c.seen.last_msg).is_some_and(|t| now.duration_since(t) < STALE);
-        if !fresh && !(c.connected && now.duration_since(c.since) < GRACE) {
-            return None;
-        }
-        Some(seen.map(|c| c.seen.reply("frigate", now)).unwrap_or(Reply { source: "frigate", motion: false, class_mask: 0 }))
-    }
-
     fn want_mqtt(&self, st: &mut State, cam: &str, now: Instant) {
         let Some(broker) = self.cfg.mqtt.clone() else { return };
         if let Some(c) = st.mqtt.get_mut(cam) {
@@ -342,17 +300,6 @@ impl Motion {
         info!(camera = cam, "motion: listening to the camera's detections");
         let task = tokio::spawn(run_mqtt(self.me.clone(), broker, cam.to_string(), self.topic(cam))).abort_handle();
         st.mqtt.insert(cam.to_string(), Conn { task, wanted: now, since: now, connected: false });
-    }
-
-    fn want_frigate(&self, st: &mut State, now: Instant) {
-        let Some(base) = self.cfg.frigate.clone() else { return };
-        if let Some(c) = st.frigate_conn.as_mut() {
-            c.wanted = now;
-            return;
-        }
-        info!("motion: listening to Frigate");
-        let task = tokio::spawn(run_frigate(self.me.clone(), base)).abort_handle();
-        st.frigate_conn = Some(Conn { task, wanted: now, since: now, connected: false });
     }
 
     fn reap(&self, now: Instant) {
@@ -365,26 +312,12 @@ impl Motion {
                 info!(camera = cam, "motion: stopped listening to the camera (nobody asks)");
             }
         }
-        if st.frigate_conn.as_ref().is_some_and(|c| now.duration_since(c.wanted) > IDLE) {
-            if let Some(c) = st.frigate_conn.take() {
-                c.task.abort();
-            }
-            st.frigate.clear();
-            info!("motion: stopped listening to Frigate (nobody asks)");
-        }
         st.asked.retain(|_, a| now.duration_since(a.0) <= IDLE);
-        for f in st.frigate.values_mut() {
-            f.active.retain(|_, a| now.duration_since(a.1) <= FRIGATE_HOLD);
-        }
     }
 
-    fn set_connected(&self, mqtt_camera: Option<&str>, up: bool) {
+    fn set_connected(&self, cam: &str, up: bool) {
         let mut st = self.state.lock().unwrap();
-        let conn = match mqtt_camera {
-            Some(cam) => st.mqtt.get_mut(cam),
-            None => st.frigate_conn.as_mut(),
-        };
-        if let Some(c) = conn {
+        if let Some(c) = st.mqtt.get_mut(cam) {
             if up && !c.connected {
                 c.since = Instant::now();
             }
@@ -399,14 +332,6 @@ impl Motion {
         let mut st = self.state.lock().unwrap();
         let c = st.cameras.entry(cam.to_string()).or_default();
         camera_set(c, &v, now);
-    }
-
-    /// One message from Frigate's websocket.
-    fn on_frigate(&self, text: &str) {
-        let Ok(v) = serde_json::from_str::<Value>(text) else { return };
-        let now = Instant::now();
-        let mut st = self.state.lock().unwrap();
-        frigate_message(&mut st.frigate, &v, now);
     }
 
     /// For the page: a stream's setting and what its connectors are told now.
@@ -471,63 +396,6 @@ fn camera_set(c: &mut Camera, v: &Value, now: Instant) {
     }
 }
 
-/// Applies one Frigate websocket message (`{"topic": .., "payload": ..}`).
-fn frigate_message(cams: &mut HashMap<String, FrigateCam>, v: &Value, now: Instant) {
-    let Some(topic) = v["topic"].as_str() else { return };
-    if topic != "events" {
-        // "<camera>/status/detect" and "<camera>/motion" say the camera exists.
-        if let Some(cam) = topic.strip_suffix("/status/detect").or_else(|| topic.strip_suffix("/motion")) {
-            cams.entry(cam.to_string()).or_default().seen.last_msg = Some(now);
-        }
-        return;
-    }
-    // The payload is a JSON string.
-    let payload = match &v["payload"] {
-        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
-        other => other.clone(),
-    };
-    let after = &payload["after"];
-    let (Some(cam), Some(id)) = (after["camera"].as_str(), after["id"].as_str()) else { return };
-    let f = cams.entry(cam.to_string()).or_default();
-    f.seen.last_msg = Some(now);
-    let moving = payload["type"].as_str() != Some("end")
-        && after["end_time"].is_null()
-        && !after["false_positive"].as_bool().unwrap_or(false)
-        && after["active"].as_bool().unwrap_or(true)
-        && !after["stationary"].as_bool().unwrap_or(false);
-    if moving {
-        let class = after["label"].as_str().and_then(class_of).unwrap_or(OTHER);
-        f.active.insert(id.to_string(), (class, now));
-    } else {
-        f.active.remove(id);
-    }
-    f.refresh(now);
-}
-
-impl FrigateCam {
-    /// Frigate's active objects count as moving for as long as they are
-    /// active (Frigate sends news only on changes), up to FRIGATE_HOLD.
-    fn refresh(&mut self, now: Instant) {
-        self.seen.hit = Default::default();
-        for (class, at) in self.active.values() {
-            if now.duration_since(*at) <= FRIGATE_HOLD {
-                self.seen.hit[*class] = Some(now);
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn moving(&self) -> usize {
-        self.active.len()
-    }
-}
-
-fn refresh_frigate(st: &mut State, now: Instant) {
-    for f in st.frigate.values_mut() {
-        f.refresh(now);
-    }
-}
-
 async fn run_mqtt(me: Weak<Motion>, broker: String, cam: String, topic: String) {
     use rumqttc::{AsyncClient, Event, LastWill, MqttOptions, Packet, QoS};
     let consumer = match topic.rsplit_once('/') {
@@ -549,7 +417,7 @@ async fn run_mqtt(me: Weak<Motion>, broker: String, cam: String, topic: String) 
                 let _ = client.try_subscribe(&topic, QoS::AtMostOnce);
                 let _ = client.try_publish(&consumer, QoS::AtLeastOnce, true, "online");
                 let Some(m) = me.upgrade() else { return };
-                m.set_connected(Some(&cam), true);
+                m.set_connected(&cam, true);
             }
             Ok(Event::Incoming(Packet::Publish(p))) if p.topic == topic => {
                 let Some(m) = me.upgrade() else { return };
@@ -559,37 +427,11 @@ async fn run_mqtt(me: Weak<Motion>, broker: String, cam: String, topic: String) 
             Err(e) => {
                 debug!(camera = %cam, "motion: MQTT: {e}");
                 let Some(m) = me.upgrade() else { return };
-                m.set_connected(Some(&cam), false);
+                m.set_connected(&cam, false);
                 drop(m);
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
-    }
-}
-
-async fn run_frigate(me: Weak<Motion>, base: String) {
-    let url = format!("{}/ws", base.trim_end_matches('/').replacen("http", "ws", 1));
-    loop {
-        match tokio_tungstenite::connect_async(url.as_str()).await {
-            Ok((mut ws, _)) => {
-                debug!("motion: Frigate connected");
-                if let Some(m) = me.upgrade() {
-                    m.set_connected(None, true);
-                }
-                while let Some(msg) = ws.next().await {
-                    let Ok(msg) = msg else { break };
-                    if let tokio_tungstenite::tungstenite::Message::Text(t) = msg {
-                        let Some(m) = me.upgrade() else { return };
-                        m.on_frigate(t.as_str());
-                    }
-                }
-            }
-            Err(e) => debug!("motion: Frigate {url}: {e}"),
-        }
-        let Some(m) = me.upgrade() else { return };
-        m.set_connected(None, false);
-        drop(m);
-        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
@@ -618,10 +460,11 @@ mod tests {
         assert_eq!(Choice::parse("").unwrap(), Choice::Auto);
         assert_eq!(Choice::parse("off").unwrap(), Choice::Off);
         assert_eq!(Choice::parse("camera:entrance-cam").unwrap(), Choice::Camera(Some("entrance-cam".into())));
-        assert_eq!(Choice::parse("frigate").unwrap().spec(), "frigate");
+        assert!(Choice::parse("frigate").is_err(), "Frigate is no longer a source");
+        assert!(Choice::parse("frigate:garage-cam").is_err());
         assert!(Choice::parse("camera:a/b").is_err());
         assert!(Choice::parse("pixels").is_err());
-        for s in ["auto", "off", "camera", "frigate", "camera:x", "frigate:garage-cam"] {
+        for s in ["auto", "off", "camera", "camera:x"] {
             assert_eq!(Choice::parse(s).unwrap().spec(), s);
         }
     }
@@ -684,42 +527,4 @@ mod tests {
         // A moving dog: class bit 2.
         assert_eq!(feed(&mut c, t0, 2000, &[("dog", 2, true, 630.0, 60.0)]).class_mask, 4);
     }
-
-    #[test]
-    fn frigate_events() {
-        let t0 = Instant::now();
-        let mut cams = HashMap::new();
-        let ev = |kind: &str, id: &str, label: &str, stationary: bool| {
-            json!({"topic": "events", "payload": json!({"type": kind, "after": {
-                "id": id, "camera": "garage-cam", "label": label, "active": !stationary, "stationary": stationary,
-                "false_positive": false, "end_time": null}}).to_string()})
-        };
-        frigate_message(&mut cams, &json!({"topic": "garage-cam/status/detect", "payload": "ON"}), t0);
-        assert!(cams["garage-cam"].seen.last_msg.is_some());
-        frigate_message(&mut cams, &ev("new", "a", "car", true), t0);
-        assert_eq!(cams["garage-cam"].moving(), 0, "a stationary car is not motion");
-        frigate_message(&mut cams, &ev("update", "b", "person", false), t0);
-        let r = cams["garage-cam"].seen.reply("frigate", t0);
-        assert!(r.motion);
-        assert_eq!(r.class_mask, 1);
-        frigate_message(&mut cams, &ev("end", "b", "person", false), t0);
-        assert!(!cams["garage-cam"].seen.reply("frigate", t0).motion);
-    }
-
-    #[test]
-    fn frigate_active_object_stays_moving() {
-        let t0 = Instant::now();
-        let mut st = State::default();
-        let msg = json!({"topic": "events", "payload": json!({"type": "new", "after": {
-            "id": "p", "camera": "c", "label": "person", "active": true, "stationary": false,
-            "false_positive": false, "end_time": null}}).to_string()});
-        frigate_message(&mut st.frigate, &msg, t0);
-        let later = t0 + Duration::from_secs(10);
-        assert!(!st.frigate["c"].seen.reply("frigate", later).motion, "without a refresh it would lapse");
-        refresh_frigate(&mut st, later);
-        assert!(st.frigate["c"].seen.reply("frigate", later).motion);
-        refresh_frigate(&mut st, t0 + Duration::from_secs(90));
-        assert!(!st.frigate["c"].seen.reply("frigate", t0 + Duration::from_secs(90)).motion);
-    }
-
 }

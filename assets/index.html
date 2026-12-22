@@ -764,14 +764,14 @@ const OUTPUT_NEEDS = { homekit: 'Apple Home takes H.264 only: other video is con
 function motionSection(s) {
   const m = s.motion || {}, ch = m.choice || 'auto';
   const [base, name = ''] = ch.split(':');
-  const from = m.source === 'camera' ? "the camera's detections" : m.source === 'frigate' ? 'Frigate' : '';
+  const from = m.source === 'camera' ? "the camera's detections" : '';
   const now = !m.in_use ? 'Not in use: no HomeKit client of this stream is asking.'
     : !m.source ? 'No motion source answers, so HomeKit shows the sensor as not responding.'
     : m.source === 'starting' ? 'Connecting to the motion source…'
     : `From ${from}: ${m.motion ? 'moving' + (m.classes && m.classes.length ? ' (' + m.classes.join(', ') + ')' : '') : 'nothing moving'}.`;
   const opt = (v, t) => `<option value="${v}"${base === v ? ' selected' : ''}>${t}</option>`;
   return `<h3>Motion</h3><div style="margin-bottom:6px">${m.in_use && m.motion ? '<span class="dot live" style="display:inline-block;vertical-align:middle"></span> ' : ''}${esc(now)}</div>
-    <form id="motionform" data-stream="${esc(s.name)}" class="keep"><div class="grid2"><label>Source<select name="source">${opt('auto', 'Automatic: the camera, else Frigate')}${opt('camera', "The camera's detections")}${opt('frigate', 'Frigate')}${opt('off', 'Off')}</select></label><label>Camera name (if not ${esc(s.name)})<input name="name" value="${esc(name)}" placeholder="${esc(s.name)}" maxlength="64" autocomplete="off"></label></div><div class="actions"><button class="btn" type="submit">Save</button></div><div id="msg"></div></form>
+    <form id="motionform" data-stream="${esc(s.name)}" class="keep"><div class="grid2"><label>Source<select name="source">${opt('auto', "Automatic: the camera's detections")}${opt('camera', "The camera's detections")}${opt('off', 'Off')}</select></label><label>Camera name (if not ${esc(s.name)})<input name="name" value="${esc(name)}" placeholder="${esc(s.name)}" maxlength="64" autocomplete="off"></label></div><div class="actions"><button class="btn" type="submit">Save</button></div><div id="msg"></div></form>
     <div class="dim" style="font-size:12px">For HomeKit's motion sensor and recording (HKSV). Only moving objects count, so a parked car is not motion. Nothing connects until a HomeKit client asks.</div>`;
 }
 
@@ -1228,7 +1228,7 @@ function wire(el) {
   const mf = el.querySelector('#motionform'); if (mf) mf.oninput = mf.onchange = () => { formState = formState || {}; };
   once('#motionform', async (f, fd) => {
     const kind = fd.get('source'), name = (fd.get('name') || '').trim();
-    const source = (kind === 'camera' || kind === 'frigate') && name ? kind + ':' + name : kind;
+    const source = kind === 'camera' && name ? kind + ':' + name : kind;
     const r = await post('POST', '/api/motion', { stream: f.dataset.stream, source });
     if (r.ok) { formState = null; await reopen(selected); } else say(f, r.j, 'The motion source could not be saved.');
   });

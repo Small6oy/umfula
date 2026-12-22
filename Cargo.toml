@@ -1,6 +1,6 @@
 [package]
 name = "umfula"
-version = "0.26.0"
+version = "0.27.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A small RTSP restreamer: pull each camera once, serve many clients"
@@ -34,7 +34,6 @@ sha1 = "0.10"
 md-5 = "0.10"
 tokio = { version = "1.54.1", features = ["full"] }
 toml = "1.2.3"
-tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2.5.9"
