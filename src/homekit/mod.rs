@@ -21,6 +21,7 @@ mod ingest;
 mod kv;
 mod opack;
 mod pairing;
+mod privacy;
 mod recorder;
 mod server;
 mod setup;
@@ -186,7 +187,21 @@ impl HomeKit {
         if cam.recording().active {
             cam.poke_recorder();
         }
-        let mut tasks = vec![tokio::spawn(server.serve(listener)), tokio::spawn(camera::follow_motion(cam, self.motion.clone()))];
+        let mut tasks = vec![tokio::spawn(server.serve(listener)), tokio::spawn(camera::follow_motion(cam.clone(), self.motion.clone()))];
+        if let Some(base) = &c.privacy_topic {
+            match self.motion.broker() {
+                Some(broker) => {
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    cam.link_privacy(tx);
+                    tasks.push(tokio::spawn(privacy::follow(cam.clone(), broker.to_string(), base.clone(), rx)));
+                }
+                None => {
+                    let e = format!("privacy topic {base}: needs an MQTT broker ([motion] mqtt in the config file)");
+                    warn!(client = %c.name, "HomeKit {e}");
+                    status.lock().unwrap().last_error = Some(e);
+                }
+            }
+        }
         if c.hksv3 {
             // HKSV3 tiers state each stream's size and bitrate: learn the ones never seen yet, once.
             let (hub, label) = (self.hub.clone(), format!("HomeKit: {} (checking)", c.name));

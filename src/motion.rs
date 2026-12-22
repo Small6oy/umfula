@@ -218,6 +218,11 @@ impl Motion {
         self.cfg.mqtt.is_some() || self.cfg.frigate.is_some()
     }
 
+    /// The `[motion] mqtt` broker, also used for the cameras' privacy mode (HomeKit).
+    pub fn broker(&self) -> Option<&str> {
+        self.cfg.mqtt.as_deref()
+    }
+
     pub fn choice(&self, stream: &str) -> Choice {
         self.choices.lock().unwrap().get(stream).cloned().unwrap_or_default()
     }

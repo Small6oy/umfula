@@ -120,6 +120,11 @@ pub struct ClientConfig {
     /// machine; an H.265 stream goes as it is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hksv3: bool,
+    /// HomeKit: the source camera's privacy mode over MQTT (Thingino's Home Assistant topics, e.g.
+    /// `cameras/<camera>/privacy`: `<base>/set` and `<base>/state`, `ON` / `OFF`), kept the same as
+    /// Camera Active in Home: off in Home = privacy on, and the other way. None = not linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy_topic: Option<String>,
     /// Seconds since 1970.
     pub created: u64,
 }
@@ -129,6 +134,22 @@ pub struct ClientConfig {
 pub struct LiveViewSide {
     pub device: String,
     pub height: u32,
+}
+
+/// A privacy base topic as typed: blank = none; otherwise a plain MQTT topic
+/// without wildcards (`/set` and `/state` are added to it).
+pub fn check_privacy_topic(topic: Option<&str>) -> Result<Option<String>, String> {
+    let Some(t) = topic.map(str::trim).filter(|t| !t.is_empty()) else { return Ok(None) };
+    let t = t.trim_end_matches('/');
+    for end in ["/set", "/state"] {
+        if t.ends_with(end) {
+            return Err(format!("give the base topic, without {end} (umfula adds /set and /state)"));
+        }
+    }
+    if t.is_empty() || t.len() > 200 || t.contains(['#', '+']) || t.chars().any(char::is_control) {
+        return Err(format!("{t:?} is not an MQTT topic (no # or +, up to 200 characters)"));
+    }
+    Ok(Some(t.to_string()))
 }
 
 /// HomeKit, Matter and ONVIF: the smaller live-view stream has to be the
@@ -161,6 +182,7 @@ impl ClientConfig {
             sub: None,
             format: None,
             hksv3: false,
+            privacy_topic: None,
             created: 0,
         }
     }
@@ -357,6 +379,7 @@ impl Clients {
             sub: if matches!(out.id, "homekit" | "matter" | "onvif") { sub.filter(|s| s != stream) } else { None },
             format: None,
             hksv3: false,
+            privacy_topic: None,
             created: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         };
         let mut next = list.clone();
@@ -384,6 +407,7 @@ impl Clients {
     /// Changes an added client. Only what makes sense for every output can
     /// change: its name, the stream it gets, and its address. The output
     /// itself cannot (remove the client and add it again).
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &self,
         id: &str,
@@ -392,6 +416,7 @@ impl Clients {
         address: Option<Option<String>>,
         format: Option<Option<String>>,
         hksv3: Option<bool>,
+        privacy_topic: Option<Option<String>>,
     ) -> Result<ClientConfig, String> {
         let Some(dir) = &self.dir else {
             return Err("adding clients is off: set data_dir in the config file".into());
@@ -438,6 +463,13 @@ impl Clients {
             }
             new.hksv3 = on;
         }
+        if let Some(topic) = privacy_topic {
+            let topic = check_privacy_topic(topic.as_deref())?;
+            if topic.is_some() && new.output != "homekit" {
+                return Err("the privacy topic is a HomeKit option".into());
+            }
+            new.privacy_topic = topic;
+        }
         if new == old {
             return Ok(new);
         }
@@ -445,7 +477,7 @@ impl Clients {
         next[pos] = new.clone();
         save(dir, &next).map_err(|e| format!("not saved: {e:#}"))?;
         *list = next;
-        if new.stream != old.stream || new.name != old.name || new.format != old.format || new.hksv3 != old.hksv3 {
+        if new.stream != old.stream || new.name != old.name || new.format != old.format || new.hksv3 != old.hksv3 || new.privacy_topic != old.privacy_topic {
             self.restart(&old, &new);
         }
         info!(client = %new.name, stream = %new.stream, "client changed");
@@ -633,6 +665,37 @@ mod tests {
         c.add("x", "cam", "rtsp", None, None).unwrap();
         assert!(c.add("X", "cam2", "rtsp", None, None).is_err(), "names are unique");
         assert!(Clients::load(None, None, None, None).unwrap().add("y", "cam", "rtsp", None, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn privacy_topic_forms() {
+        assert_eq!(check_privacy_topic(None), Ok(None));
+        assert_eq!(check_privacy_topic(Some("  ")), Ok(None), "blank clears it");
+        assert_eq!(check_privacy_topic(Some(" cameras/cam/privacy/ ")), Ok(Some("cameras/cam/privacy".into())));
+        assert!(check_privacy_topic(Some("cameras/cam/privacy/set")).unwrap_err().contains("/set"));
+        assert!(check_privacy_topic(Some("cameras/cam/privacy/state")).is_err());
+        assert!(check_privacy_topic(Some("cameras/+/privacy")).is_err());
+        assert!(check_privacy_topic(Some("cameras/#")).is_err());
+        assert!(check_privacy_topic(Some("/")).is_err());
+    }
+
+    #[test]
+    fn privacy_topic_is_homekit_only_and_saved() {
+        let dir = temp("privacy");
+        let c = Clients::load(Some(&dir), None, None, None).unwrap();
+        let a = c.add("Frigate", "cam", "rtsp", None, None).unwrap();
+        assert!(c.update(&a.id, None, None, None, None, None, Some(Some("cameras/cam/privacy".into()))).is_err());
+        // Clearing is fine for any output.
+        assert!(c.update(&a.id, None, None, None, None, None, Some(None)).is_ok());
+        // A saved HomeKit client with the topic loads with it, and old files without it load as before.
+        let mut hk = ClientConfig::for_stream("pan-cam", "homekit");
+        hk.privacy_topic = Some("cameras/ing-wyze-campan3-bd8d/privacy".into());
+        let json = serde_json::to_string(&hk).unwrap();
+        assert!(json.contains(r#""privacy_topic":"cameras/ing-wyze-campan3-bd8d/privacy""#), "{json}");
+        assert_eq!(serde_json::from_str::<ClientConfig>(&json).unwrap(), hk);
+        let plain = serde_json::to_string(&ClientConfig::for_stream("pan-cam", "homekit")).unwrap();
+        assert!(!plain.contains("privacy"), "{plain}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -254,6 +254,8 @@ pub struct Camera {
     pub data_stream: Option<Arc<super::hds::DataStreams>>,
     /// HKSV3: the clip uploads.
     uploads: Option<Arc<super::ingest::Uploads>>,
+    /// The source camera's privacy mode follows Camera Active (`privacy_topic`): Home's switches go here.
+    privacy: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<bool>>,
 }
 
 // Where the earlier connector kept these, in its own format.
@@ -291,7 +293,7 @@ impl Camera {
             let clips = uploads.as_ref().map(|u| u.clips.clone());
             let data_stream = Some(super::hds::DataStreams::new(me.clone(), format!("HomeKit: {}", cfg.name), clips));
             let paired = std::sync::atomic::AtomicBool::new(store.is_paired());
-            Self { hub, cfg, store, events, snapshots, state: Mutex::new(state), paired, data_stream, uploads }
+            Self { hub, cfg, store, events, snapshots, state: Mutex::new(state), paired, data_stream, uploads, privacy: Default::default() }
         })
     }
 
@@ -392,6 +394,54 @@ impl Camera {
 
     pub fn homekit_active(&self) -> bool {
         self.state.lock().unwrap().opmode.homekit_active
+    }
+
+    /// From now on Home switching the camera on or off is sent here (privacy off or on).
+    pub(super) fn link_privacy(&self, tx: tokio::sync::mpsc::UnboundedSender<bool>) {
+        let _ = self.privacy.set(tx);
+    }
+
+    /// Switches the camera on or off (Camera Active), with what goes with it: live views and
+    /// recordings end when it goes off. `except`: the session that wrote it (Home); None: the
+    /// source camera's privacy mode changed, every controller is told. False: it already was.
+    pub(super) fn switch_active(&self, on: bool, except: Option<u64>, why: &str) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.opmode.homekit_active == on {
+            return false;
+        }
+        st.opmode.homekit_active = on;
+        self.save_opmode(&st.opmode);
+        info!(client = %self.cfg.name, "HomeKit: camera switched {} {why}", if on { "on" } else { "off" });
+        let ended = format!("the camera was switched off {why}");
+        if self.cfg.hksv3 {
+            self.raise(hksv3::GOM_ACTIVE, except);
+            self.raise(hksv3::MT_STATUS, None);
+            if !on {
+                st.mt.clear();
+            }
+        } else {
+            self.raise(HOMEKIT_ACTIVE, except);
+            if !on {
+                for i in 0..CAMERA.len() {
+                    self.end_slot(&mut st, i, &ended);
+                }
+            }
+        }
+        drop(st);
+        if !on && let Some(ds) = &self.data_stream {
+            ds.stop_recordings(&ended);
+        }
+        self.poke_recorder();
+        true
+    }
+
+    /// Home wrote Camera Active.
+    fn home_switched(&self, on: bool, session: u64) {
+        if self.switch_active(on, Some(session), "in Home")
+            && let Some(tx) = self.privacy.get()
+        {
+            let _ = tx.send(!on);
+        }
     }
 
     pub fn client(&self) -> &ClientConfig {
@@ -1126,12 +1176,15 @@ impl Camera {
                 }
                 Ok(None)
             })(),
-            hksv3::GOM_ACTIVE | hksv3::GOM_INDICATOR | hksv3::GOM_NIGHT => (|| {
+            hksv3::GOM_ACTIVE => on().map(|v| {
+                self.home_switched(v, ctx.session);
+                None
+            }),
+            hksv3::GOM_INDICATOR | hksv3::GOM_NIGHT => (|| {
                 let v = on()?;
                 let mut st = self.state.lock().unwrap();
                 let before = st.opmode;
                 match iid {
-                    hksv3::GOM_ACTIVE => st.opmode.homekit_active = v,
                     hksv3::GOM_INDICATOR => st.opmode.indicator = v,
                     _ => st.opmode.night_vision = v,
                 }
@@ -1139,17 +1192,6 @@ impl Camera {
                     self.save_opmode(&st.opmode);
                     self.raise(iid, Some(ctx.session));
                     self.raise(hksv3::MT_STATUS, None);
-                    if iid == hksv3::GOM_ACTIVE {
-                        info!(client = %self.cfg.name, "HomeKit: camera switched {}", if v { "on" } else { "off" });
-                        if !v {
-                            st.mt.clear();
-                        }
-                        drop(st);
-                        if !v && let Some(ds) = &self.data_stream {
-                            ds.stop_recordings("the camera was switched off");
-                        }
-                        self.poke_recorder();
-                    }
                 }
                 Ok(None)
             })(),
@@ -1437,33 +1479,24 @@ impl Accessory for Camera {
             // Names are kept by the controller; accept the write.
             84 => {}
             _ if iid >= CLASS_BASE && (iid - CLASS_BASE) % 16 == 4 => {}
-            EVENT_SNAPSHOTS | PERIODIC_SNAPSHOTS | HOMEKIT_ACTIVE | INDICATOR | NIGHT_VISION => {
+            HOMEKIT_ACTIVE => {
+                let v = on()?;
+                drop(st);
+                self.home_switched(v, ctx.session);
+                return Ok(None);
+            }
+            EVENT_SNAPSHOTS | PERIODIC_SNAPSHOTS | INDICATOR | NIGHT_VISION => {
                 let v = on()?;
                 let before = st.opmode;
                 match iid {
                     EVENT_SNAPSHOTS => st.opmode.event_snapshots = v,
                     PERIODIC_SNAPSHOTS => st.opmode.periodic_snapshots = v,
-                    HOMEKIT_ACTIVE => st.opmode.homekit_active = v,
                     INDICATOR => st.opmode.indicator = v,
                     _ => st.opmode.night_vision = v,
                 }
                 if st.opmode != before {
                     self.save_opmode(&st.opmode);
                     self.raise(iid, Some(ctx.session));
-                    if iid == HOMEKIT_ACTIVE {
-                        info!(client = %self.cfg.name, "HomeKit: camera switched {}", if v { "on" } else { "off" });
-                        if !v {
-                            for i in 0..CAMERA.len() {
-                                self.end_slot(&mut st, i, "the camera was switched off");
-                            }
-                        }
-                        drop(st);
-                        if !v && let Some(ds) = &self.data_stream {
-                            ds.stop_recordings("the camera was switched off");
-                        }
-                        self.poke_recorder();
-                        return Ok(None);
-                    }
                 }
             }
             REC_ACTIVE | REC_AUDIO_ACTIVE => {
@@ -1617,6 +1650,153 @@ fn sound_needs_aac(want: &crate::convert::Want, info: Option<&crate::hub::Stream
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_camera(tag: &str, hksv3: bool) -> (Arc<Camera>, broadcast::Receiver<Event>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("umfula-hk-privacy-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        test_camera_in(&dir, hksv3)
+    }
+
+    /// A camera on the pairing store in `dir` (kept, so a second one is the first after a restart).
+    fn test_camera_in(dir: &std::path::Path, hksv3: bool) -> (Arc<Camera>, broadcast::Receiver<Event>, std::path::PathBuf) {
+        let dir = dir.to_path_buf();
+        let hub = Hub::start(&crate::config::Config::parse("").unwrap(), &Default::default(), &Default::default());
+        let mut c = ClientConfig::for_stream("pan-cam", "homekit");
+        c.hksv3 = hksv3;
+        let (tx, rx) = broadcast::channel(64);
+        (Camera::new(hub, c, Store::new(&dir), tx, None), rx, dir)
+    }
+
+    fn raised(rx: &mut broadcast::Receiver<Event>) -> Vec<(u64, Option<u64>)> {
+        let mut v = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            v.push((e.iid, e.except));
+        }
+        v
+    }
+
+    #[tokio::test]
+    async fn camera_active_follows_home_and_the_cameras_privacy() {
+        for form in [false, true] {
+            let (cam, mut rx, dir) = test_camera(if form { "hksv3" } else { "classic" }, form);
+            let iid = if form { hksv3::GOM_ACTIVE } else { HOMEKIT_ACTIVE };
+            let (tx, mut privacy) = tokio::sync::mpsc::unbounded_channel();
+            cam.link_privacy(tx);
+            assert!(cam.homekit_active());
+            // Switched off in Home: privacy on goes to the camera; the other controllers are told.
+            cam.home_switched(false, 7);
+            assert!(!cam.homekit_active());
+            assert_eq!(privacy.try_recv().ok(), Some(true));
+            assert!(raised(&mut rx).contains(&(iid, Some(7))));
+            // The camera's state coming back: nothing changes, nothing is sent, nobody is told.
+            assert!(!cam.switch_active(false, None, "by the camera's privacy mode"));
+            assert!(raised(&mut rx).is_empty());
+            assert!(privacy.try_recv().is_err());
+            // The same write again in Home: no command.
+            cam.home_switched(false, 7);
+            assert!(privacy.try_recv().is_err());
+            // Privacy switched off on the camera itself: every controller is told, nothing goes back.
+            assert!(cam.switch_active(true, None, "as the camera's privacy mode ended"));
+            assert!(cam.homekit_active());
+            assert!(raised(&mut rx).contains(&(iid, None)));
+            assert!(privacy.try_recv().is_err());
+            // Kept across restarts like a write from Home.
+            assert!(cam.switch_active(false, None, "by the camera's privacy mode"));
+            drop(cam);
+            let (again, _, _) = test_camera_in(&dir, form);
+            assert!(!again.homekit_active());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Against a real broker, with a fake camera that answers `<base>/set` with a retained `<base>/state`
+    /// like Thingino's add-on does. `UMFULA_TEST_MQTT=mqtt://127.0.0.1:1883 cargo test privacy_over_mqtt -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs an MQTT broker in UMFULA_TEST_MQTT"]
+    async fn privacy_over_mqtt() {
+        use rumqttc::{AsyncClient, Event as Mq, MqttOptions, Packet, QoS};
+        let broker = std::env::var("UMFULA_TEST_MQTT").expect("UMFULA_TEST_MQTT=mqtt://host:port");
+        let base = format!("umfula-test/privacy-{}", std::process::id());
+        let (state, set) = (format!("{base}/state"), format!("{base}/set"));
+        let target = crate::config::MqttBroker::parse(&broker).unwrap();
+        let (fake, mut ev) = AsyncClient::new(MqttOptions::new(format!("umfula-test-cam-{}", std::process::id()), target.host, target.port), 16);
+        let (got_tx, mut got) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (subscribed_tx, subscribed) = tokio::sync::oneshot::channel();
+        {
+            let (fake, state, set) = (fake.clone(), state.clone(), set.clone());
+            let mut subscribed_tx = Some(subscribed_tx);
+            tokio::spawn(async move {
+                loop {
+                    match ev.poll().await {
+                        Ok(Mq::Incoming(Packet::ConnAck(_))) => {
+                            let _ = fake.try_subscribe(&set, QoS::AtLeastOnce);
+                        }
+                        Ok(Mq::Incoming(Packet::SubAck(_))) => {
+                            if let Some(t) = subscribed_tx.take() {
+                                let _ = t.send(());
+                            }
+                        }
+                        Ok(Mq::Incoming(Packet::Publish(p))) if p.topic == set => {
+                            let v = String::from_utf8_lossy(&p.payload).to_string();
+                            let _ = fake.try_publish(&state, QoS::AtLeastOnce, true, v.clone());
+                            let _ = got_tx.send(v);
+                        }
+                        Ok(_) => {}
+                        Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                    }
+                }
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(5), subscribed).await.expect("broker").unwrap();
+        async fn until(what: &str, f: impl Fn() -> bool) {
+            for _ in 0..100 {
+                if f() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("{what}: not within 5 s");
+        }
+        // Privacy is on at the camera before umfula starts (retained): the camera wins.
+        fake.publish(&state, QoS::AtLeastOnce, true, "ON").await.unwrap();
+        let (cam, mut rx, dir) = test_camera("mqtt", false);
+        let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
+        cam.link_privacy(tx);
+        let task = tokio::spawn(super::super::privacy::follow(cam.clone(), broker.clone(), base.clone(), commands));
+        until("retained ON switches the camera off", || !cam.homekit_active()).await;
+        assert_eq!(raised(&mut rx), vec![(HOMEKIT_ACTIVE, None)]);
+
+        // Switched on in Home: OFF goes out, the camera confirms, nothing flips back.
+        cam.home_switched(true, 7);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), got.recv()).await.unwrap().as_deref(), Some("OFF"));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(cam.homekit_active());
+        assert_eq!(raised(&mut rx), vec![(HOMEKIT_ACTIVE, Some(7))]);
+
+        // Off and on again quickly in Home: the late confirmation of the first is not applied.
+        cam.home_switched(false, 7);
+        cam.home_switched(true, 7);
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            sent.push(tokio::time::timeout(Duration::from_secs(5), got.recv()).await.unwrap().unwrap());
+        }
+        assert_eq!(sent, ["ON", "OFF"]);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(cam.homekit_active());
+        assert_eq!(raised(&mut rx), vec![(HOMEKIT_ACTIVE, Some(7)), (HOMEKIT_ACTIVE, Some(7))], "no flip from the camera's answers");
+
+        // Privacy on from elsewhere (the camera's web UI): off in Home, every controller told, no command back.
+        fake.publish(&state, QoS::AtLeastOnce, true, "ON").await.unwrap();
+        until("privacy ON from the camera", || !cam.homekit_active()).await;
+        assert_eq!(raised(&mut rx), vec![(HOMEKIT_ACTIVE, None)]);
+        assert!(tokio::time::timeout(Duration::from_secs(1), got.recv()).await.is_err(), "nothing sent back");
+
+        task.abort();
+        fake.publish(&state, QoS::AtLeastOnce, true, "").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn recordings_ask_for_aac_only_when_the_sound_is_something_else() {

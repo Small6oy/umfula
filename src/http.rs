@@ -1198,6 +1198,9 @@ struct EditClientRequest {
     /// HomeKit: HomeKit Secure Video 3 on or off.
     #[serde(default)]
     hksv3: Option<bool>,
+    /// HomeKit: the source camera's privacy base topic (MQTT); present and empty = not linked.
+    #[serde(default)]
+    privacy_topic: Option<String>,
 }
 
 /// Changes an added client's name, stream or address. Its output type is
@@ -1217,7 +1220,7 @@ async fn edit_client(
         .address
         .map(|a| Some(a.trim().to_string()).filter(|a| !a.is_empty()));
     let format_changed = req.format.is_some();
-    match app.clients.update(&id, req.name.as_deref(), req.stream.as_deref(), address, req.format.map(Some), req.hksv3) {
+    match app.clients.update(&id, req.name.as_deref(), req.stream.as_deref(), address, req.format.map(Some), req.hksv3, req.privacy_topic.map(Some)) {
         Ok(c) => {
             if format_changed {
                 sync_wants(&app, &_guard);
