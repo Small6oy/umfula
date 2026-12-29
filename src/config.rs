@@ -41,6 +41,130 @@ pub struct MotionConfig {
     /// (default `thingino/{camera}/detections`).
     #[serde(default)]
     pub topic: Option<String>,
+    /// Topics that say on or off, for cameras and recorders that publish those
+    /// instead of boxes; `{camera}` = the camera's name.
+    #[serde(default)]
+    pub sensors: Option<SensorTopics>,
+    /// What is different for single cameras, by name: a topic here is added to
+    /// `sensors` or takes the place of the one there; `[]` takes it away.
+    #[serde(default)]
+    pub cameras: BTreeMap<String, SensorTopics>,
+}
+
+/// MQTT topics whose messages are `ON`/`OFF`, `true`/`false` or a count (above
+/// 0 = on). A person, vehicle or animal is motion too.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SensorTopics {
+    #[serde(default)]
+    pub motion: Topics,
+    #[serde(default)]
+    pub person: Topics,
+    #[serde(default)]
+    pub vehicle: Topics,
+    #[serde(default)]
+    pub animal: Topics,
+    /// Say whether the publisher is there (`online`/`offline` and the like);
+    /// with several, all of them have to.
+    #[serde(default)]
+    pub available: Topics,
+}
+
+/// One topic, or a list (a recorder may have one per kind of vehicle). None =
+/// not set, which for a single camera is not the same as an empty list.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(from = "OneOrMore")]
+pub struct Topics(Option<Vec<String>>);
+
+impl Topics {
+    pub fn list(&self) -> &[String] {
+        self.0.as_deref().unwrap_or_default()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrMore {
+    One(String),
+    More(Vec<String>),
+}
+
+impl From<OneOrMore> for Topics {
+    fn from(t: OneOrMore) -> Self {
+        Self(Some(match t {
+            OneOrMore::One(t) => vec![t],
+            OneOrMore::More(t) => t,
+        }))
+    }
+}
+
+impl SensorTopics {
+    /// The sensors' topics: per class (as in `motion::CLASSES`), then motion.
+    pub fn sensors(&self) -> [&[String]; 4] {
+        [self.person.list(), self.vehicle.list(), self.animal.list(), self.motion.list()]
+    }
+
+    /// Every topic to listen to.
+    pub fn all(&self) -> impl Iterator<Item = &String> {
+        self.sensors().into_iter().flatten().chain(self.available.list())
+    }
+
+    /// These topics, and those of `shared` for what is not set here.
+    fn over(&self, shared: &Self) -> Self {
+        let pick = |own: &Topics, shared: &Topics| if own.0.is_some() { own.clone() } else { shared.clone() };
+        Self {
+            motion: pick(&self.motion, &shared.motion),
+            person: pick(&self.person, &shared.person),
+            vehicle: pick(&self.vehicle, &shared.vehicle),
+            animal: pick(&self.animal, &shared.animal),
+            available: pick(&self.available, &shared.available),
+        }
+    }
+
+    /// These topics with the camera's name filled in.
+    fn named(&self, camera: &str) -> Self {
+        let fill = |t: &Topics| Topics(t.0.as_ref().map(|l| l.iter().map(|t| t.replace("{camera}", camera)).collect()));
+        Self {
+            motion: fill(&self.motion),
+            person: fill(&self.person),
+            vehicle: fill(&self.vehicle),
+            animal: fill(&self.animal),
+            available: fill(&self.available),
+        }
+    }
+}
+
+impl MotionConfig {
+    /// The on/off topics of a camera; None = it publishes boxes on `topic`.
+    pub fn sensors_for(&self, camera: &str) -> Option<SensorTopics> {
+        let shared = self.sensors.clone().unwrap_or_default();
+        let topics = self.cameras.get(camera).map_or_else(|| shared.clone(), |own| own.over(&shared)).named(camera);
+        topics.sensors().iter().any(|t| !t.is_empty()).then_some(topics)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if let Some(m) = &self.mqtt {
+            MqttBroker::parse(m).map_err(|e| format!("motion.mqtt: {e}"))?;
+        }
+        if self.mqtt.is_none() && (self.sensors.is_some() || !self.cameras.is_empty()) {
+            return Err("motion.sensors and motion.cameras need motion.mqtt".into());
+        }
+        let shared = self.sensors.iter().map(|s| ("motion.sensors".to_string(), s));
+        for (at, s) in shared.chain(self.cameras.iter().map(|(n, s)| (format!("motion.cameras.{n}"), s))) {
+            for t in s.all() {
+                if t.is_empty() || t.contains(['+', '#']) {
+                    return Err(format!("{at}: {t:?} must be one topic, without wildcards"));
+                }
+            }
+        }
+        if let Some(t) = self.sensors.iter().flat_map(|s| s.sensors()).flatten().find(|t| !t.contains("{camera}")) {
+            return Err(format!("motion.sensors: {t:?} needs {{camera}}; topics of one camera go in [motion.cameras.<name>]"));
+        }
+        if let Some(n) = self.cameras.keys().find(|n| !valid_stream_name(n)) {
+            return Err(format!("motion.cameras: {n:?}: use letters, digits, '-', '_' and '.' only"));
+        }
+        Ok(())
+    }
 }
 
 /// Where `[motion] mqtt` points: host, port and the optional login.
@@ -270,9 +394,7 @@ impl Config {
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let cfg: Config = toml::from_str(text)?;
-        if let Some(m) = &cfg.motion.mqtt {
-            MqttBroker::parse(m).map_err(|e| anyhow::anyhow!("motion.mqtt: {e}"))?;
-        }
+        cfg.motion.check().map_err(anyhow::Error::msg)?;
         for (name, s) in &cfg.streams {
             if !valid_stream_name(name) {
                 bail!("stream name {name:?}: use letters, digits, '-', '_' and '.' only");
@@ -345,6 +467,40 @@ mod tests {
         assert!(Config::parse("[motion]\nmqtt = \"mqtt://u:p@h\"").is_ok());
         assert!(Config::parse("[motion]\nmqtt = \"192.0.2.5:1883\"").is_ok());
         assert!(Config::parse("[motion]\nmqtt = \"mqtts://h\"").is_err());
+    }
+
+    #[test]
+    fn motion_sensor_topics() {
+        let m = |s: &str| Config::parse(&format!("[motion]\nmqtt = \"h\"\n{s}")).map(|c| c.motion);
+        let c = m(r#"
+            [motion.sensors]
+            person = "nvr/{camera}/person"
+            vehicle = ["nvr/{camera}/car", "nvr/{camera}/bus"]
+            available = "nvr/available"
+            [motion.cameras.porch]
+            motion = "bridge/0011/motion"
+            vehicle = []
+            [motion.cameras.boxes]
+            person = []
+            vehicle = []
+            "#)
+        .unwrap();
+        let yard = c.sensors_for("yard").unwrap();
+        assert_eq!(yard.person.list(), ["nvr/yard/person"]);
+        assert_eq!(yard.vehicle.list(), ["nvr/yard/car", "nvr/yard/bus"]);
+        assert_eq!(yard.available.list(), ["nvr/available"]);
+        // A camera's own table adds, replaces and takes away; with nothing left it publishes boxes.
+        let porch = c.sensors_for("porch").unwrap();
+        assert_eq!(porch.motion.list(), ["bridge/0011/motion"]);
+        assert_eq!(porch.person.list(), ["nvr/porch/person"]);
+        assert!(porch.vehicle.list().is_empty());
+        assert_eq!(c.sensors_for("boxes"), None);
+        assert_eq!(m("").unwrap().sensors_for("yard"), None);
+
+        assert!(m("[motion.sensors]\nmotion = \"all/motion\"").is_err(), "the same topic for every camera");
+        assert!(m("[motion.sensors]\nmotion = \"+/{camera}\"").is_err(), "wildcard");
+        assert!(m("[motion.cameras.\"a/b\"]\nmotion = \"x\"").is_err());
+        assert!(Config::parse("[motion.cameras.a]\nmotion = \"x\"").is_err(), "no broker");
     }
 
     #[test]

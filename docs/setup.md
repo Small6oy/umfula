@@ -255,6 +255,7 @@ Everything umfula learns at run time is in `data_dir`: adopted cameras, client n
 | `cannot listen on 0.0.0.0:8554: Address already in use` | another restreamer has the port; change `listen` |
 | No cameras found | bridged Docker (use `compose.host.yml`), discovery off, or the camera is on another VLAN (mDNS doesn't cross VLANs) |
 | Apple Home can't find the camera | same as above: HomeKit needs mDNS, so host networking |
+| Apple Home shows no motion | open the stream on the status page: its **Motion** section says what is missing |
 | WebRTC page stays black | the browser can't reach umfula over UDP (bridged Docker without `UMFULA_WEBRTC_IP`, or from outside the LAN); use the HLS page instead |
 | Snapshot returns 502 | `umfula-snap` is missing (plain binary: install it or set `UMFULA_SNAP`), or the stream has no picture yet |
 | A client gets no converted stream | `umfula-conv` missing, no GPU in the container, or no access to the render group |
