@@ -275,6 +275,15 @@ impl Motion {
         self.cfg.mqtt.as_deref()
     }
 
+    /// Which of CLASSES a stream has a sensor for: with on/off topics, those
+    /// that have one; a camera that publishes boxes may send any.
+    pub fn classes(&self, stream: &str) -> [bool; CLASSES.len()] {
+        match self.cfg.sensors_for(self.choice(stream).camera(stream)) {
+            Some(t) => std::array::from_fn(|i| !t.sensors()[i].is_empty()),
+            None => [true; CLASSES.len()],
+        }
+    }
+
     pub fn choice(&self, stream: &str) -> Choice {
         self.choices.lock().unwrap().get(stream).cloned().unwrap_or_default()
     }
@@ -736,6 +745,8 @@ mod tests {
         let cfg = MotionConfig { mqtt: Some("192.0.2.5".into()), sensors: Some(SensorTopics { person: one("{camera}/person"), ..Default::default() }), ..Default::default() };
         let m = Motion::new(cfg.clone(), &BTreeMap::from([("yard_sub".into(), "camera:yard".into())]));
         let t = cfg.sensors_for("yard").unwrap();
+        assert_eq!(m.classes("yard_sub"), [true, false, false], "only what has a topic");
+        assert_eq!(Motion::new(MotionConfig::default(), &BTreeMap::new()).classes("yard"), [true; 3]);
         assert_eq!(m.query("yard").unwrap().source, "starting");
         m.set_connected("yard", None);
         // Long past every time limit for boxes.

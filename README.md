@@ -224,7 +224,7 @@ HomeKit details:
   ```toml
   [motion.sensors]
   motion = "frigate/{camera}/motion"          # enough for recording: Apple Home finds the people, pets, cars and packages
-  person = "frigate/{camera}/person/active"   # for the Person sensor; also vehicle and animal
+  person = "frigate/{camera}/person/active"   # adds a Person sensor; also vehicle and animal
   available = "frigate/available"             # optional: online/offline
 
   [motion.cameras.driveway]                   # only what is different for one camera
