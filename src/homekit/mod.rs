@@ -52,6 +52,12 @@ use crate::outputs::snapshot::Snapshots;
 const DATABASE_VERSION: u8 = 3;
 /// The same for the HKSV3 form (the client's `hksv3` option): switching form raises the configuration number.
 const DATABASE_VERSION_HKSV3: u8 = 0x80 | 1;
+
+/// The version of a camera's set of services: bits 4-6 are the class sensors it does not have.
+fn database_version(hksv3: bool, classes: [bool; crate::motion::CLASSES.len()]) -> u8 {
+    let form = if hksv3 { DATABASE_VERSION_HKSV3 } else { DATABASE_VERSION };
+    classes.iter().enumerate().fold(form, |v, (i, has)| if *has { v } else { v | 0x10 << i })
+}
 /// Where the store remembers which database version it last served.
 const KEY_DATABASE: u8 = 0x04;
 
@@ -145,7 +151,8 @@ impl HomeKit {
         let store = kv::Store::new(&dir.join("store"));
         setup::provision(dir, &store)?;
         let identity = pairing::Identity::load(&store)?;
-        let version = if c.hksv3 { DATABASE_VERSION_HKSV3 } else { DATABASE_VERSION };
+        let classes = self.motion.classes(&c.stream);
+        let version = database_version(c.hksv3, classes);
         if store.get(kv::APP, KEY_DATABASE).as_deref() != Some(&[version]) {
             // First start with this set of services (also: first start after the
             // earlier connector): controllers must read them again.
@@ -162,7 +169,7 @@ impl HomeKit {
         let listener = TcpListener::from_std(std_listener)?;
 
         let (events, _) = broadcast::channel(64);
-        let cam = camera::Camera::new(self.hub.clone(), c.clone(), store.clone(), events.clone(), self.snapshots.clone());
+        let cam = camera::Camera::new(self.hub.clone(), c.clone(), store.clone(), events.clone(), self.snapshots.clone(), classes);
         let advertise = {
             let (this, c, store, device_id, advertised) = (Arc::downgrade(self), c.clone(), store.clone(), identity.device_id.clone(), advertised.clone());
             let cam = Arc::downgrade(&cam);
@@ -316,6 +323,17 @@ pub fn qr_svg_for(payload: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_set_of_services_has_its_own_version() {
+        let mut seen = std::collections::HashSet::new();
+        for n in 0..16u8 {
+            assert!(seen.insert(database_version(n & 8 != 0, [n & 1 != 0, n & 2 != 0, n & 4 != 0])));
+        }
+        // With every class it is what it always was: paired cameras do not change.
+        assert_eq!(database_version(false, [true; 3]), DATABASE_VERSION);
+        assert_eq!(database_version(true, [true; 3]), DATABASE_VERSION_HKSV3);
+    }
 
     /// Everything that reads bytes a controller sent must cope with nonsense:
     /// cut-off, random and hostile input may be refused but never panics.

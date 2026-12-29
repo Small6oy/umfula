@@ -34,7 +34,7 @@ listen = "0.0.0.0:8555"
 # For a camera or recorder that publishes on/off or a count instead. Use the lines you need; {camera} = its name.
 # [motion.sensors]
 # motion = "frigate/{camera}/motion"          # enough for recording
-# person = "frigate/{camera}/person/active"   # for the Person sensor; also vehicle and animal
+# person = "frigate/{camera}/person/active"   # adds a Person sensor; also vehicle and animal
 # available = "frigate/available"             # optional: online/offline
 #
 # [motion.cameras.driveway]                   # only what is different for one camera; [] takes a topic away

@@ -254,6 +254,8 @@ pub struct Camera {
     pub data_stream: Option<Arc<super::hds::DataStreams>>,
     /// HKSV3: the clip uploads.
     uploads: Option<Arc<super::ingest::Uploads>>,
+    /// The classes with a sensor of their own.
+    has_class: [bool; CLASSES.len()],
     /// The source camera's privacy mode follows Camera Active (`privacy_topic`): Home's switches go here.
     privacy: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<bool>>,
 }
@@ -263,7 +265,7 @@ const KEY_OPMODE: u8 = 0x02;
 const KEY_RECORDING: u8 = 0x03;
 
 impl Camera {
-    pub fn new(hub: Arc<Hub>, cfg: ClientConfig, store: Store, events: broadcast::Sender<Event>, snapshots: Option<Arc<Snapshots>>) -> Arc<Self> {
+    pub fn new(hub: Arc<Hub>, cfg: ClientConfig, store: Store, events: broadcast::Sender<Event>, snapshots: Option<Arc<Snapshots>>, has_class: [bool; CLASSES.len()]) -> Arc<Self> {
         let opmode = match store.get(kv::APP, KEY_OPMODE).as_deref() {
             Some([1, a, b, c, d, e]) => OpMode { homekit_active: *a != 0, event_snapshots: *b != 0, periodic_snapshots: *c != 0, indicator: *d != 0, night_vision: *e != 0 },
             _ => OpMode { homekit_active: true, event_snapshots: true, periodic_snapshots: true, indicator: false, night_vision: true },
@@ -293,7 +295,7 @@ impl Camera {
             let clips = uploads.as_ref().map(|u| u.clips.clone());
             let data_stream = Some(super::hds::DataStreams::new(me.clone(), format!("HomeKit: {}", cfg.name), clips));
             let paired = std::sync::atomic::AtomicBool::new(store.is_paired());
-            Self { hub, cfg, store, events, snapshots, state: Mutex::new(state), paired, data_stream, uploads, privacy: Default::default() }
+            Self { hub, cfg, store, events, snapshots, state: Mutex::new(state), paired, data_stream, uploads, has_class, privacy: Default::default() }
         })
     }
 
@@ -474,12 +476,12 @@ impl Camera {
         }
         if was.is_some() != motion.is_some() {
             self.raise(MOTION_ACTIVE, None);
-            for i in 0..CLASSES.len() as u64 {
-                self.raise(CLASS_BASE + 16 * i + 2, None);
+            for i in self.classes() {
+                self.raise(CLASS_BASE + 16 * i as u64 + 2, None);
             }
         }
         for (i, (a, b)) in was_classes.iter().zip(classes).enumerate() {
-            if *a != b {
+            if *a != b && self.has_class[i] {
                 self.raise(CLASS_BASE + 16 * i as u64 + 1, None);
             }
         }
@@ -1093,7 +1095,7 @@ impl Camera {
                 ],
             },
         ];
-        for i in 0..CLASSES.len() {
+        for i in self.classes() {
             s.push(Self::motion_service(CLASS_BASE + 16 * i as u64, &Self::class_name(i)));
         }
         s
@@ -1248,6 +1250,11 @@ impl Camera {
         }
     }
 
+    fn classes(&self) -> impl Iterator<Item = usize> + use<> {
+        let has = self.has_class;
+        (0..has.len()).filter(move |i| has[*i])
+    }
+
     fn class_name(i: usize) -> String {
         let n = CLASSES[i];
         n[..1].to_uppercase() + &n[1..]
@@ -1343,7 +1350,7 @@ impl Accessory for Camera {
                 ],
             },
         ];
-        for i in 0..CLASSES.len() {
+        for i in self.classes() {
             s.push(Self::motion_service(CLASS_BASE + 16 * i as u64, &Self::class_name(i)));
         }
         s
@@ -1381,7 +1388,7 @@ impl Accessory for Camera {
         }
         if iid >= CLASS_BASE {
             let (i, field) = (((iid - CLASS_BASE) / 16) as usize, (iid - CLASS_BASE) % 16);
-            if i >= CLASSES.len() {
+            if !self.has_class.get(i).is_some_and(|has| *has) {
                 return Err(status::NOT_FOUND);
             }
             return Ok(match field {
@@ -1665,7 +1672,7 @@ mod tests {
         let mut c = ClientConfig::for_stream("pan-cam", "homekit");
         c.hksv3 = hksv3;
         let (tx, rx) = broadcast::channel(64);
-        (Camera::new(hub, c, Store::new(&dir), tx, None), rx, dir)
+        (Camera::new(hub, c, Store::new(&dir), tx, None, [true; CLASSES.len()]), rx, dir)
     }
 
     fn raised(rx: &mut broadcast::Receiver<Event>) -> Vec<(u64, Option<u64>)> {
@@ -1706,6 +1713,20 @@ mod tests {
             drop(cam);
             let (again, _, _) = test_camera_in(&dir, form);
             assert!(!again.homekit_active());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn class_sensors_only_where_there_is_support() {
+        for hksv3 in [false, true] {
+            let hub = Hub::start(&crate::config::Config::parse("").unwrap(), &Default::default(), &Default::default());
+            let dir = std::env::temp_dir().join(format!("umfula-hk-classes-{hksv3}-{}", std::process::id()));
+            let mut c = ClientConfig::for_stream("pan-cam", "homekit");
+            c.hksv3 = hksv3;
+            let cam = Camera::new(hub, c, Store::new(&dir), broadcast::channel(4).0, None, [true, false, true]);
+            let sensors: Vec<u64> = cam.services().iter().map(|s| s.iid).filter(|i| *i >= CLASS_BASE).collect();
+            assert_eq!(sensors, [CLASS_BASE, CLASS_BASE + 32], "a sensor keeps its id whatever others there are");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
