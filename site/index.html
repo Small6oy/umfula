@@ -482,7 +482,7 @@ footer a:hover { color: var(--fg); }
           <span class="tag">Apple Home</span>
           <h3>HomeKit</h3>
           <p>A camera in the Home app, paired with a setup code from the page. Runs inside umfula, in Rust.</p>
-          <ul><li>Live view with sound</li><li>HomeKit Secure Video recording</li><li>Motion and person sensors from the camera's own detections</li></ul>
+          <ul><li>Live view with sound</li><li>HomeKit Secure Video recording</li><li>Motion and person sensors from your camera or NVR's own detections</li></ul>
         </article>
         <article class="cam-card">
           <span class="tag">Home Assistant, SmartThings</span>
@@ -581,7 +581,7 @@ footer a:hover { color: var(--fg); }
     </div>
     <div class="rest">
       <div class="tile"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="13" rx="2"/><circle cx="12" cy="12.5" r="3.5"/><path d="M8 6l1.5-2h5L16 6"/></svg></span><b>Snapshots of any stream</b><p>A JPEG of the stream right now, decoded in pure Rust from the key-frame cache. About 0.1 to 0.3 s for a 640-wide picture.</p></div>
-      <div class="tile"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h4l2-6 4 12 2-6h4"/></svg></span><b>Motion for HomeKit</b><p>From the camera's own detections over MQTT, or Frigate's tracked objects. A parked car isn't motion.</p></div>
+      <div class="tile"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h4l2-6 4 12 2-6h4"/></svg></span><b>Motion for HomeKit</b><p>From your camera or NVR over MQTT: Thingino, Frigate, Scrypted or anything that publishes on and off.</p></div>
       <div class="tile"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h10M4 17h6"/><path d="m16 15 2 2 3-4"/></svg></span><b>Config files stay yours</b><p>Edits made on the page are saved as a copy beside the config. “Undo changes” brings the file's version back.</p></div>
       <div class="tile"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v4h4"/></svg></span><b>WebRTC that repairs itself</b><p>Lost packets are resent from a 1024-packet buffer. If the picture still breaks, the browser gets the frames since the last key frame again.</p></div>
       <div class="tile"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4H6a2 2 0 0 0-2 2v4l-2 2 2 2v4a2 2 0 0 0 2 2h2M16 4h2a2 2 0 0 1 2 2v4l2 2-2 2v4a2 2 0 0 1-2 2h-2"/></svg></span><b>A plain JSON API</b><p>Streams, clients, cameras and counters. Add sources, adopt cameras and add clients over HTTP.</p></div>
@@ -679,6 +679,8 @@ cargo run --release -- --config umfula.toml
       <dd>It fills the same spot: one connection to each camera, many clients. umfula adds HomeKit, Matter and ONVIF cameras, Thingino and ONVIF discovery, and the live map. It does not do RTMP, SRT or two-way audio.</dd>
       <dt>Does it record?</dt>
       <dd>No, and it won't. umfula keeps no footage. Point Frigate or any NVR at its RTSP links for recording. HomeKit Secure Video is recorded by your Apple home hub, not by umfula.</dd>
+      <dt>Where does motion for Apple Home come from?</dt>
+      <dd>From your camera or NVR, over MQTT; umfula doesn't look at the pictures. Thingino cameras work once the broker is set, and Frigate or anything else that publishes on and off needs only its topic. Apple Home then finds the people, animals, vehicles and packages in its recordings.</dd>
       <dt>Is there a login?</dt>
       <dd>Not yet. Anyone who can reach the RTSP port can play every stream, and anyone who can reach the page can change the set-up. Keep it on your LAN or behind a VPN and don't forward its ports. A login for RTSP is first on the roadmap.</dd>
       <dt>Which cameras work?</dt>

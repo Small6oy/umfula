@@ -8,7 +8,10 @@
 //!   rvd's boxes over MQTT (`thingino/<camera>/detections`, camdet-pub).
 //!   umfula also says it is listening (`thingino/<camera>/consumer/umfula`
 //!   = `online`, retained, `offline` as its MQTT will), so the camera
-//!   publishes while umfula needs it.
+//!   publishes while umfula needs it;
+//! - **sensors**: any MQTT topics that say on or off, or count objects
+//!   (`[motion.sensors]`, `[motion.cameras.<name>]`), as recorders and camera
+//!   bridges publish them. What they say is taken as it is.
 //!
 //! A stream's source is set on its panel: auto (the camera's detections
 //! under the stream's name), camera, off, or `camera:<name>` for another
@@ -25,14 +28,14 @@
 //! Nothing runs until a connector asks (`MOTION` on its media socket); the
 //! connections close a minute after the last question.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
-use crate::config::MotionConfig;
+use crate::config::{MotionConfig, SensorTopics};
 
 /// The classes a connector shows as sensors, in class-id order.
 pub const CLASSES: [&str; 3] = ["person", "vehicle", "animal"];
@@ -98,6 +101,14 @@ impl Choice {
         })
     }
 
+    /// The camera's name for a stream with this choice.
+    fn camera<'a>(&'a self, stream: &'a str) -> &'a str {
+        match self {
+            Self::Camera(Some(n)) => n,
+            _ => stream,
+        }
+    }
+
     pub fn spec(&self) -> String {
         match self {
             Self::Auto => "auto".into(),
@@ -151,6 +162,65 @@ struct Camera {
     /// Boxes of the objects confirmed moving lately: when, and x0, y0, x1, y1 (0-1 of the frame). For
     /// connectors that test detection zones (Matter Zone Management).
     moving: VecDeque<(Instant, [f32; 4])>,
+    sensors: Sensors,
+    /// The last message on the boxes topic was something else.
+    not_boxes: bool,
+}
+
+/// What a camera's on/off topics said last.
+#[derive(Default)]
+struct Sensors {
+    /// By topic. None = the publisher does not know, or it is not on or off.
+    said: HashMap<String, Option<bool>>,
+    /// The `available` topics that say it is gone.
+    gone: HashSet<String>,
+}
+
+impl Sensors {
+    /// Applies one message; false when it is not understood.
+    fn message(&mut self, topics: &SensorTopics, topic: &str, payload: &str) -> bool {
+        if topics.available.list().iter().any(|t| t == topic) {
+            if says_gone(payload) {
+                self.gone.insert(topic.to_string());
+                // Its last "on" may never get its "off".
+                self.said.clear();
+            } else {
+                self.gone.remove(topic);
+            }
+            return true;
+        }
+        let on = on_or_off(payload);
+        self.said.insert(topic.to_string(), on);
+        on.is_some() || says_gone(payload)
+    }
+
+    fn reply(&self, topics: &SensorTopics) -> Option<Reply> {
+        let lost = !self.said.is_empty() && self.said.values().all(Option::is_none);
+        if lost || !self.gone.is_empty() {
+            return None;
+        }
+        // Per class, then motion.
+        let on = topics.sensors().map(|ts| ts.iter().any(|t| self.said.get(t) == Some(&Some(true))));
+        let class_mask = (0..CLASSES.len()).filter(|i| on[*i]).fold(0, |m, i| m | 1 << i);
+        Some(Reply { source: "sensors", motion: on.contains(&true), class_mask })
+    }
+}
+
+/// `ON`/`OFF`, `true`/`false` (any case) or a number, where above 0 is on.
+fn on_or_off(payload: &str) -> Option<bool> {
+    match payload.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" => Some(true),
+        "off" | "false" => Some(false),
+        n => n.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n > 0.0),
+    }
+}
+
+/// The words publishers use for "not there"; anything else means it is.
+fn says_gone(payload: &str) -> bool {
+    matches!(
+        payload.trim().to_ascii_lowercase().as_str(),
+        "offline" | "stopped" | "disconnected" | "unavailable" | "unknown" | "disabled" | "off" | "false" | "0"
+    )
 }
 
 struct Conn {
@@ -158,6 +228,8 @@ struct Conn {
     wanted: Instant,
     since: Instant,
     connected: bool,
+    /// Why it is not connected.
+    error: Option<String>,
 }
 
 #[derive(Default)]
@@ -233,6 +305,11 @@ impl Motion {
         let mut st = self.state.lock().unwrap();
         let reply = match &choice {
             Choice::Off => None,
+            _ if let Some(topics) = self.cfg.sensors_for(choice.camera(stream)) => {
+                let cam = choice.camera(stream);
+                self.want_mqtt(&mut st, cam, now);
+                Self::sensor_reply(&st, &topics, cam, now)
+            }
             Choice::Camera(name) => {
                 let cam = name.as_deref().unwrap_or(stream);
                 self.want_mqtt(&mut st, cam, now);
@@ -291,15 +368,37 @@ impl Motion {
         Some(seen.map(|c| c.seen.reply("camera", now)).unwrap_or(Reply { source: "camera", motion: false, class_mask: 0 }))
     }
 
+    /// On/off topics speak only when something changes, so silence is not
+    /// "gone" as it is for boxes: the connection and `available` tell.
+    fn sensor_reply(st: &State, topics: &SensorTopics, cam: &str, now: Instant) -> Option<Reply> {
+        let c = st.mqtt.get(cam)?;
+        if !c.connected {
+            return (now.duration_since(c.since) < GRACE).then_some(Reply { source: "starting", motion: false, class_mask: 0 });
+        }
+        match st.cameras.get(cam) {
+            Some(c) => c.sensors.reply(topics),
+            None => Sensors::default().reply(topics),
+        }
+    }
+
     fn want_mqtt(&self, st: &mut State, cam: &str, now: Instant) {
         let Some(broker) = self.cfg.mqtt.clone() else { return };
         if let Some(c) = st.mqtt.get_mut(cam) {
             c.wanted = now;
             return;
         }
-        info!(camera = cam, "motion: listening to the camera's detections");
-        let task = tokio::spawn(run_mqtt(self.me.clone(), broker, cam.to_string(), self.topic(cam))).abort_handle();
-        st.mqtt.insert(cam.to_string(), Conn { task, wanted: now, since: now, connected: false });
+        let listen = match self.cfg.sensors_for(cam) {
+            Some(t) => {
+                info!(camera = cam, "motion: listening to the camera's sensor topics");
+                Listen::Sensors(t)
+            }
+            None => {
+                info!(camera = cam, "motion: listening to the camera's detections");
+                Listen::Boxes(self.topic(cam))
+            }
+        };
+        let task = tokio::spawn(run_mqtt(self.me.clone(), broker, cam.to_string(), listen)).abort_handle();
+        st.mqtt.insert(cam.to_string(), Conn { task, wanted: now, since: now, connected: false, error: None });
     }
 
     fn reap(&self, now: Instant) {
@@ -315,32 +414,87 @@ impl Motion {
         st.asked.retain(|_, a| now.duration_since(a.0) <= IDLE);
     }
 
-    fn set_connected(&self, cam: &str, up: bool) {
+    fn set_connected(&self, cam: &str, error: Option<String>) {
+        let up = error.is_none();
         let mut st = self.state.lock().unwrap();
         if let Some(c) = st.mqtt.get_mut(cam) {
+            c.error = error;
             if up && !c.connected {
                 c.since = Instant::now();
             }
             c.connected = up;
         }
+        if !up && let Some(c) = st.cameras.get_mut(cam) {
+            // An "off" may be missed meanwhile; retained topics come again.
+            c.sensors = Sensors::default();
+        }
+    }
+
+    /// One message on a camera's on/off topics; false when it is not understood.
+    fn on_sensor(&self, cam: &str, topics: &SensorTopics, topic: &str, payload: &[u8]) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let c = st.cameras.entry(cam.to_string()).or_default();
+        c.sensors.message(topics, topic, &String::from_utf8_lossy(payload))
     }
 
     /// One set of boxes from the camera.
-    fn on_camera(&self, cam: &str, payload: &[u8]) {
-        let Ok(v) = serde_json::from_slice::<Value>(payload) else { return };
+    fn on_camera(&self, cam: &str, payload: &[u8]) -> bool {
+        let v = serde_json::from_slice::<Value>(payload).ok().filter(Value::is_object);
         let now = Instant::now();
         let mut st = self.state.lock().unwrap();
         let c = st.cameras.entry(cam.to_string()).or_default();
-        camera_set(c, &v, now);
+        c.not_boxes = v.is_none();
+        if let Some(v) = v {
+            camera_set(c, &v, now);
+        }
+        !c.not_boxes
+    }
+
+    /// For the page: what is in the way of a camera's motion, or worth knowing.
+    fn note(&self, st: &State, cam: &str) -> Option<String> {
+        let conn = st.mqtt.get(cam)?;
+        if let Some(e) = &conn.error {
+            return Some(format!("The MQTT broker does not answer: {e}."));
+        }
+        if !conn.connected {
+            return None;
+        }
+        let c = st.cameras.get(cam);
+        let Some(topics) = self.cfg.sensors_for(cam) else {
+            let topic = self.topic(cam);
+            return match c {
+                Some(c) if c.not_boxes => Some(format!("{topic} does not carry boxes. Topics that say on or off go in [motion.sensors].")),
+                Some(c) if c.seen.last_msg.is_some() => None,
+                _ => Some(format!("Nothing received on {topic}.")),
+            };
+        };
+        let sensors = c.map(|c| &c.sensors);
+        if let Some(t) = sensors.and_then(|s| topics.available.list().iter().find(|t| s.gone.contains(*t))) {
+            return Some(format!("{t} says it is offline."));
+        }
+        let said = |t: &&String| sensors.and_then(|s| s.said.get(*t));
+        let all: Vec<&String> = topics.sensors().into_iter().flatten().collect();
+        if let Some(t) = all.iter().find(|t| said(t) == Some(&None)) {
+            return Some(format!("{t} says neither on nor off."));
+        }
+        // One topic that speaks is enough: a camera may never see a bus.
+        if all.iter().any(|t| said(t).is_some()) {
+            return None;
+        }
+        // The motion topic, when there is one: it speaks first.
+        let more = if all.len() > 1 { format!(" and {} more", all.len() - 1) } else { String::new() };
+        Some(format!("Nothing yet on {}{more}. That is normal until something moves.", all.last()?))
     }
 
     /// For the page: a stream's setting and what its connectors are told now.
     pub fn status(&self, stream: &str) -> Value {
         let now = Instant::now();
+        let choice = self.choice(stream);
         let st = self.state.lock().unwrap();
         let asked = st.asked.get(stream);
         json!({
-            "choice": self.choice(stream).spec(),
+            "choice": choice.spec(),
+            "note": asked.and_then(|_| self.note(&st, choice.camera(stream))),
             "in_use": asked.is_some(),
             "source": asked.and_then(|a| a.1).map(|r| r.source),
             "motion": asked.and_then(|a| a.1).is_some_and(|r| r.motion),
@@ -396,11 +550,19 @@ fn camera_set(c: &mut Camera, v: &Value, now: Instant) {
     }
 }
 
-async fn run_mqtt(me: Weak<Motion>, broker: String, cam: String, topic: String) {
-    use rumqttc::{AsyncClient, Event, LastWill, MqttOptions, Packet, QoS};
-    let consumer = match topic.rsplit_once('/') {
-        Some((base, _)) => format!("{base}/consumer/umfula"),
-        None => format!("{topic}/consumer/umfula"),
+/// What one camera's MQTT connection listens to.
+enum Listen {
+    /// The camera's boxes, on this topic.
+    Boxes(String),
+    Sensors(SensorTopics),
+}
+
+async fn run_mqtt(me: Weak<Motion>, broker: String, cam: String, listen: Listen) {
+    use rumqttc::{AsyncClient, Event, LastWill, MqttOptions, Packet, QoS, SubscribeFilter};
+    // Only a camera that publishes boxes waits to hear that someone listens.
+    let consumer = match &listen {
+        Listen::Boxes(topic) => Some(format!("{}/consumer/umfula", topic.rsplit_once('/').map_or(topic.as_str(), |(base, _)| base))),
+        Listen::Sensors(_) => None,
     };
     let Ok(target) = crate::config::MqttBroker::parse(&broker) else { return };
     let mut opts = MqttOptions::new(format!("umfula-{cam}-{}", std::process::id()), target.host, target.port);
@@ -408,26 +570,54 @@ async fn run_mqtt(me: Weak<Motion>, broker: String, cam: String, topic: String) 
         opts.set_credentials(user, pass);
     }
     opts.set_keep_alive(Duration::from_secs(15));
-    opts.set_last_will(LastWill::new(&consumer, "offline", QoS::AtLeastOnce, true));
+    if let Some(consumer) = &consumer {
+        opts.set_last_will(LastWill::new(consumer, "offline", QoS::AtLeastOnce, true));
+    }
     let (client, mut events) = AsyncClient::new(opts, 16);
+    // Say a problem once, not every 5 s or with every message.
+    let (mut down, mut puzzled) = (false, false);
     loop {
         match events.poll().await {
             Ok(Event::Incoming(Packet::ConnAck(_))) => {
                 debug!(camera = %cam, "motion: MQTT connected");
-                let _ = client.try_subscribe(&topic, QoS::AtMostOnce);
-                let _ = client.try_publish(&consumer, QoS::AtLeastOnce, true, "online");
+                down = false;
+                match &listen {
+                    Listen::Boxes(topic) => {
+                        let _ = client.try_subscribe(topic, QoS::AtMostOnce);
+                    }
+                    // A lost "off" would leave the sensor on.
+                    Listen::Sensors(t) => {
+                        let _ = client.try_subscribe_many(t.all().map(|topic| SubscribeFilter::new(topic.clone(), QoS::AtLeastOnce)));
+                    }
+                }
+                if let Some(consumer) = &consumer {
+                    let _ = client.try_publish(consumer, QoS::AtLeastOnce, true, "online");
+                }
                 let Some(m) = me.upgrade() else { return };
-                m.set_connected(&cam, true);
+                m.set_connected(&cam, None);
             }
-            Ok(Event::Incoming(Packet::Publish(p))) if p.topic == topic => {
+            Ok(Event::Incoming(Packet::Publish(p))) => {
                 let Some(m) = me.upgrade() else { return };
-                m.on_camera(&cam, &p.payload);
+                let (understood, wanted) = match &listen {
+                    Listen::Boxes(topic) if p.topic == *topic => (m.on_camera(&cam, &p.payload), "boxes (on/off topics go in [motion.sensors])"),
+                    Listen::Boxes(_) => continue,
+                    Listen::Sensors(t) => (m.on_sensor(&cam, t, &p.topic, &p.payload), "ON/OFF, true/false or a number"),
+                };
+                if !understood && !puzzled {
+                    puzzled = true;
+                    warn!(camera = %cam, topic = %p.topic, "motion: the message is not {wanted}");
+                }
             }
             Ok(_) => {}
             Err(e) => {
-                debug!(camera = %cam, "motion: MQTT: {e}");
+                if down {
+                    debug!(camera = %cam, "motion: MQTT: {e}");
+                } else {
+                    down = true;
+                    warn!(camera = %cam, "motion: MQTT: {e}; trying again every 5 s");
+                }
                 let Some(m) = me.upgrade() else { return };
-                m.set_connected(&cam, false);
+                m.set_connected(&cam, Some(e.to_string()));
                 drop(m);
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
@@ -438,6 +628,7 @@ async fn run_mqtt(me: Weak<Motion>, broker: String, cam: String, topic: String) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Topics;
 
     /// A set of boxes: (label, track, moving, centre x, centre y) in a 640x360 frame.
     fn set(dets: &[(&str, u64, bool, f64, f64)]) -> Value {
@@ -467,6 +658,189 @@ mod tests {
         for s in ["auto", "off", "camera", "camera:x"] {
             assert_eq!(Choice::parse(s).unwrap().spec(), s);
         }
+    }
+
+    fn many(topics: &[&str]) -> Topics {
+        serde_json::from_value(json!(topics)).unwrap()
+    }
+
+    fn one(topic: &str) -> Topics {
+        many(&[topic])
+    }
+
+    fn topics() -> SensorTopics {
+        SensorTopics {
+            motion: one("c/motion"),
+            person: one("c/person"),
+            vehicle: many(&["c/car", "c/bus"]),
+            available: many(&["nvr/available", "c/available"]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn on_off_messages() {
+        for s in ["ON", "on", "true", "True", "1", "3", " ON\n"] {
+            assert_eq!(on_or_off(s), Some(true), "{s:?}");
+        }
+        for s in ["OFF", "off", "false", "0", "0.0"] {
+            assert_eq!(on_or_off(s), Some(false), "{s:?}");
+        }
+        for s in ["", "unknown", "{\"motion\":true}", "NaN", "inf"] {
+            assert_eq!(on_or_off(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn sensor_topics_say_motion_and_class() {
+        let (t, mut s) = (topics(), Sensors::default());
+        assert!(!s.reply(&t).unwrap().motion, "nothing said yet");
+        assert!(s.message(&t, "c/person", "2"));
+        let r = s.reply(&t).unwrap();
+        assert!(r.motion, "a person is motion without the motion topic");
+        assert_eq!(r.class_mask, 1);
+        s.message(&t, "c/person", "0");
+        s.message(&t, "c/motion", "ON");
+        let r = s.reply(&t).unwrap();
+        assert_eq!((r.motion, r.class_mask), (true, 0));
+        s.message(&t, "c/motion", "OFF");
+        assert!(!s.reply(&t).unwrap().motion);
+        // Any of a class's topics is enough.
+        s.message(&t, "c/car", "1");
+        s.message(&t, "c/bus", "1");
+        s.message(&t, "c/car", "0");
+        assert_eq!(s.reply(&t).unwrap().class_mask, 2);
+        s.message(&t, "c/bus", "0");
+        assert!(!s.reply(&t).unwrap().motion);
+    }
+
+    #[test]
+    fn sensor_that_is_gone_is_not_motion() {
+        let (t, mut s) = (topics(), Sensors::default());
+        s.message(&t, "c/person", "1");
+        s.message(&t, "c/available", "offline");
+        s.message(&t, "nvr/available", "online");
+        assert_eq!(s.reply(&t), None, "every available topic has to say so");
+        s.message(&t, "c/available", "online");
+        assert!(!s.reply(&t).unwrap().motion, "the old person does not come back");
+        assert!(s.message(&t, "c/motion", "unknown"), "a publisher that lost its camera");
+        assert_eq!(s.reply(&t), None);
+        assert!(!s.message(&t, "c/motion", "{\"motion\":true}"), "not understood");
+        assert_eq!(s.reply(&t), None);
+        s.message(&t, "c/motion", "off");
+        assert!(s.reply(&t).is_some());
+    }
+
+    #[tokio::test]
+    async fn sensors_stay_available_when_quiet() {
+        let cfg = MotionConfig { mqtt: Some("192.0.2.5".into()), sensors: Some(SensorTopics { person: one("{camera}/person"), ..Default::default() }), ..Default::default() };
+        let m = Motion::new(cfg.clone(), &BTreeMap::from([("yard_sub".into(), "camera:yard".into())]));
+        let t = cfg.sensors_for("yard").unwrap();
+        assert_eq!(m.query("yard").unwrap().source, "starting");
+        m.set_connected("yard", None);
+        // Long past every time limit for boxes.
+        let long_ago = Instant::now().checked_sub(STALE * 4).unwrap();
+        m.state.lock().unwrap().mqtt.get_mut("yard").unwrap().since = long_ago;
+        assert_eq!(m.query("yard"), Some(Reply { source: "sensors", motion: false, class_mask: 0 }));
+        assert!(m.on_sensor("yard", &t, "yard/person", b"1"));
+        assert!(m.query("yard").unwrap().motion);
+        assert!(m.query("yard_sub").unwrap().motion, "another stream of the same camera");
+        m.set_connected("yard", Some("refused".into()));
+        assert_eq!(m.query("yard"), None);
+        m.set_connected("yard", None);
+        assert!(!m.query("yard").unwrap().motion, "forgotten with the connection");
+    }
+
+    /// `UMFULA_TEST_MQTT=mqtt://user:password@host cargo test sensors_over_mqtt -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs an MQTT broker in UMFULA_TEST_MQTT"]
+    async fn sensors_over_mqtt() {
+        use rumqttc::{AsyncClient, MqttOptions, QoS};
+        let url = std::env::var("UMFULA_TEST_MQTT").unwrap();
+        let broker = crate::config::MqttBroker::parse(&url).unwrap();
+        let base = format!("umfula-test-{}", std::process::id());
+        let t = |name: &str| format!("{base}/{{camera}}/{name}");
+        let sensors = SensorTopics {
+            person: one(&t("person")),
+            vehicle: many(&[&t("car"), &t("bus")]),
+            available: one(&format!("{base}/available")),
+            ..Default::default()
+        };
+        let cfg = MotionConfig { mqtt: Some(url), topic: Some(t("boxes")), sensors: Some(sensors), cameras: BTreeMap::from([("boxes".into(), SensorTopics { person: many(&[]), vehicle: many(&[]), ..Default::default() })]) };
+        let m = Motion::new(cfg, &BTreeMap::new());
+
+        let mut opts = MqttOptions::new(format!("{base}-publisher"), broker.host, broker.port);
+        if let Some((user, pass)) = broker.login {
+            opts.set_credentials(user, pass);
+        }
+        let (publisher, mut events) = AsyncClient::new(opts, 16);
+        tokio::spawn(async move { while events.poll().await.is_ok() {} });
+        let say = async |topic: &str, retain: bool, payload: &str| publisher.publish(format!("{base}/{topic}"), QoS::AtLeastOnce, retain, payload).await.unwrap();
+        // Until the stream's motion and note are these, 10 s at most.
+        let until = async |cam: &str, want: Option<(bool, u16)>, note: &str| {
+            for _ in 0..100 {
+                let got = m.query(cam).filter(|r| r.source != "starting").map(|r| (r.motion, r.class_mask));
+                if got == want && m.status(cam)["note"].as_str().unwrap_or("").contains(note) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("{cam}: want {want:?} {note:?}, got {:?} {}", m.query(cam), m.status(cam));
+        };
+        say("available", true, "online").await;
+        until("yard", Some((false, 0)), "Nothing yet on").await;
+        say("yard/person", false, "2").await;
+        until("yard", Some((true, 1)), "").await;
+        say("yard/bus", false, "ON").await;
+        until("yard", Some((true, 3)), "").await;
+        until("porch", Some((false, 0)), "Nothing yet on").await;
+        say("available", true, "offline").await;
+        until("yard", None, "available says it is offline").await;
+        say("available", true, "online").await;
+        until("yard", Some((false, 0)), "").await;
+        say("yard/car", false, "{}").await;
+        until("yard", None, "yard/car says neither").await;
+        // On/off on a boxes topic: the page says where it belongs.
+        m.query("boxes");
+        for _ in 0..50 {
+            say("boxes/boxes", false, "ON").await;
+            if m.status("boxes")["note"].as_str().unwrap_or("").contains("[motion.sensors]") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(m.status("boxes")["note"].as_str().unwrap().contains("[motion.sensors]"));
+        say("available", true, "").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    #[tokio::test]
+    async fn the_page_says_what_is_wrong() {
+        let cfg = MotionConfig {
+            mqtt: Some("192.0.2.5".into()),
+            topic: Some("nvr/{camera}/motion".into()),
+            cameras: BTreeMap::from([("yard".into(), topics())]),
+            ..Default::default()
+        };
+        let m = Motion::new(cfg, &BTreeMap::new());
+        let note = |cam: &str| m.status(cam)["note"].as_str().unwrap_or("").to_string();
+        assert_eq!(note("yard"), "", "nobody asks");
+        m.query("yard");
+        m.set_connected("yard", Some("refused".into()));
+        assert!(note("yard").contains("refused"));
+        m.set_connected("yard", None);
+        assert!(note("yard").contains("c/motion and 3 more"), "nothing at all, maybe mistyped");
+        m.on_sensor("yard", &topics(), "c/person", b"0");
+        assert_eq!(note("yard"), "", "it works, whether or not a car ever comes");
+        m.on_sensor("yard", &topics(), "c/car", b"{}");
+        assert!(note("yard").contains("c/car"));
+        m.on_sensor("yard", &topics(), "nvr/available", b"offline");
+        assert!(note("yard").contains("nvr/available"));
+        // On/off messages where boxes belong.
+        m.query("porch");
+        m.set_connected("porch", None);
+        assert!(!m.on_camera("porch", b"ON"));
+        assert!(note("porch").contains("[motion.sensors]"));
     }
 
     #[test]
