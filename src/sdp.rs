@@ -12,6 +12,8 @@ pub struct MediaDesc {
     pub rtpmap: Option<String>,
     /// Text after `a=fmtp:<pt> `.
     pub fmtp: Option<String>,
+    /// `a=sendonly`: a backchannel, which takes audio and sends none (ONVIF).
+    pub send_only: bool,
 }
 
 pub fn parse_media(sdp: &str) -> Vec<MediaDesc> {
@@ -27,9 +29,12 @@ pub fn parse_media(sdp: &str) -> Vec<MediaDesc> {
                 payload_type: pt,
                 rtpmap: None,
                 fmtp: None,
+                send_only: false,
             });
         } else if let Some(cur) = out.last_mut() {
-            if let Some(v) = attr_for(line, "a=rtpmap:", cur.payload_type) {
+            if line == "a=sendonly" {
+                cur.send_only = true;
+            } else if let Some(v) = attr_for(line, "a=rtpmap:", cur.payload_type) {
                 cur.rtpmap.get_or_insert(v);
             } else if let Some(v) = attr_for(line, "a=fmtp:", cur.payload_type) {
                 cur.fmtp.get_or_insert(v);
@@ -111,6 +116,12 @@ mod tests {
 m=video 0 RTP/AVP 96\r\na=rtpmap:96 H265/90000\r\na=fmtp:96 sprop-vps=QAE=;sprop-sps=QgE=;sprop-pps=RAE=\r\na=control:track1\r\n\
 m=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/16000/1\r\na=fmtp:97 streamtype=5; profile-level-id=1; mode=AAC-hbr; config=1408; sizelength=13\r\na=control:track2\r\n\
 m=audio 0 RTP/AVP 8\r\na=control:track3\r\n";
+
+    #[test]
+    fn marks_the_backchannel() {
+        let m = parse_media("m=audio 0 RTP/AVP 97\r\na=recvonly\r\nm=audio 0 RTP/AVP 0\r\na=sendonly\r\n");
+        assert_eq!(m.iter().map(|m| m.send_only).collect::<Vec<_>>(), [false, true]);
+    }
 
     #[test]
     fn parses_media_sections() {

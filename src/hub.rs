@@ -1027,6 +1027,11 @@ async fn open_source(
             .get(i)
             .filter(|d| d.payload_type == pt)
             .or_else(|| descs.iter().find(|d| d.payload_type == pt && d.media == s.media()));
+        if desc.is_some_and(|d| d.send_only) {
+            debug!(stream = %name, "skipping the backchannel: {} {}", s.media(), s.encoding_name());
+            track_of_stream.push(None);
+            continue;
+        }
         let fmtp = sdp::out_fmtp(codec, desc.and_then(|d| d.fmtp.as_deref()));
         if codec == Codec::Aac && fmtp.is_none() {
             debug!(stream = %name, "skipping AAC track without a config");
