@@ -1,10 +1,13 @@
 //! Talk: a controller's voice to a camera's speaker over the camera's RTSP backchannel (ONVIF Profile T).
 //!
 //! DESCRIBE with `Require: www.onvif.org/ver20/backchannel` shows the backchannel as an audio track marked
-//! `sendonly`; it is set up alone, interleaved on the RTSP connection (`$`, channel 0), and played. The
-//! controller's Opus packets go to the camera as they come: Thingino's rsd takes opus/48000/2 and decodes it
-//! for the speaker. Nothing is decoded or re-encoded here. One RTSP session per talker, open only while it
-//! talks: dropping the [`Backchannel`] ends it (TEARDOWN, then the connection closes).
+//! `sendonly`; it is set up alone, interleaved on the RTSP connection (`$`, on the channel the answer to SETUP
+//! names), and played. When the backchannel takes Opus, the controller's Opus packets go to it as they come
+//! (Thingino's rsd takes opus/48000/2 and decodes it for the speaker). When it takes only G.711, which ONVIF
+//! requires of every backchannel, they are decoded at 8 kHz and sent as G.711. One RTSP session per talker,
+//! open only while it talks: dropping the [`Backchannel`] ends it (TEARDOWN, then the connection closes).
+//!
+//! A restreamer such as go2rtc may show its backchannel only when the source URL asks (`?backchannel=1`).
 //!
 //! RTSP clients of umfula can talk too (`rtsp.rs`): umfula offers the camera's own backchannel track and
 //! forwards their RTP packets to the camera unchanged ([`Talker::start_raw`], [`probe`]).
@@ -17,7 +20,7 @@ use tokio::net::tcp::OwnedWriteHalf;
 
 #[cfg(test)]
 use crate::rtspc::{param, urlencoding_decode};
-use crate::rtspc::{Requests, Session, read_response, resolve, session_id};
+use crate::rtspc::{Requests, Response, Session, read_response, resolve, session_id};
 use tracing::{debug, info, warn};
 
 const REQUIRE: &str = "www.onvif.org/ver20/backchannel";
@@ -29,7 +32,11 @@ pub struct Backchannel {
     req: Requests,
     session: String,
     play_url: String,
+    /// The interleaved channel for our packets; the answers (RTCP) come on the next one.
+    channel: u8,
     pt: u8,
+    /// Set when the backchannel takes G.711 instead of Opus.
+    g711: Option<G711>,
     ssrc: u32,
     seq: u16,
     ts_base: u32,
@@ -44,7 +51,9 @@ pub struct Backchannel {
     pub offered: String,
 }
 
-/// The backchannel in a DESCRIBE answer: its control URL and its codecs (payload type, rtpmap), as offered.
+/// The backchannel in a DESCRIBE answer: its control URL and its codecs (payload type, rtpmap), in the order of
+/// its `m=` line. A server may offer several `sendonly` audio sections: the one with the best codec for talk
+/// wins ([`preference`]), the first of equals.
 fn backchannel_codecs(sdp: &str) -> anyhow::Result<(String, Vec<(u8, String)>)> {
     let mut sections: Vec<Vec<&str>> = vec![Vec::new()];
     for l in sdp.lines().map(str::trim) {
@@ -56,18 +65,138 @@ fn backchannel_codecs(sdp: &str) -> anyhow::Result<(String, Vec<(u8, String)>)> 
     let track = sections
         .iter()
         .skip(1)
-        .find(|s| s[0].starts_with("m=audio") && s.contains(&"a=sendonly"))
+        .filter(|s| s[0].starts_with("m=audio") && s.contains(&"a=sendonly"))
+        .min_by_key(|s| section_codecs(s).iter().map(|c| preference(&c.1)).min())
         .ok_or_else(|| anyhow!("the camera offers no backchannel"))?;
     let control = track.iter().find_map(|l| l.strip_prefix("a=control:")).ok_or_else(|| anyhow!("the backchannel has no control URL"))?;
-    let codecs: Vec<(u8, String)> = track
-        .iter()
-        .filter_map(|l| l.strip_prefix("a=rtpmap:"))
-        .filter_map(|r| r.split_once(' ').and_then(|(pt, c)| Some((pt.parse().ok()?, c.to_string()))))
-        .collect();
+    let codecs = section_codecs(track);
     if codecs.is_empty() {
         bail!("the camera's backchannel lists no codec");
     }
     Ok((control.to_string(), codecs))
+}
+
+/// The codecs of one SDP section. The static payload types of G.711 need no `a=rtpmap` (RFC 3551).
+fn section_codecs(section: &[&str]) -> Vec<(u8, String)> {
+    let named = |pt: u8| {
+        section
+            .iter()
+            .filter_map(|l| l.strip_prefix("a=rtpmap:")?.split_once(' '))
+            .find(|(n, _)| n.parse() == Ok(pt))
+            .map(|(_, c)| c.trim().to_string())
+    };
+    section[0]
+        .split_ascii_whitespace()
+        .skip(3)
+        .filter_map(|p| p.parse::<u8>().ok())
+        .filter_map(|pt| {
+            let fixed = match pt {
+                0 => Some("PCMU/8000"),
+                8 => Some("PCMA/8000"),
+                _ => None,
+            };
+            Some((pt, named(pt).or(fixed.map(str::to_string))?))
+        })
+        .collect()
+}
+
+/// How good a codec is for talk, best first: Opus goes through as it comes, G.711 is converted to (µ-law before
+/// A-law), and umfula cannot make anything else.
+fn preference(rtpmap: &str) -> usize {
+    let c = rtpmap.to_ascii_lowercase();
+    ["opus/48000", "pcmu/8000", "pcma/8000"].iter().position(|p| c.starts_with(p)).unwrap_or(3)
+}
+
+/// Opus to G.711, for a backchannel that takes no Opus.
+struct G711 {
+    decoder: rusty_opus::OpusDecoder,
+    pcm: Vec<f32>,
+    alaw: bool,
+}
+
+/// 120 ms, the longest an Opus packet can be, at 8 kHz.
+const MAX_SAMPLES: usize = 960;
+
+impl G711 {
+    fn new(alaw: bool) -> anyhow::Result<G711> {
+        let decoder = rusty_opus::OpusDecoder::new(8000, 1).map_err(|e| anyhow!("Opus decoder: {e}"))?;
+        Ok(G711 { decoder, pcm: vec![0.0; MAX_SAMPLES], alaw })
+    }
+
+    /// One Opus packet as G.711 samples; `None` when it does not decode.
+    fn convert(&mut self, opus: &[u8]) -> Option<Vec<u8>> {
+        let n = match self.decoder.decode(opus, MAX_SAMPLES, &mut self.pcm) {
+            Ok(n) => n,
+            Err(e) => {
+                debug!("backchannel: Opus packet dropped: {e}");
+                return None;
+            }
+        };
+        let encode = if self.alaw { linear_to_alaw } else { linear_to_ulaw };
+        Some(self.pcm[..n].iter().map(|&v| encode((v * 32767.0).clamp(-32768.0, 32767.0) as i16)).collect())
+    }
+}
+
+/// The segment of a G.711 sample: how far above 64 its magnitude reaches, in doublings.
+fn segment(v: i32, first: i32) -> u8 {
+    (0..8u8).find(|&s| v <= ((first + 1) << s) - 1).unwrap_or(8)
+}
+
+fn linear_to_ulaw(pcm: i16) -> u8 {
+    let mut v = i32::from(pcm) >> 2;
+    let mask = if v < 0 {
+        v = -v;
+        0x7f
+    } else {
+        0xff
+    };
+    v = v.min(8159) + 33;
+    match segment(v, 0x3f) {
+        8 => 0x7f ^ mask,
+        seg => ((seg << 4) | ((v >> (seg + 1)) & 0x0f) as u8) ^ mask,
+    }
+}
+
+fn linear_to_alaw(pcm: i16) -> u8 {
+    let mut v = i32::from(pcm) >> 3;
+    let mask = if v >= 0 {
+        0xd5
+    } else {
+        v = -v - 1;
+        0x55
+    };
+    match segment(v, 0x1f) {
+        8 => 0x7f ^ mask,
+        seg => ((seg << 4) | ((v >> seg.max(1)) & 0x0f) as u8) ^ mask,
+    }
+}
+
+/// What to send Opus talk as: Opus itself when the backchannel takes it, else G.711 (see [`preference`]).
+fn talk_codec(codecs: &[(u8, String)]) -> anyhow::Result<(u8, String, Option<G711>)> {
+    let best = codecs.iter().map(|c| (preference(&c.1), c)).min_by_key(|c| c.0);
+    let g711 = match best {
+        Some((0, _)) => None,
+        Some((rank @ (1 | 2), _)) => Some(G711::new(rank == 2)?),
+        _ => bail!("the camera's backchannel takes neither Opus nor G.711 (it offers {})", codecs.iter().map(|c| c.1.as_str()).collect::<Vec<_>>().join(", ")),
+    };
+    let (pt, codec) = best.expect("matched above").1;
+    Ok((*pt, codec.clone(), g711))
+}
+
+/// The interleaved channel a SETUP answer gave us (go2rtc picks its own); the one asked for if it names none.
+fn interleaved_channel(setup: &Response) -> u8 {
+    setup
+        .header("Transport")
+        .and_then(|t| t.split(';').find_map(|p| p.trim().strip_prefix("interleaved=")))
+        .and_then(|c| c.split('-').next()?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Connects to `source` and finds its backchannel: (session, base URL, backchannel control, its codecs).
+async fn find_backchannel(source: &str) -> anyhow::Result<(Session, String, String, Vec<(u8, String)>)> {
+    let mut s = Session::connect(source).await?;
+    let (base, control, codecs) = describe_backchannel(&mut s).await?;
+    Ok((s, base, control, codecs))
 }
 
 /// The backchannel's control URL and its Opus payload type.
@@ -78,6 +207,7 @@ fn backchannel_track(sdp: &str) -> anyhow::Result<(String, u8, String)> {
     Ok((control, pt, codec))
 }
 
+#[cfg(test)]
 fn opus_of(codecs: &[(u8, String)]) -> anyhow::Result<(u8, String)> {
     codecs
         .iter()
@@ -115,8 +245,7 @@ pub async fn probe(source: &str) -> anyhow::Result<Vec<(u8, String)>> {
         return r.clone().map_err(|e| anyhow!(e));
     }
     let r = async {
-        let mut s = Session::connect(source).await?;
-        let (_, _, codecs) = describe_backchannel(&mut s).await?;
+        let (.., codecs) = find_backchannel(source).await?;
         Ok::<_, anyhow::Error>(codecs)
     }
     .await
@@ -137,13 +266,13 @@ impl Backchannel {
     }
 
     async fn open_with(source: &str, opus: bool) -> anyhow::Result<Backchannel> {
-        let mut s = Session::connect(source).await?;
-        let (base, control, codecs) = describe_backchannel(&mut s).await?;
-        let (pt, offered) = if opus {
-            let (pt, codec) = opus_of(&codecs)?;
-            (pt, format!("{codec} (PT {pt})"))
+        let (mut s, base, control, codecs) = find_backchannel(source).await?;
+        let (pt, offered, g711) = if opus {
+            let (pt, codec, g711) = talk_codec(&codecs)?;
+            let converted = if g711.is_some() { ", converted from Opus" } else { "" };
+            (pt, format!("{codec} (PT {pt}){converted}"), g711)
         } else {
-            (codecs[0].0, codecs.iter().map(|(pt, c)| format!("{c} (PT {pt})")).collect::<Vec<_>>().join(", "))
+            (codecs[0].0, codecs.iter().map(|(pt, c)| format!("{c} (PT {pt})")).collect::<Vec<_>>().join(", "), None)
         };
         let setup_url = resolve(&base, &control);
 
@@ -153,6 +282,7 @@ impl Backchannel {
         }
         let session = session_id(&setup).ok_or_else(|| anyhow!("SETUP gave no session"))?;
 
+        let channel = interleaved_channel(&setup);
         let play_url = base.clone();
         let play = s.call("PLAY", &play_url, &[("Session", &session), ("Require", REQUIRE), ("Range", "npt=0.000-")]).await?;
         if play.status != 200 {
@@ -178,7 +308,7 @@ impl Backchannel {
                     if rd.read_exact(&mut body).await.is_err() {
                         return;
                     }
-                    if h[1] == 1
+                    if h[1] == channel.wrapping_add(1)
                         && let Some(r) = receiver_report(&body)
                     {
                         *rr.lock().unwrap() = Some(r);
@@ -201,7 +331,9 @@ impl Backchannel {
             req,
             session,
             play_url,
+            channel,
             pt,
+            g711,
             ssrc: rand::random(),
             seq,
             first_seq: seq,
@@ -220,18 +352,27 @@ impl Backchannel {
         if self.drain.is_finished() {
             bail!("the camera closed the backchannel");
         }
+        let converted;
+        let (payload, khz) = match &mut self.g711 {
+            Some(g) => {
+                let Some(samples) = g.convert(opus) else { return Ok(()) };
+                converted = samples;
+                (&converted[..], 8)
+            }
+            None => (opus, 48),
+        };
         let first = *self.first_us.get_or_insert(ts_us);
-        let ts = self.ts_base.wrapping_add((((ts_us - first).max(0) as u64) * 48 / 1000) as u32);
+        let ts = self.ts_base.wrapping_add((((ts_us - first).max(0) as u64) * khz / 1000) as u32);
         let marker = self.sent == 0;
-        let mut p = Vec::with_capacity(16 + opus.len());
-        let len = (12 + opus.len()) as u16;
-        p.extend_from_slice(&[b'$', 0]);
+        let mut p = Vec::with_capacity(16 + payload.len());
+        let len = (12 + payload.len()) as u16;
+        p.extend_from_slice(&[b'$', self.channel]);
         p.extend_from_slice(&len.to_be_bytes());
         p.extend_from_slice(&[0x80, (marker as u8) << 7 | self.pt]);
         p.extend_from_slice(&self.seq.to_be_bytes());
         p.extend_from_slice(&ts.to_be_bytes());
         p.extend_from_slice(&self.ssrc.to_be_bytes());
-        p.extend_from_slice(opus);
+        p.extend_from_slice(payload);
         self.seq = self.seq.wrapping_add(1);
         self.sent += 1;
         self.wr.write_all(&p).await?;
@@ -254,7 +395,7 @@ impl Backchannel {
             self.first_seq = u16::from_be_bytes([rtp[2], rtp[3]]);
         }
         let mut p = Vec::with_capacity(4 + rtp.len());
-        p.extend_from_slice(&[b'$', 0]);
+        p.extend_from_slice(&[b'$', self.channel]);
         p.extend_from_slice(&(rtp.len() as u16).to_be_bytes());
         p.extend_from_slice(rtp);
         self.wr.write_all(&p).await?;
@@ -515,6 +656,86 @@ mod tests {
         assert!(backchannel_track(plain).unwrap_err().to_string().contains("no backchannel"));
         let pcmu_only = "m=audio 0 RTP/AVP 0\r\na=control:bc\r\na=rtpmap:0 PCMU/8000\r\na=sendonly\r\n";
         assert!(backchannel_track(pcmu_only).unwrap_err().to_string().contains("no Opus"));
+    }
+
+    #[test]
+    fn opus_first_then_g711() {
+        let c = |l: &[(u8, &str)]| l.iter().map(|(p, c)| (*p, c.to_string())).collect::<Vec<_>>();
+        let (pt, _, g) = talk_codec(&c(&[(0, "PCMU/8000"), (112, "opus/48000/2")])).unwrap();
+        assert!(pt == 112 && g.is_none());
+        let (pt, _, g) = talk_codec(&c(&[(8, "PCMA/8000"), (0, "PCMU/8000")])).unwrap();
+        assert!(pt == 0 && g.is_some_and(|g| !g.alaw));
+        let (pt, _, g) = talk_codec(&c(&[(8, "PCMA/8000")])).unwrap();
+        assert!(pt == 8 && g.is_some_and(|g| g.alaw));
+        assert!(talk_codec(&c(&[(97, "MPEG4-GENERIC/16000")])).is_err());
+    }
+
+    #[test]
+    fn picks_the_best_backchannel() {
+        // Two sections; the second has Opus. Static payload types come without rtpmap.
+        let two = "m=audio 0 RTP/AVP 0\r\na=control:a\r\na=sendonly\r\nm=audio 0 RTP/AVP 8 111\r\na=rtpmap:111 opus/48000/2\r\na=control:b\r\na=sendonly\r\n";
+        let (control, codecs) = backchannel_codecs(two).unwrap();
+        assert_eq!(control, "b");
+        assert_eq!(codecs, [(8, "PCMA/8000".to_string()), (111, "opus/48000/2".to_string())]);
+        let (control, codecs) = backchannel_codecs("m=audio 0 RTP/AVP 0 8\r\na=control:a\r\na=sendonly\r\n").unwrap();
+        assert_eq!((control.as_str(), talk_codec(&codecs).unwrap().0), ("a", 0));
+    }
+
+    #[test]
+    fn opus_of_any_shape_becomes_g711() {
+        let mut g = G711::new(false).unwrap();
+        // 20 ms of silence, mono and stereo.
+        assert_eq!(g.convert(&[0xf8, 0xff, 0xfe]).unwrap().len(), 160);
+        assert_eq!(g.convert(&[0xfc, 0xff, 0xfe]).unwrap().len(), 160);
+    }
+
+    #[test]
+    fn g711_known_values() {
+        assert_eq!([0, -1, 32767, -32768].map(linear_to_ulaw), [0xff, 0x7e, 0x80, 0x00]);
+        assert_eq!([0, -1, 32767, -32768].map(linear_to_alaw), [0xd5, 0x55, 0xaa, 0x2a]);
+    }
+
+    /// A fake restreamer: the backchannel takes PCMU alone and SETUP names channel 4. 20 ms of Opus must arrive there as 160 bytes of G.711.
+    #[tokio::test]
+    async fn talks_g711_on_the_channel_setup_names() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let (c, _) = l.accept().await.unwrap();
+                let (rd, mut wr) = c.into_split();
+                let mut rd = tokio::io::BufReader::new(rd);
+                loop {
+                    let mut head = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if rd.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                        head.push_str(&line);
+                    }
+                    let Some(method) = head.split_whitespace().next() else { break };
+                    let sdp = "v=0\r\nm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendonly\r\na=control:trackID=2\r\n";
+                    let resp = match method {
+                        "DESCRIBE" => format!("RTSP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{sdp}", sdp.len()),
+                        "SETUP" => "RTSP/1.0 200 OK\r\nSession: abc\r\nTransport: RTP/AVP/TCP;unicast;interleaved=4-5\r\n\r\n".to_string(),
+                        _ => "RTSP/1.0 200 OK\r\n\r\n".to_string(),
+                    };
+                    wr.write_all(resp.as_bytes()).await.unwrap();
+                    if method == "PLAY" {
+                        let mut h = [0u8; 4];
+                        rd.read_exact(&mut h).await.unwrap();
+                        let mut p = vec![0u8; u16::from_be_bytes([h[2], h[3]]) as usize];
+                        rd.read_exact(&mut p).await.unwrap();
+                        return (h[1], p);
+                    }
+                }
+            }
+        });
+        let mut bc = Backchannel::open(&format!("rtsp://127.0.0.1:{port}/cam")).await.unwrap();
+        bc.send(0, &[0xf8, 0xff, 0xfe]).await.unwrap();
+        let (channel, packet) = tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        assert_eq!((channel, packet[1] & 0x7f, packet.len()), (4, 0, 12 + 160));
     }
 
     /// Parsers of what the camera answers never panic on mangled input.

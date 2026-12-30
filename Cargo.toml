@@ -30,8 +30,10 @@ rumqttc = { version = "0.25", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha1 = "0.10"
-# Talk (src/talk.rs): RTSP Digest authentication towards the camera's backchannel.
+# Talk (src/talk.rs): RTSP Digest authentication towards the camera's backchannel, and Opus decoding for a
+# backchannel that takes only G.711.
 md-5 = "0.10"
+rusty-opus = "1.2"
 tokio = { version = "1.54.1", features = ["full"] }
 toml = "1.2.3"
 tracing = "0.1.44"

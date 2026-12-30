@@ -2012,6 +2012,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty-opus"
+version = "1.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17c21419cfe99ac0af2f70e7b766530676e82a483240d112d2bf2062e7c4d298"
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2711,6 +2717,7 @@ dependencies = [
  "rumqttc",
  "rustls",
  "rustls-native-certs",
+ "rusty-opus",
  "serde",
  "serde_json",
  "sha1",

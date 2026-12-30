@@ -234,7 +234,7 @@ For more logging, set `UMFULA_LOG=debug` (or e.g. `UMFULA_LOG=info,umfula::hub=d
 | UDP 5560 and up | one per Matter client | while it exists |
 | UDP random | one per WebRTC viewer | while watching |
 
-**Talk:** it goes to the source's own RTSP backchannel (ONVIF), which must offer Opus. The source needs no `?backchannel=1`.
+**Talk:** it goes to the source's own RTSP backchannel (ONVIF), which must offer Opus or G.711. A camera needs no `?backchannel=1` in its URL; a go2rtc stream does.
 
 If 8554/8555 are taken (go2rtc and MediaMTX use 8554 too), change both `listen` lines, for example to 8594/8595. With bridged Docker, also set `public_port`.
 
