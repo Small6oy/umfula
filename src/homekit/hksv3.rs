@@ -38,15 +38,17 @@ pub const GOM_ACTIVE: u64 = 41;
 pub const GOM_STREAMING: u64 = 42;
 pub const GOM_INDICATOR: u64 = 43;
 pub const GOM_NIGHT: u64 = 44;
-pub const MT: u64 = 48;
-pub const MT_STREAMING: u64 = 49;
-pub const MT_STATUS: u64 = 50;
-pub const MT_VIDEO_TIERS: u64 = 51;
-pub const MT_AUDIO_TIERS: u64 = 52;
-pub const MT_RTP_CONFIG: u64 = 53;
-pub const MT_SETUP: u64 = 54;
-pub const MT_CONTROL: u64 = 55;
-pub const MT_SENSOR: u64 = 56;
+// Not the classic camera's 48..55: an instance ID keeps its meaning for as long as a camera is paired, and a
+// camera may be paired in one form and switched to the other.
+pub const MT: u64 = 20;
+pub const MT_STREAMING: u64 = 21;
+pub const MT_STATUS: u64 = 22;
+pub const MT_VIDEO_TIERS: u64 = 23;
+pub const MT_AUDIO_TIERS: u64 = 24;
+pub const MT_RTP_CONFIG: u64 = 25;
+pub const MT_SETUP: u64 = 26;
+pub const MT_CONTROL: u64 = 27;
+pub const MT_SENSOR: u64 = 28;
 /// On the motion sensor (iids 80..84 are the classic ones).
 pub const MOTION_ENABLED: u64 = 85;
 pub const BUF: u64 = 136;

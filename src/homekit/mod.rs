@@ -49,9 +49,9 @@ use crate::outputs::snapshot::Snapshots;
 
 /// Goes up when the services or characteristics in `camera.rs` change, so
 /// controllers read them again.
-const DATABASE_VERSION: u8 = 3;
+const DATABASE_VERSION: u8 = 4;
 /// The same for the HKSV3 form (the client's `hksv3` option): switching form raises the configuration number.
-const DATABASE_VERSION_HKSV3: u8 = 0x80 | 1;
+const DATABASE_VERSION_HKSV3: u8 = 0x80 | 2;
 
 /// The version of a camera's set of services: bits 4-6 are the class sensors it does not have.
 fn database_version(hksv3: bool, classes: [bool; crate::motion::CLASSES.len()]) -> u8 {
@@ -60,6 +60,18 @@ fn database_version(hksv3: bool, classes: [bool; crate::motion::CLASSES.len()]) 
 }
 /// Where the store remembers which database version it last served.
 const KEY_DATABASE: u8 = 0x04;
+
+/// On the first start with this set of services (also: the first after the earlier connector) the configuration
+/// number goes up, so controllers read them again. A camera nobody has paired yet keeps its number.
+fn note_database(store: &kv::Store, version: u8) -> anyhow::Result<()> {
+    if store.get(kv::APP, KEY_DATABASE).as_deref() == Some(&[version]) {
+        return Ok(());
+    }
+    if store.get(kv::CONFIG, 0x20).is_some() || store.is_paired() {
+        store.set_config_number(store.config_number() % 65535 + 1)?;
+    }
+    store.set(kv::APP, KEY_DATABASE, &[version])
+}
 
 #[derive(Default, Clone)]
 struct Status {
@@ -153,15 +165,7 @@ impl HomeKit {
         let identity = pairing::Identity::load(&store)?;
         let classes = self.motion.classes(&c.stream);
         let version = database_version(c.hksv3, classes);
-        if store.get(kv::APP, KEY_DATABASE).as_deref() != Some(&[version]) {
-            // First start with this set of services (also: first start after the
-            // earlier connector): controllers must read them again.
-            if store.get(kv::CONFIG, 0x20).is_some() {
-                let next = store.config_number() % 65535 + 1;
-                store.set_config_number(next)?;
-            }
-            store.set(kv::APP, KEY_DATABASE, &[version])?;
-        }
+        note_database(&store, version)?;
         // Both IPv4 and IPv6: Apple devices often come over IPv6.
         let std_listener = std::net::TcpListener::bind("[::]:0").or_else(|_| std::net::TcpListener::bind("0.0.0.0:0")).context("opening a port")?;
         std_listener.set_nonblocking(true)?;
@@ -333,6 +337,25 @@ mod tests {
         // With every class it is what it always was: paired cameras do not change.
         assert_eq!(database_version(false, [true; 3]), DATABASE_VERSION);
         assert_eq!(database_version(true, [true; 3]), DATABASE_VERSION_HKSV3);
+    }
+
+    /// A camera paired on its first version has no stored number yet: it must still go up.
+    #[test]
+    fn a_new_database_raises_the_number_of_a_paired_camera() {
+        let dir = std::env::temp_dir().join(format!("umfula-database-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = kv::Store::new(&dir);
+        note_database(&store, 1).unwrap();
+        note_database(&store, 2).unwrap();
+        assert_eq!(store.config_number(), 1, "not paired yet");
+        store.save_pairing(&kv::Pairing { id: b"controller".to_vec(), key: [1; 32], admin: true }).unwrap();
+        note_database(&store, 2).unwrap();
+        assert_eq!(store.config_number(), 1, "nothing changed");
+        note_database(&store, 3).unwrap();
+        assert_eq!(store.config_number(), 2);
+        note_database(&store, 4).unwrap();
+        assert_eq!(store.config_number(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Everything that reads bytes a controller sent must cope with nonsense:

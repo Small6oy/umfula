@@ -644,22 +644,22 @@ async def hksv3_check(p, secs, host, my_ip):
         assert c.get("status", 0) == 0, f"write {iid}: {c}"
         return base64.b64decode(c.get("value", ""))
 
-    got = await p.get_characteristics([(1, 33), (1, 34), (1, 50), (1, 51), (1, 52), (1, 146), (1, 155)])
+    got = await p.get_characteristics([(1, 33), (1, 34), (1, 22), (1, 23), (1, 24), (1, 146), (1, 155)])
     val = lambda i: got[(1, i)].get("value")
-    print("Camera Capabilities version", val(33), "| multi-tier Status Active", val(50))
+    print("Camera Capabilities version", val(33), "| multi-tier Status Active", val(22))
     caps = untlv(base64.b64decode(val(34)))
     sensor = untlv(first(untlv(first(caps, 2)), 1))
     dims = untlv(first(sensor, 1))
     print("capabilities data version", first(caps, 1)[0], "| sensor", struct.unpack("<H", first(dims, 1))[0], "x", struct.unpack("<H", first(dims, 2))[0],
           "| tiers in capabilities", sum(1 for k, _ in sensor if k == 5))
-    vt = untlv(base64.b64decode(val(51)))
+    vt = untlv(base64.b64decode(val(23)))
     print("video tiers: codec", first(vt, 1)[0], "(2 = H.265), payload type", first(vt, 2)[0])
     for k, v in vt:
         if k == 3:
             t = untlv(v)
             print("   tier", struct.unpack("<I", first(t, 1))[0], "quality", first(t, 2)[0], struct.unpack("<I", first(t, 3))[0], "kbit/s",
                   struct.unpack("<H", first(t, 4))[0], "x", struct.unpack("<H", first(t, 5))[0], "@", first(t, 6)[0])
-    at = untlv(base64.b64decode(val(52)))
+    at = untlv(base64.b64decode(val(24)))
     print("audio tier: codec", first(at, 1)[0], "(3 = Opus), payload type", first(at, 2)[0], "| certificate status", untlv(base64.b64decode(val(155))),
           "| key id", repr(val(146)))
 
@@ -807,7 +807,7 @@ async def hksv3_check(p, secs, host, my_ip):
 
 
 async def stream3(p, tier, secs, my_ip):
-    """HKSV3 live view: Setup Endpoints (iid 54) and RTP Streaming Control (iid 55) on the multi-tier service. The
+    """HKSV3 live view: Setup Endpoints (iid 26) and RTP Streaming Control (iid 27) on the multi-tier service. The
     camera answers with its own SRTP keys, which open what it sends: H.265 (decoded by FFmpeg) and Opus."""
     import base64, socket, struct, subprocess, time
     b64 = lambda b: base64.b64encode(b).decode()
@@ -823,10 +823,10 @@ async def stream3(p, tier, secs, my_ip):
     sid, key, salt, akey, asalt = os.urandom(16), os.urandom(16), os.urandom(14), os.urandom(16), os.urandom(14)
     req = tlv((1, sid), (3, tlv((1, 0), (2, my_ip.encode()), (3, struct.pack("<H", vport)), (4, struct.pack("<H", aport)))),
               (4, tlv((1, 0), (2, key), (3, salt))), (5, tlv((1, 0), (2, akey), (3, asalt))))
-    r = await p.put_characteristics([(1, 54, b64(req))])
+    r = await p.put_characteristics([(1, 26, b64(req))])
     assert not r, f"Setup Endpoints: {r}"
-    got = await p.get_characteristics([(1, 54)])
-    resp = untlv(base64.b64decode(got[(1, 54)]["value"]))
+    got = await p.get_characteristics([(1, 26)])
+    resp = untlv(base64.b64decode(got[(1, 26)]["value"]))
     assert first(resp, 2)[0] == 0, f"setup status {first(resp, 2)}"
     addr = untlv(first(resp, 3))
     vs, aus = untlv(first(resp, 4)), untlv(first(resp, 5))
@@ -850,7 +850,7 @@ async def stream3(p, tier, secs, my_ip):
     t0 = loop.time()
     vssrc, assrc = os.urandom(4), os.urandom(4)
     ctl = tlv((1, sid), (2, 2), (3, struct.pack("<I", tier)), (4, vssrc), (5, struct.pack("<I", 1)), (6, assrc))
-    r = await conn.put_json("/characteristics", {"characteristics": [{"aid": 1, "iid": 55, "value": b64(ctl), "r": True}]})
+    r = await conn.put_json("/characteristics", {"characteristics": [{"aid": 1, "iid": 27, "value": b64(ctl), "r": True}]})
     ans = untlv(base64.b64decode(r["characteristics"][0].get("value", "")))
     print("RTP Streaming Control Start, tier", tier, "->", "status", first(ans, 2)[0] if first(ans, 2) else ans, "(0 = success)")
     vcheck, acheck = SrtpCheck(ckey, csalt), SrtpCheck(cakey, casalt)
@@ -876,7 +876,7 @@ async def stream3(p, tier, secs, my_ip):
             last_ka = loop.time()
         if idle:
             await asyncio.sleep(0.001)
-    r = await conn.put_json("/characteristics", {"characteristics": [{"aid": 1, "iid": 55, "value": b64(tlv((1, sid), (2, 1))), "r": True}]})
+    r = await conn.put_json("/characteristics", {"characteristics": [{"aid": 1, "iid": 27, "value": b64(tlv((1, sid), (2, 1))), "r": True}]})
     ans = untlv(base64.b64decode(r["characteristics"][0].get("value", "")))
     print("End ->", first(ans, 2)[0] if first(ans, 2) else ans)
     await asyncio.sleep(1)

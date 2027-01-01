@@ -1683,6 +1683,27 @@ mod tests {
         v
     }
 
+    /// A camera paired in one form and switched to the other keeps its pairing, so an instance ID both forms use
+    /// must be the same thing in both.
+    #[tokio::test]
+    async fn the_two_forms_share_no_instance_id_for_different_things() {
+        let ids = |form: bool| {
+            let (cam, _rx, dir) = test_camera(if form { "ids-hksv3" } else { "ids-classic" }, form);
+            let mut ids = std::collections::BTreeMap::new();
+            for s in cam.services() {
+                assert!(ids.insert(s.iid, s.ty).is_none(), "{} twice", s.iid);
+                for c in s.characteristics {
+                    assert!(ids.insert(c.iid, c.ty).is_none(), "{} twice", c.iid);
+                }
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+            ids
+        };
+        let (classic, hksv3) = (ids(false), ids(true));
+        let clash: Vec<_> = classic.iter().filter_map(|(i, a)| hksv3.get(i).filter(|b| *b != a).map(|b| (i, a, b))).collect();
+        assert!(clash.is_empty(), "{clash:?}");
+    }
+
     #[tokio::test]
     async fn camera_active_follows_home_and_the_cameras_privacy() {
         for form in [false, true] {
