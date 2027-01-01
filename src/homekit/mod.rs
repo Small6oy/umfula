@@ -51,7 +51,7 @@ use crate::outputs::snapshot::Snapshots;
 /// controllers read them again.
 const DATABASE_VERSION: u8 = 3;
 /// The same for the HKSV3 form (the client's `hksv3` option): switching form raises the configuration number.
-const DATABASE_VERSION_HKSV3: u8 = 0x80 | 1;
+const DATABASE_VERSION_HKSV3: u8 = 0x80 | 2;
 
 /// The version of a camera's set of services: bits 4-6 are the class sensors it does not have.
 fn database_version(hksv3: bool, classes: [bool; crate::motion::CLASSES.len()]) -> u8 {
