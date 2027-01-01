@@ -12,6 +12,16 @@ pub struct MediaDesc {
     pub rtpmap: Option<String>,
     /// Text after `a=fmtp:<pt> `.
     pub fmtp: Option<String>,
+    /// `a=sendonly`: on audio, usually a backchannel (see [`is_backchannel`]).
+    pub send_only: bool,
+}
+
+/// Whether `track` is a backchannel, which takes audio and sends none: ONVIF marks it `sendonly`. A camera may
+/// mark its ordinary tracks so too, so it counts only beside an audio or video track that is not `sendonly`.
+pub fn is_backchannel(track: &MediaDesc, all: &[MediaDesc]) -> bool {
+    track.media == "audio"
+        && track.send_only
+        && all.iter().any(|d| matches!(d.media.as_str(), "audio" | "video") && !d.send_only)
 }
 
 pub fn parse_media(sdp: &str) -> Vec<MediaDesc> {
@@ -27,9 +37,12 @@ pub fn parse_media(sdp: &str) -> Vec<MediaDesc> {
                 payload_type: pt,
                 rtpmap: None,
                 fmtp: None,
+                send_only: false,
             });
         } else if let Some(cur) = out.last_mut() {
-            if let Some(v) = attr_for(line, "a=rtpmap:", cur.payload_type) {
+            if line == "a=sendonly" {
+                cur.send_only = true;
+            } else if let Some(v) = attr_for(line, "a=rtpmap:", cur.payload_type) {
                 cur.rtpmap.get_or_insert(v);
             } else if let Some(v) = attr_for(line, "a=fmtp:", cur.payload_type) {
                 cur.fmtp.get_or_insert(v);
@@ -111,6 +124,30 @@ mod tests {
 m=video 0 RTP/AVP 96\r\na=rtpmap:96 H265/90000\r\na=fmtp:96 sprop-vps=QAE=;sprop-sps=QgE=;sprop-pps=RAE=\r\na=control:track1\r\n\
 m=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/16000/1\r\na=fmtp:97 streamtype=5; profile-level-id=1; mode=AAC-hbr; config=1408; sizelength=13\r\na=control:track2\r\n\
 m=audio 0 RTP/AVP 8\r\na=control:track3\r\n";
+
+    #[test]
+    fn marks_the_backchannel() {
+        let m = parse_media("m=audio 0 RTP/AVP 97\r\na=recvonly\r\nm=audio 0 RTP/AVP 0\r\na=sendonly\r\n");
+        assert_eq!(m.iter().map(|m| m.send_only).collect::<Vec<_>>(), [false, true]);
+    }
+
+    #[test]
+    fn tells_a_backchannel_from_ordinary_sendonly_tracks() {
+        let backchannels = |sdp: &str| {
+            let m = parse_media(sdp);
+            m.iter().map(|d| is_backchannel(d, &m)).collect::<Vec<_>>()
+        };
+        let (video, audio) = ("m=video 0 RTP/AVP 96\r\n", "m=audio 0 RTP/AVP 0\r\n");
+        let so = "a=sendonly\r\n";
+        assert_eq!(backchannels(&format!("{video}{audio}{audio}{so}")), [false, false, true]);
+        // No sound of its own, only the backchannel.
+        assert_eq!(backchannels(&format!("{video}{audio}{so}")), [false, true]);
+        assert_eq!(backchannels(&format!("{audio}{audio}{so}")), [false, true]);
+        // A camera that marks everything it sends.
+        assert_eq!(backchannels(&format!("{video}{so}{audio}{so}")), [false, false]);
+        // Video is never a backchannel.
+        assert_eq!(backchannels(&format!("{video}{so}{audio}")), [false, false]);
+    }
 
     #[test]
     fn parses_media_sections() {
