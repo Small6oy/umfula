@@ -342,7 +342,11 @@ impl Connection {
                             Err(e) => return e.into(),
                         };
                         // The answer to the last pair-verify message still goes out in the clear.
+                        let what = tracing::enabled!(tracing::Level::DEBUG).then(|| describe(&req));
                         let (resp, now_verified) = self.handle(req).await;
+                        if let Some(what) = what {
+                            debug!(peer = %self.peer, port = self.local.port(), session = self.session, "HomeKit request: {what}: {}{}", resp.status, refusals(&resp));
+                        }
                         if let Err(e) = self.send(resp.bytes("HTTP/1.1")).await {
                             return format!("write: {e}");
                         }
@@ -608,6 +612,32 @@ impl Connection {
     }
 }
 
+/// A request for the log: which characteristics it reads, writes or subscribes to, never the values.
+fn describe(req: &Request) -> String {
+    let mut s = format!("{} {}", req.method, req.path);
+    if !req.query.is_empty() {
+        s.push_str(&format!("?{}", req.query));
+    }
+    if (req.method.as_str(), req.path.as_str()) == ("PUT", "/characteristics") {
+        let v: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        for c in v["characteristics"].as_array().into_iter().flatten() {
+            let kind = if c.get("value").is_some() { "write" } else { "events" };
+            s.push_str(&format!(" {kind} {}", c["iid"]));
+        }
+    }
+    s
+}
+
+/// The characteristics an answer refuses, with their status codes.
+fn refusals(resp: &Response) -> String {
+    if resp.content_type != JSON {
+        return String::new();
+    }
+    let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+    let list = v["characteristics"].as_array().into_iter().flatten();
+    list.filter(|c| c["status"].as_i64().is_some_and(|s| s != 0)).map(|c| format!(", {} refused ({})", c["iid"], c["status"])).collect()
+}
+
 /// Checks a written value against the characteristic's format and range.
 /// Controllers send booleans as true/false or 1/0; handlers get them as given
 /// for numbers and as a JSON bool for booleans.
@@ -645,6 +675,15 @@ fn normalise(c: &Characteristic, v: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_are_logged_without_their_values() {
+        let body = br#"{"characteristics":[{"aid":1,"iid":54,"value":"c2VjcmV0"},{"aid":1,"iid":50,"ev":true}]}"#;
+        let req = Request { method: "PUT".into(), path: "/characteristics".into(), query: String::new(), body: body.to_vec() };
+        assert_eq!(describe(&req), "PUT /characteristics write 54 events 50");
+        let resp = Response::json("207 Multi-Status", &json!({ "characteristics": [{ "iid": 54, "status": -70410 }, { "iid": 50, "status": 0 }] }));
+        assert_eq!(refusals(&resp), ", 54 refused (-70410)");
+    }
 
     #[test]
     fn requests_are_taken_whole() {
