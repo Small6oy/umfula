@@ -1121,7 +1121,10 @@ impl Camera {
             hksv3::MT_STATUS => json!(Self::mt_active(&st)),
             hksv3::MT_VIDEO_TIERS => {
                 drop(st);
-                b64(&hksv3::video_tiers_tlv(&self.tiers()))
+                let tiers = self.tiers();
+                let list: Vec<String> = tiers.iter().map(|t| format!("{}: {}x{}@{} {} kbit/s", t.id, t.width, t.height, t.fps, t.avg_kbps)).collect();
+                debug!(client = %self.cfg.name, "HKSV3: tiers read: {}", list.join(", "));
+                b64(&hksv3::video_tiers_tlv(&tiers))
             }
             hksv3::MT_AUDIO_TIERS => b64(&hksv3::audio_tiers_tlv()),
             // SRTP suite AES_CM_128_HMAC_SHA1_80
@@ -1198,7 +1201,13 @@ impl Camera {
                 Ok(None)
             })(),
             hksv3::MT_SETUP => tlv8().and_then(|v| self.mt_setup(&v, ctx)).map(|_| None),
-            hksv3::MT_CONTROL => tlv8().and_then(|v| self.mt_control(&v)).map(|a| Some(b64(&a))),
+            hksv3::MT_CONTROL => tlv8().and_then(|v| {
+                let answer = self.mt_control(&v)?;
+                if let Some(c) = hksv3::parse_control(&v) {
+                    debug!(client = %self.cfg.name, "HKSV3: live view command {}, video tier {:?}, answer {:?}", c.command, c.video_tier, answer.last());
+                }
+                Ok(Some(b64(&answer)))
+            }),
             hksv3::CSR => (|| {
                 let v = tlv8()?;
                 let nonce = tlv::parse(&v).and_then(|i| tlv::get(&i, 1).map(<[u8]>::to_vec)).ok_or(status::INVALID_VALUE)?;
