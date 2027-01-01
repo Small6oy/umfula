@@ -66,7 +66,7 @@ fn backchannel_codecs(sdp: &str) -> anyhow::Result<(String, Vec<(u8, String)>)> 
         .iter()
         .skip(1)
         .filter(|s| s[0].starts_with("m=audio") && s.contains(&"a=sendonly"))
-        .min_by_key(|s| section_codecs(s).iter().map(|c| preference(&c.1)).min())
+        .min_by_key(|s| section_codecs(s).iter().map(|c| preference(&c.1)).min().unwrap_or(usize::MAX))
         .ok_or_else(|| anyhow!("the camera offers no backchannel"))?;
     let control = track.iter().find_map(|l| l.strip_prefix("a=control:")).ok_or_else(|| anyhow!("the backchannel has no control URL"))?;
     let codecs = section_codecs(track);
@@ -679,6 +679,9 @@ mod tests {
         assert_eq!(codecs, [(8, "PCMA/8000".to_string()), (111, "opus/48000/2".to_string())]);
         let (control, codecs) = backchannel_codecs("m=audio 0 RTP/AVP 0 8\r\na=control:a\r\na=sendonly\r\n").unwrap();
         assert_eq!((control.as_str(), talk_codec(&codecs).unwrap().0), ("a", 0));
+        // A section with no codec umfula can name loses to any other.
+        let unnamed = "m=audio 0 RTP/AVP 97\r\na=control:a\r\na=sendonly\r\nm=audio 0 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=control:b\r\na=sendonly\r\n";
+        assert_eq!(backchannel_codecs(unnamed).unwrap().0, "b");
     }
 
     #[test]
